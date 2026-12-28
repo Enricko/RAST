@@ -387,10 +387,12 @@ Change sources:
 * A bounded `notify` filesystem watcher covers only `storage_dir/homes` and
   `storage_dir/shared`, coalesces bursts and maps paths to authorized accounts
   (homes) or share members (shared); overflow triggers `files.resync`.
-* A low-frequency Docker reconciler compares managed application state and
-  emits `app.changed`; application logs stream through a bounded admin-only SSE
+* A Docker reconciler compares managed application state after each of Docker's
+  events (and now and then besides) and emits `app.changed`; application logs stream through a bounded admin-only SSE
   endpoint.
-* The resource monitor samples once per process (~5 s) and broadcasts snapshots.
+* The resource monitor samples once per process (~5 s) and broadcasts snapshots
+  while a page is open. With nobody looking it takes only the totals that the
+  history and the alerts need: no process list, temperatures or `docker stats`.
 
 The frontend keeps a small shared store (`frontend/src/core/realtime.ts`) with a
 query cache; windows subscribe to event kinds or cache keys, debounce bursts and

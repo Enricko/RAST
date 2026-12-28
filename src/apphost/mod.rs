@@ -7,8 +7,8 @@
 //!   4 s … at most 60 s apart). The program runs under a system user of its
 //!   own, in a transient unit the root helper starts (`docs/PACKAGE-USERS.md`):
 //!   RAST asks the helper to `prepare` the user and folders, then to `start`
-//!   the unit, reads its state every few seconds and asks `stop` when the app
-//!   ends. Without a helper that serves `apps` the server stays stopped
+//!   the unit, reads its state when the program ends (and now and then
+//!   besides, [`exit`]) and asks `stop` when the app ends. Without a helper that serves `apps` the server stays stopped
 //!   (`needs` in its status says why). `app_servers_same_user` (development
 //!   only) runs it as a child of RAST instead, with a cleared environment;
 //! * gives the program `RAST_APP_SOCKET` (where it serves HTTP),
@@ -26,6 +26,7 @@
 //! updating, switching or removing the package restarts or stops the app (on
 //! `package.changed`).
 
+mod exit;
 pub mod host_api;
 pub mod host_engine;
 pub mod host_hardware;
@@ -79,11 +80,21 @@ pub const NEEDS_HELPER: &str = "helper";
 /// [`ServerStatus::needs`] when the root helper is from before app servers.
 pub const NEEDS_HELPER_RESTART: &str = "helper-restart";
 
-/// How often the helper is asked for the app units' state.
+/// How often the helper is asked for the state of an app's unit while it is
+/// not running, or RAST is not told when it ends. Each time it runs
+/// `systemctl`.
 #[cfg(not(test))]
 const POLL: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const POLL: Duration = Duration::from_millis(40);
+/// And while its process runs and the kernel tells of its end ([`exit`]).
+#[cfg(not(test))]
+const WATCHED_POLL: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const WATCHED_POLL: Duration = Duration::from_secs(60);
+/// systemd hears of an ended process in the same moment as RAST: how long it
+/// gets to decide what comes next before it is asked.
+const SETTLE: Duration = Duration::from_millis(250);
 /// How often a missing or old helper is asked again.
 #[cfg(not(test))]
 const HELPER_RETRY: Duration = Duration::from_secs(30);
@@ -912,9 +923,28 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
             s.last_error = None;
             s.since = now_ms();
         });
+        // The unit's process, while it runs: systemd is asked when it ends.
+        let mut process = pid.and_then(exit::Process::watch);
         loop {
-            if wait_or_stop(&mut stop, POLL).await {
-                break 'run;
+            let pause = if process.is_some() {
+                WATCHED_POLL
+            } else {
+                POLL
+            };
+            let ended = tokio::select! {
+                stopped = wait_or_stop(&mut stop, pause) => {
+                    if stopped {
+                        break 'run;
+                    }
+                    false
+                }
+                () = exit::ended(process.as_ref()) => true,
+            };
+            if ended {
+                process = None;
+                if wait_or_stop(&mut stop, SETTLE).await {
+                    break 'run;
+                }
             }
             // A helper that does not answer (restarting): the last status
             // stays until it does; its units run on.
@@ -922,6 +952,11 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
                 continue;
             };
             let view = unit_view(&listing, &app.app_id);
+            if view.state != "running" {
+                process = None;
+            } else if process.is_none() || view.pid != app.status().pid {
+                process = view.pid.and_then(exit::Process::watch);
+            }
             change(&state, &app, |s| {
                 s.state = view.state.into();
                 s.pid = view.pid;
@@ -1188,6 +1223,10 @@ async fn terminate(child: &mut tokio::process::Child) {
 pub(crate) mod fake {
     use super::*;
 
+    /// A process that cannot exist (Linux counts to 4194304), so nothing tells
+    /// of its end and the supervisor asks as it does where that is so.
+    pub const NO_PROCESS: u32 = 5_000_000;
+
     /// What the fake answers, and what it saw.
     pub struct Script {
         /// The status' `apps` (none: a helper from before app servers).
@@ -1195,6 +1234,8 @@ pub(crate) mod fake {
         /// The app's unit as `status` lists it; `start` makes it run, `stop`
         /// removes it.
         pub unit: Option<Value>,
+        /// The process `start` says it started.
+        pub pid: u32,
         /// The user `prepare` says the app runs as.
         pub uid: u32,
         /// RAST's data folder, as the helper's config names it.
@@ -1224,6 +1265,7 @@ pub(crate) mod fake {
             let script = Arc::new(Mutex::new(Script {
                 apps_version,
                 unit: None,
+                pid: NO_PROCESS,
                 uid,
                 data_dir: data_dir.to_path_buf(),
                 open_chmod: None,
@@ -1309,8 +1351,9 @@ pub(crate) mod fake {
                                "dataDir": script.data_dir})
                     }
                     Some("start") => {
-                        script.unit = Some(running(&app, 4242));
-                        json!({"ok": true, "unit": format!("rast-app-{app}.service"), "pid": 4242})
+                        let pid = script.pid;
+                        script.unit = Some(running(&app, pid));
+                        json!({"ok": true, "unit": format!("rast-app-{app}.service"), "pid": pid})
                     }
                     Some("stop") => {
                         script.unit = None;
@@ -1338,7 +1381,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{running, FakeHelper};
+    use super::fake::{running, FakeHelper, NO_PROCESS};
     use super::*;
     use crate::config::{Config, FileConfig};
 
@@ -1518,7 +1561,7 @@ mod tests {
         let task = rig.run(&app);
 
         eventually("running", || app.status().state == "running").await;
-        assert_eq!(app.status().pid, Some(4242));
+        assert_eq!(app.status().pid, Some(NO_PROCESS));
         assert_eq!(helper.lifecycle(), ["prepare", "start"], "in this order");
         {
             let script = helper.script();
@@ -1689,6 +1732,50 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_secs(1));
     }
 
+    /// A server that runs is left alone: systemd is asked when its process
+    /// ends, not every few seconds.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_running_server_is_not_asked_about_until_it_ends() {
+        let sleeper = || {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap()
+        };
+        let mut first = sleeper();
+        let mut second = sleeper();
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(Some(1), &rig.data_dir(), me());
+        helper.script().pid = first.id();
+        let app = rig.app(true, helper.client());
+        let task = rig.run(&app);
+        eventually("running", || app.status().state == "running").await;
+        let asked = || helper.actions().iter().filter(|a| *a == "status").count();
+        tokio::time::sleep(POLL * 12).await;
+        assert_eq!(asked(), 0, "nothing happened, so nothing was asked");
+
+        // It crashes and systemd starts it again: RAST hears of it at once.
+        helper.script().unit = Some(running("probe", second.id()));
+        first.kill().unwrap();
+        first.wait().unwrap();
+        eventually("the new process", || app.status().pid == Some(second.id())).await;
+        assert_eq!(app.status().state, "running");
+        let settled = asked();
+        tokio::time::sleep(POLL * 12).await;
+        assert_eq!(asked(), settled, "the new process is watched too");
+
+        // The unit is gone for good: RAST starts it again.
+        helper.script().unit = None;
+        second.kill().unwrap();
+        second.wait().unwrap();
+        eventually("started again", || {
+            helper.actions().iter().filter(|a| *a == "start").count() == 2
+        })
+        .await;
+        stopped(&app, task).await;
+    }
+
     #[tokio::test]
     async fn status_follows_the_helper() {
         let rig = Rig::new(false).await;
@@ -1714,10 +1801,10 @@ mod tests {
         assert!(error.contains("exit status 1") && error.contains("cannot read its config"));
 
         // It runs again: the pid and the state follow, the last error clears.
-        helper.script().unit = Some(running("probe", 777));
+        helper.script().unit = Some(running("probe", NO_PROCESS + 1));
         eventually("running again", || {
             let s = app.status();
-            s.state == "running" && s.pid == Some(777)
+            s.state == "running" && s.pid == Some(NO_PROCESS + 1)
         })
         .await;
         assert_eq!(app.status().last_error, None);
@@ -1740,7 +1827,7 @@ mod tests {
         .await;
         eventually("running", || {
             let s = app.status();
-            s.state == "running" && s.pid == Some(4242)
+            s.state == "running" && s.pid == Some(NO_PROCESS)
         })
         .await;
         stopped(&app, task).await;
@@ -1810,7 +1897,7 @@ mod tests {
         assert_eq!(leases.count_for_app(&app.app_id), 1);
 
         // systemd starts it again under another pid.
-        helper.script().unit = Some(running("probe", 777));
+        helper.script().unit = Some(running("probe", NO_PROCESS + 1));
         eventually("the lease ended", || leases.count_for_app(&app.app_id) == 0).await;
         let snapshot = leases.snapshot(&app.app_id);
         assert_eq!(snapshot.ended[0].lease_id, lease.id);
@@ -1889,7 +1976,7 @@ mod tests {
         assert!(sessions.table().get(&session.id).is_some());
 
         // systemd starts it again under another pid.
-        helper.script().unit = Some(running("probe", 777));
+        helper.script().unit = Some(running("probe", NO_PROCESS + 1));
         eventually("the session ended", || {
             sessions.table().get(&session.id).is_none()
         })

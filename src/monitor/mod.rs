@@ -2,6 +2,13 @@
 //! container stats. A single process-wide sampler runs on the maintenance timer
 //! (`AppState`), so the cost does not grow with the number of open browser tabs.
 //!
+//! What only a person looks at (the processes, temperatures and containers) is
+//! collected while someone does: a page that gets the live samples holds a
+//! [`Viewer`], and [`Monitor::look`] says that a snapshot was asked for. With
+//! nobody there a sample is the totals that the history and the alerts need;
+//! reading every process and running `docker stats` around the clock was most
+//! of what an idle RAST did.
+//!
 //! Collection is best-effort: sysinfo constructors return `Result` in 0.40, and
 //! a missing `/proc`, permission error or failed Docker probe must never panic
 //! or take the server down. When the host sampler cannot produce data the
@@ -22,7 +29,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -59,6 +69,13 @@ const MAX_CORES: usize = 512;
 const TOP_PROCESSES: usize = 15;
 /// Re-read the account list (process owners) and sensor list this often.
 const SLOW_REFRESH: Duration = Duration::from_secs(300);
+/// How long a request for a snapshot counts as someone looking.
+const LOOKED_FOR: Duration = Duration::from_secs(60);
+/// Free disk space while nobody looks: often enough for the alerts, which are
+/// checked every half a minute.
+const DISKS_ALONE: Duration = Duration::from_secs(25);
+/// sysinfo needs some time between two looks at the processor's counters.
+const APART: Duration = Duration::from_secs(1);
 /// Most points one history answer carries.
 pub const MAX_HISTORY_POINTS: usize = 1440;
 
@@ -248,6 +265,26 @@ struct Inner {
     /// Finished buckets waiting for [`Monitor::save_history`].
     pending: Vec<HistoryRow>,
     os: Value,
+    /// The processes, in a sampler of their own: their share of the processor
+    /// is counted from their last look to this one, which may be long ago, and
+    /// `system` looks at the processor in between.
+    process_system: Option<System>,
+    details: Details,
+    /// When a snapshot was last asked for ([`Monitor::look`]).
+    looked_at: Option<Instant>,
+}
+
+/// What a snapshot shows besides the totals, from its last collection.
+#[derive(Debug, Clone, Default)]
+struct Details {
+    disks: Vec<Value>,
+    disks_failure: Option<String>,
+    disks_at: Option<Instant>,
+    sensors: Vec<Value>,
+    processes: Vec<Value>,
+    process_count: usize,
+    /// When the sensors and processes were read.
+    at: Option<Instant>,
 }
 
 impl Inner {
@@ -272,6 +309,9 @@ impl Inner {
             rollups: Rollups::default(),
             pending: Vec::new(),
             os: os_info(),
+            process_system: None,
+            details: Details::default(),
+            looked_at: None,
         }
     }
 }
@@ -287,6 +327,20 @@ pub struct Monitor {
     /// `sample()` copies it and does no I/O.
     gpu: Arc<gpu::GpuSampler>,
     inner: Mutex<Inner>,
+    /// Pages that get the live samples now ([`Viewer`]).
+    viewers: Arc<AtomicUsize>,
+    /// Someone came to look after a time of nobody: sample now.
+    wake: tokio::sync::Notify,
+}
+
+/// Held for as long as a page gets the live samples.
+#[derive(Debug)]
+pub struct Viewer(Arc<AtomicUsize>);
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Monitor {
@@ -301,6 +355,8 @@ impl Monitor {
             docker,
             gpu: gpu::GpuSampler::new(),
             inner: Mutex::new(Inner::new(SampleHistory::new(HISTORY_CAPACITY))),
+            viewers: Arc::new(AtomicUsize::new(0)),
+            wake: tokio::sync::Notify::new(),
         }))
     }
 
@@ -324,6 +380,52 @@ impl Monitor {
         match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// A page gets the live samples from now on, until the guard is dropped.
+    pub fn view(&self) -> Viewer {
+        self.viewers.fetch_add(1, Ordering::SeqCst);
+        self.look();
+        Viewer(self.viewers.clone())
+    }
+
+    /// Whether someone looks: a page gets the live samples, or a snapshot was
+    /// asked for a moment ago.
+    pub fn is_watched(&self) -> bool {
+        self.viewers.load(Ordering::SeqCst) > 0
+            || self
+                .lock()
+                .looked_at
+                .is_some_and(|at| at.elapsed() < LOOKED_FOR)
+    }
+
+    /// Someone is about to read the latest snapshot. When nobody did for a
+    /// while its processes, temperatures and disks are read now, and the
+    /// sampler takes a whole sample (with the containers) right after.
+    pub fn look(&self) {
+        let mut inner = self.lock();
+        inner.looked_at = Some(Instant::now());
+        let old = Duration::from_secs(self.interval_secs) * FRESH_INTERVAL_MULTIPLIER;
+        if inner.latest.is_none() || inner.details.at.is_some_and(|at| at.elapsed() < old) {
+            return;
+        }
+        collect_disks(&mut inner);
+        collect_details(&mut inner);
+        let details = inner.details.clone();
+        if let Some(latest) = inner.latest.as_mut() {
+            details.put_in(latest);
+        }
+        drop(inner);
+        self.wake.notify_one();
+    }
+
+    /// Resolves when a sample is wanted before its turn.
+    pub async fn woken(&self) {
+        self.wake.notified().await;
+        let last = self.lock().last_sample_at;
+        if let Some(rest) = last.and_then(|at| APART.checked_sub(at.elapsed())) {
+            tokio::time::sleep(rest).await;
         }
     }
 
@@ -447,18 +549,22 @@ impl Monitor {
         Ok(())
     }
 
-    /// Sample the host once and update the ring buffer / latest snapshot.
+    /// Sample the host once and update the ring buffer / latest snapshot: the
+    /// whole of it while someone looks, or when there is none yet.
     ///
     /// Never panics: every subsystem failure is recorded in `components` and,
     /// when the host sampler itself is unusable, in `unavailable`/`reason`.
     pub async fn sample(&self) -> Value {
         let ts = now_ms();
 
+        let watched = self.is_watched();
+
         // Phase 1: host metrics (synchronous, cheap). Keep the lock only while
         // mutating sampler state.
         let host = {
             let mut inner = self.lock();
-            collect_host(&mut inner)
+            let first = inner.latest.is_none();
+            collect_host(&mut inner, watched || first)
         };
 
         // Phase 2: container stats (may await the worker; never while holding
@@ -470,8 +576,7 @@ impl Monitor {
                 let inner = self.lock();
                 inner
                     .last_containers_at
-                    .map(|at| at.elapsed() >= CONTAINER_STATS_INTERVAL)
-                    .unwrap_or(true)
+                    .is_none_or(|at| watched && at.elapsed() >= CONTAINER_STATS_INTERVAL)
             };
             if due {
                 let result = self.collect_containers().await;
@@ -599,7 +704,7 @@ struct HostSample {
     process_count: usize,
 }
 
-fn collect_host(inner: &mut Inner) -> HostSample {
+fn collect_host(inner: &mut Inner, whole: bool) -> HostSample {
     let mut sample = HostSample::default();
 
     if inner.system.is_none() {
@@ -651,32 +756,20 @@ fn collect_host(inner: &mut Inner) -> HostSample {
     sample.physical_cores = System::physical_core_count().ok();
     sample.meminfo = procfs::read_meminfo();
 
-    // Account list and sensors change rarely: re-read them every few minutes.
-    let slow_due = inner
-        .slow_refresh_at
-        .is_none_or(|at| at.elapsed() >= SLOW_REFRESH);
-    if slow_due {
-        inner.slow_refresh_at = Some(Instant::now());
-        inner.users = Users::new_with_refreshed_list().ok();
-        inner.sensors = Components::new_with_refreshed_list().ok();
-    } else if let Some(sensors) = inner.sensors.as_mut() {
-        sensors.refresh(false);
+    if whole {
+        collect_details(inner);
     }
-    if let Some(sensors) = inner.sensors.as_ref() {
-        sample.sensors = sensor_list(sensors);
+    let disks_due = |at: Instant| at.elapsed() >= DISKS_ALONE;
+    if whole || inner.details.disks_at.is_none_or(disks_due) {
+        collect_disks(inner);
     }
-
-    if let Some(system) = inner.system.as_mut() {
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing()
-                .with_cpu()
-                .with_memory()
-                .with_user(UpdateKind::OnlyIfNotSet),
-        );
-        sample.process_count = system.processes().len();
-        sample.processes = top_processes(system, inner.users.as_ref(), sample.cpu_cores);
+    let details = inner.details.clone();
+    sample.sensors = details.sensors;
+    sample.processes = details.processes;
+    sample.process_count = details.process_count;
+    sample.disks = details.disks;
+    if let Some(failure) = details.disks_failure {
+        sample.failures.push(("disks".into(), failure));
     }
 
     match System::load_average() {
@@ -697,38 +790,6 @@ fn collect_host(inner: &mut Inner) -> HostSample {
         Err(error) => sample
             .failures
             .push(("uptime".into(), format!("uptime unavailable: {error}"))),
-    }
-
-    match Disks::new_with_refreshed_list() {
-        Ok(disks) => {
-            for disk in &disks {
-                if sample.disks.len() >= MAX_DISKS {
-                    break;
-                }
-                let mount = disk.mount_point().display().to_string();
-                let filesystem = disk.file_system().to_string_lossy().into_owned();
-                // Hide overlay/tmpfs/container-runtime internals for every
-                // account (host runtime layout, not user storage).
-                if is_hidden_disk(&mount, &filesystem) {
-                    continue;
-                }
-                let total = disk.total_space();
-                let available = disk.available_space();
-                sample.disks.push(json!({
-                    "mount": mount,
-                    "filesystem": filesystem,
-                    "name": disk.name().to_string_lossy(),
-                    "totalBytes": total,
-                    "availableBytes": available,
-                    "usedBytes": total.saturating_sub(available),
-                    "removable": disk.is_removable(),
-                    "readOnly": disk.is_read_only(),
-                }));
-            }
-        }
-        Err(error) => sample
-            .failures
-            .push(("disks".into(), format!("cannot read disks: {error}"))),
     }
 
     // Network throughput from cumulative counters. The first sample has no
@@ -804,6 +865,95 @@ fn collect_host(inner: &mut Inner) -> HostSample {
     }
 
     sample
+}
+
+/// The processes and temperatures, for whoever looks.
+fn collect_details(inner: &mut Inner) {
+    // Account list and sensors change rarely: re-read them every few minutes.
+    let slow_due = inner
+        .slow_refresh_at
+        .is_none_or(|at| at.elapsed() >= SLOW_REFRESH);
+    if slow_due {
+        inner.slow_refresh_at = Some(Instant::now());
+        inner.users = Users::new_with_refreshed_list().ok();
+        inner.sensors = Components::new_with_refreshed_list().ok();
+    } else if let Some(sensors) = inner.sensors.as_mut() {
+        sensors.refresh(false);
+    }
+    if let Some(sensors) = inner.sensors.as_ref() {
+        inner.details.sensors = sensor_list(sensors);
+    }
+
+    if inner.process_system.is_none() {
+        let kind = RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage());
+        inner.process_system = System::new_with_specifics(kind).ok();
+    }
+    if let Some(system) = inner.process_system.as_mut() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet),
+        );
+        let cores = system.cpus().len().max(1);
+        inner.details.process_count = system.processes().len();
+        inner.details.processes = top_processes(system, inner.users.as_ref(), cores);
+    }
+    inner.details.at = Some(Instant::now());
+}
+
+/// Each disk's space.
+fn collect_disks(inner: &mut Inner) {
+    let mut found = Vec::new();
+    inner.details.disks_failure = None;
+    match Disks::new_with_refreshed_list() {
+        Ok(disks) => {
+            for disk in &disks {
+                if found.len() >= MAX_DISKS {
+                    break;
+                }
+                let mount = disk.mount_point().display().to_string();
+                let filesystem = disk.file_system().to_string_lossy().into_owned();
+                // Hide overlay/tmpfs/container-runtime internals for every
+                // account (host runtime layout, not user storage).
+                if is_hidden_disk(&mount, &filesystem) {
+                    continue;
+                }
+                let total = disk.total_space();
+                let available = disk.available_space();
+                found.push(json!({
+                    "mount": mount,
+                    "filesystem": filesystem,
+                    "name": disk.name().to_string_lossy(),
+                    "totalBytes": total,
+                    "availableBytes": available,
+                    "usedBytes": total.saturating_sub(available),
+                    "removable": disk.is_removable(),
+                    "readOnly": disk.is_read_only(),
+                }));
+            }
+        }
+        Err(error) => {
+            inner.details.disks_failure = Some(format!("cannot read disks: {error}"));
+        }
+    }
+    inner.details.disks = found;
+    inner.details.disks_at = Some(Instant::now());
+}
+
+impl Details {
+    /// Put these in a snapshot made earlier, in place of its own.
+    fn put_in(self, snapshot: &mut Value) {
+        if snapshot["unavailable"] != false {
+            return;
+        }
+        snapshot["disks"] = Value::Array(self.disks);
+        snapshot["temperatures"] = Value::Array(self.sensors);
+        snapshot["processes"] = Value::Array(self.processes);
+        snapshot["host"]["processCount"] = json!(self.process_count);
+    }
 }
 
 /// Interfaces worth listing: not the loopback, not the one-per-container
@@ -1345,6 +1495,8 @@ mod tests {
             docker: None,
             gpu: gpu::GpuSampler::new(),
             inner: Mutex::new(Inner::new(history)),
+            viewers: Arc::new(AtomicUsize::new(0)),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -1677,6 +1829,81 @@ mod tests {
         let containers = monitor.containers();
         assert_eq!(containers["available"], false);
         assert!(containers["containers"].as_array().unwrap().is_empty());
+    }
+
+    /// Nobody looks: a sample is the totals, and what only a page shows stays
+    /// as it was. Someone comes: it is read before they see it.
+    #[tokio::test]
+    async fn processes_are_read_while_someone_looks() {
+        let monitor = Monitor::new(&test_config()).unwrap();
+        let read_at = |monitor: &Monitor| monitor.lock().details.at.unwrap();
+        // The first sample is whole: there is something to show from the start.
+        let first = monitor.sample().await;
+        assert!(!first["processes"].as_array().unwrap().is_empty());
+        assert!(first["host"]["processCount"].as_u64().unwrap() > 0);
+        assert!(!monitor.is_watched());
+
+        let before = read_at(&monitor);
+        let alone = monitor.sample().await;
+        assert_eq!(read_at(&monitor), before, "no process was read for nobody");
+        assert_eq!(alone["processes"], first["processes"]);
+        assert!(alone["host"]["memoryUsed"].as_u64().unwrap() > 0);
+        assert!(monitor.history("cpu", 10).await.unwrap()["points"][1]["ts"].is_i64());
+
+        // A page opens: whole samples for as long as it stays.
+        let page = monitor.view();
+        assert!(monitor.is_watched());
+        monitor.sample().await;
+        let seen = read_at(&monitor);
+        assert!(seen > before);
+        drop(page);
+        // It counts as looking for a little while longer, then no more.
+        assert!(monitor.is_watched());
+        let past = Instant::now().checked_sub(LOOKED_FOR).unwrap();
+        monitor.lock().looked_at = Some(past);
+        assert!(!monitor.is_watched());
+        monitor.sample().await;
+        assert_eq!(read_at(&monitor), seen);
+    }
+
+    #[tokio::test]
+    async fn an_old_snapshot_is_made_new_before_it_is_shown() {
+        let monitor = Monitor::new(&test_config()).unwrap();
+        monitor.sample().await;
+        // Fresh enough: nothing is read again, and nobody is woken.
+        monitor.look();
+        let soon = Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, monitor.woken()).await.is_err());
+
+        // Nobody looked for a while; the processes shown then are long gone.
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap();
+        {
+            let mut inner = monitor.lock();
+            inner.details.at = Some(old);
+            let latest = inner.latest.as_mut().unwrap();
+            latest["processes"] = json!([{"pid": 1, "name": "gone"}]);
+            latest["host"]["processCount"] = json!(1);
+        }
+        monitor.look();
+        let shown = monitor.latest().unwrap();
+        assert!(shown["host"]["processCount"].as_u64().unwrap() >= 1);
+        assert_ne!(shown["processes"][0]["name"], "gone");
+        assert!(shown["temperatures"].is_array() && shown["disks"].is_array());
+        // And a whole sample follows, a moment after the last one.
+        tokio::time::timeout(APART * 5, monitor.woken())
+            .await
+            .expect("the sampler is woken");
+        assert!(monitor.lock().last_sample_at.unwrap().elapsed() >= APART);
+    }
+
+    #[test]
+    fn details_leave_an_unavailable_snapshot_as_it_is() {
+        let mut snapshot = json!({"unavailable": true, "host": null, "disks": []});
+        let before = snapshot.clone();
+        Details::default().put_in(&mut snapshot);
+        assert_eq!(snapshot, before);
     }
 
     #[test]

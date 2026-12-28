@@ -78,7 +78,7 @@ rast.service (uid rast)                    rast-terminal.service (root)
    2    bind host/host.sock (0660, group pkg)
    3 ── {"do":"start", …token…} ───────────►  /run/rast-apps/agent/{env,token} (root 0400)
                                               systemd-run --unit=rast-app-agent … (fixed template)
-   4    every 5 s {"do":"status"} ─────────►  systemctl show 'rast-app-*.service'
+   4    its end {"do":"status"} ───────────►  systemctl show 'rast-app-*.service'
    5    proxy: connect app/app.sock,
         SO_PEERCRED uid == rast-app-agent
                                            rast-app-agent.service (uid rast-app-agent)
@@ -307,7 +307,9 @@ Non-secret variables (`--setenv`): `PATH=/usr/local/bin:/usr/bin:/bin`,
 
 ### 4.8 Status and logs
 
-- RAST asks `status` every 5 s while any app has a server, and on demand.
+- RAST asks `status` when an app's process ends (the kernel tells it, through
+  the process's pidfd), every 5 s while an app is not running, every 2 minutes
+  otherwise, and on demand.
   It maps unit states to `ServerStatus` (no field removed):
 
   | Unit | `state` |

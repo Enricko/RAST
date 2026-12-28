@@ -252,13 +252,24 @@ fn spawn_maintenance(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick: u64 = 0;
         loop {
-            ticker.tick().await;
+            let in_turn = tokio::select! {
+                _ = ticker.tick() => true,
+                // Someone opened RAST after a time of nobody looking.
+                () = monitor.woken() => false,
+            };
             let snapshot = monitor.sample().await;
-            events.publish("monitor", snapshot);
+            // Every open page gets a copy: none is made for nobody.
+            if monitor.is_watched() {
+                events.publish("monitor", snapshot);
+            }
             // Saved 24 h / 7 d / 30 d history: finished buckets, then (hourly)
             // trim rows past their resolution's retention.
             if let Err(e) = monitor.save_history(&db).await {
                 tracing::warn!(error = %e, "saving monitor history failed");
+            }
+            if !in_turn {
+                ticker.reset();
+                continue;
             }
             tick = tick.wrapping_add(1);
             if tick.is_multiple_of((3600 / interval_secs.max(1)).max(1)) {

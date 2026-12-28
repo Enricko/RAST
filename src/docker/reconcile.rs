@@ -21,7 +21,11 @@
 //! *reads* state: it never mutates containers, the database or management
 //! records.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -34,9 +38,14 @@ use crate::{
     events::EventBus,
 };
 
-/// How often managed applications are compared with Docker (see
-/// `docs/REALTIME.md`: a low-frequency reconciler every 5 s).
+/// How often managed applications are compared with Docker while nothing else
+/// says when something changed (see `docs/REALTIME.md`).
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// And while Docker's own change stream is open ([`super::watch`]): every
+/// change asks for a pass then, and each pass runs `docker` twice, so this one
+/// is only there for what a stream may have missed.
+pub const FOLLOWED_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Container identity used for change detection. Ordered by name so a plain
 /// reorder of `docker ps` output never produces a false positive.
@@ -181,12 +190,19 @@ pub(crate) async fn reconciler_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous: Option<Observation> = None;
     let mut ticks: u64 = 0;
+    let mut looked_at = Instant::now();
 
     loop {
         tokio::select! {
-            _ = ticker.tick() => {}
+            _ = ticker.tick() => {
+                let known = previous.is_some() && docker.is_followed();
+                if known && looked_at.elapsed() < FOLLOWED_INTERVAL {
+                    continue;
+                }
+            }
             _ = notify.notified() => {}
         }
+        looked_at = Instant::now();
         let current = observe(&db, &docker).await;
         if let Some(previous) = previous.as_ref() {
             let published = publish_changes(previous, &current, &events);
@@ -705,6 +721,61 @@ mod tests {
         assert_eq!(event.data["containers"][0]["state"], "exited");
         assert!(calls.load(Ordering::SeqCst) >= 2);
         let _ = handle.await;
+        worker.abort();
+    }
+
+    /// While Docker tells about its changes, the reconciler runs `docker` when
+    /// it is told to and leaves it alone otherwise.
+    #[tokio::test]
+    async fn a_followed_docker_is_not_asked_again_and_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("worker.sock");
+        std::fs::create_dir_all(dir.path().join("data/apps")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let worker = fake_worker(socket.clone(), move |request| match request.op {
+            WorkerOp::Version => Reply::Ok(json!({"version": "26.1.4"})),
+            WorkerOp::PsAll => {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Reply::Ok(json!({"items": []}))
+            }
+            _ => Reply::Error("invalid_request", "unsupported op"),
+        });
+        let docker = DockerManager::new(&manager_config(&dir.path().join("data"), &socket));
+        let pool = db::connect(&dir.path().join("reconcile.db"), 2)
+            .await
+            .unwrap();
+        docker.set_followed(true);
+        let looping = docker.clone();
+        let handle = tokio::spawn(async move {
+            let every = StdDuration::from_millis(20);
+            reconciler_loop(pool, looping, EventBus::new(), every, None).await;
+        });
+        let seen = |wanted: usize| {
+            let calls = calls.clone();
+            async move {
+                for _ in 0..200 {
+                    if calls.load(Ordering::SeqCst) >= wanted {
+                        return;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(20)).await;
+                }
+                panic!("only {} passes", calls.load(Ordering::SeqCst));
+            }
+        };
+        // The first look, then none by itself.
+        seen(1).await;
+        tokio::time::sleep(StdDuration::from_millis(400)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A change Docker told about: one more.
+        docker.request_reconcile();
+        seen(2).await;
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The stream ended: it looks by itself again.
+        docker.set_followed(false);
+        seen(5).await;
+        handle.abort();
         worker.abort();
     }
 

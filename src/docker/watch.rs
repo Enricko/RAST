@@ -11,8 +11,10 @@
 //! * images and volumes: `docker.inventory {kind: "images"|"volumes"}`.
 //!
 //! Changes arriving together (a compose project starting) are announced once
-//! per [`COALESCE`]. A missing worker or Docker is tried again with a growing
-//! pause; the reconciler's regular pass covers the gap.
+//! per [`COALESCE`]. While the stream is open the reconciler looks by itself
+//! only once in a while; when it ends (Docker or the worker stopped) the
+//! reconciler looks at once and every few seconds again. A missing worker or
+//! Docker is tried again with a growing pause.
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -47,6 +49,7 @@ async fn follow(docker: Arc<DockerManager>, events: EventBus) {
             Ok(mut stream) => {
                 tracing::debug!("following Docker's changes");
                 let opened = Instant::now();
+                docker.set_followed(true);
                 // Whatever changed while nobody was listening.
                 docker.request_reconcile();
                 let mut pending: BTreeSet<&'static str> = BTreeSet::new();
@@ -66,7 +69,10 @@ async fn follow(docker: Arc<DockerManager>, events: EventBus) {
                         _ = events.shutdown_signal() => return,
                     }
                 }
+                docker.set_followed(false);
                 announce(&docker, &events, &mut pending);
+                // Docker may be gone: say so now.
+                docker.request_reconcile();
                 tracing::debug!("Docker's change stream ended");
                 if opened.elapsed() >= HEALTHY_AFTER {
                     pause = RETRY_FIRST;

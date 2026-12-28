@@ -133,9 +133,10 @@ Rules:
   changes in every folder it asked `/api/files` for, and asks again after a
   reconnect. Watching both trees whole (as on macOS, where it costs nothing)
   would read through every folder at each start: minutes on a hard disk.
-* **Containers:** a low-frequency reconciler compares managed application state
-  every 5 s (and after reconnect) and emits `app.changed` when it differs.
-  Docker events are used for per-container changes where available.
+* **Containers:** RAST follows Docker's own event stream; a reconciler compares
+  managed application state after each change and emits `app.changed` when it
+  differs. It also looks by itself: once a minute while the stream is open,
+  every 5 s while there is none (Docker or the worker stopped).
 * **Logs:** `GET /api/apps/{id}/logs/stream` is an admin SSE stream with a
   bounded ring buffer (last ~500 lines) and rotation-safe incremental reads.
 

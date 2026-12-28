@@ -18,7 +18,10 @@ pub mod watch;
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -103,6 +106,8 @@ pub struct DockerManager {
     /// Wakes the background reconciler for an immediate tick (published as
     /// `app.changed`/`docker.changed` by [`reconcile`]).
     reconcile: Arc<Notify>,
+    /// Docker's change stream is open ([`watch`]).
+    followed: AtomicBool,
 }
 
 impl DockerManager {
@@ -115,6 +120,7 @@ impl DockerManager {
             quick_timeout: protocol::QUICK_OP_TIMEOUT,
             compose_timeout: protocol::COMPOSE_OP_TIMEOUT,
             reconcile: Arc::new(Notify::new()),
+            followed: AtomicBool::new(false),
         })
     }
 
@@ -220,6 +226,16 @@ impl DockerManager {
     /// Multiple requests before the next tick coalesce into one pass.
     pub fn request_reconcile(&self) {
         self.reconcile.notify_one();
+    }
+
+    /// Whether Docker tells about its changes by itself now ([`watch`]): each
+    /// one asks for a reconciler pass, so nobody has to look for them.
+    pub(crate) fn is_followed(&self) -> bool {
+        self.followed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_followed(&self, open: bool) {
+        self.followed.store(open, Ordering::Relaxed);
     }
 
     /// Handle used by [`reconcile::reconciler_loop`] to wait for on-demand runs.
@@ -605,6 +621,7 @@ mod tests {
             quick_timeout: timeout,
             compose_timeout: timeout,
             reconcile: Arc::new(Notify::new()),
+            followed: AtomicBool::new(false),
         })
     }
 
