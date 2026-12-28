@@ -78,12 +78,6 @@ if ! grep -qw memory /sys/fs/cgroup/cgroup.controllers 2>/dev/null || ! [ -d /ru
   echo unsupported
   exit 0
 fi
-# The kernel ends one program: everybody else's terminal stays open. Units
-# written since say so themselves.
-T=rast-terminal.service
-if systemctl show -p LoadState -p OOMPolicy "$T" 2>/dev/null | sort | tr '\n' ' ' | grep -q '^LoadState=loaded OOMPolicy=stop '; then
-  (umask 022; mkdir -p "/run/systemd/system/$T.d" && printf '[Service]\nOOMPolicy=continue\n' >"/run/systemd/system/$T.d/{OOM_FILE}") && systemctl daemon-reload
-fi
 umask 027
 mkdir -p "$D" && chown root:{gid} "$D" && chmod 2750 "$D" || exit 1
 printf %s '{orders}' | base64 -d >"$D/{ORDERS_FILE}.new" && mv -f "$D/{ORDERS_FILE}.new" "$D/{ORDERS_FILE}" || exit 1
@@ -100,6 +94,12 @@ fi
 systemctl reset-failed "$U" 2>/dev/null
 systemd-run --quiet --collect --unit={UNIT} --service-type=exec{properties} -- {binary} overload guard || exit 1
 printf %s {build} >"$D/build"
+# The kernel ends one program: everybody else's terminal stays open. Units
+# written since say so themselves.
+T=rast-terminal.service
+if systemctl show -p LoadState -p OOMPolicy "$T" 2>/dev/null | sort | tr '\n' ' ' | grep -q '^LoadState=loaded OOMPolicy=stop '; then
+  (umask 022; mkdir -p "/run/systemd/system/$T.d" && printf '[Service]\nOOMPolicy=continue\n' >"/run/systemd/system/$T.d/{OOM_FILE}") && systemctl daemon-reload
+fi
 echo runs
 "#
     )
