@@ -64,7 +64,7 @@ use tokio::{
 };
 
 pub use limits::Limits;
-pub use program::{Program, CODE, DB_STUDIO, EDITOR, MYSQL, PHONE, PHPMYADMIN};
+pub use program::{Program, ALL, CODE, DB_STUDIO, EDITOR, MYSQL, PHONE, PHPMYADMIN};
 pub use workspaces::Workspaces;
 
 /// The App Center package that brings code-server.

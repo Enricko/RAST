@@ -15052,3 +15052,418 @@ async fn copies_restores_and_zips_meet_names_that_are_taken() {
         assert!(status.is_client_error(), "{paths} {status}: {body}");
     }
 }
+
+/// The guard of overload protection, played by the test: it reads its orders
+/// and answers in its state file, as `rast overload guard` does.
+struct PlayedGuard {
+    dir: tempfile::TempDir,
+    state: std::sync::Arc<std::sync::Mutex<rast::overload::types::State>>,
+}
+
+impl PlayedGuard {
+    fn new(server: &TestServer) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        server.state.overload.play(dir.path());
+        let guard = Self {
+            dir,
+            state: Default::default(),
+        };
+        guard.change(|state| state.format = 1);
+        guard
+    }
+
+    fn change(&self, how: impl FnOnce(&mut rast::overload::types::State)) {
+        let mut state = self.state.lock().unwrap();
+        how(&mut state);
+        let new = self.dir.path().join("state.new");
+        std::fs::write(&new, serde_json::to_vec(&*state).unwrap()).unwrap();
+        std::fs::rename(new, self.dir.path().join("state.json")).unwrap();
+    }
+
+    fn orders(&self) -> rast::overload::types::Orders {
+        let bytes = std::fs::read(self.dir.path().join("orders.json")).unwrap();
+        rast::overload::types::Orders::parse(&bytes).unwrap()
+    }
+
+    /// Something took too much a while ago, and is held.
+    fn hold(&self, id: u64, path: &str, way: rast::overload::types::Way) {
+        self.hold_at(id, path, way, db::now_ms() - 10_000);
+    }
+
+    fn hold_at(&self, id: u64, path: &str, way: rast::overload::types::Way, since: i64) {
+        use rast::overload::types::{Culprit, Event, Hold, Kind, What};
+        let hold = Hold {
+            id,
+            path: path.into(),
+            kind: Kind::Memory,
+            way,
+            since,
+            culprit: Some(Culprit {
+                name: "node".into(),
+                pid: 77,
+                processes: 3,
+            }),
+            apart: way == rast::overload::types::Way::Paused,
+            used: 24_000_000_000,
+            limit: 25_000_000_000,
+            ending: false,
+        };
+        self.change(|state| {
+            state.holds.push(hold.clone());
+            state.events.push(Event {
+                seq: id,
+                at: since,
+                total: 33_000_000_000,
+                ..Event::about(What::Began, hold)
+            });
+        });
+    }
+
+    /// Carries out one order, as soon as it comes.
+    fn answer(&self, seq: u64) -> tokio::task::JoinHandle<()> {
+        use rast::overload::types::{Event, Orders, State, What, Wish};
+        let (dir, state) = (self.dir.path().to_path_buf(), self.state.clone());
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let Ok(bytes) = std::fs::read(dir.join("orders.json")) else {
+                    continue;
+                };
+                let Some(order) = Orders::parse(&bytes)
+                    .ok()
+                    .and_then(|orders| orders.orders.into_iter().find(|o| o.seq == seq))
+                else {
+                    continue;
+                };
+                let write = |bytes: Vec<u8>| {
+                    std::fs::write(dir.join("state.new"), bytes).unwrap();
+                    std::fs::rename(dir.join("state.new"), dir.join("state.json")).unwrap();
+                };
+                if order.wish == Wish::End {
+                    // A big program takes a while.
+                    let bytes = {
+                        let mut state = state.lock().unwrap();
+                        state.done = seq;
+                        let ending = state.holds.iter_mut().find(|h| h.id == order.hold);
+                        ending.unwrap().ending = true;
+                        serde_json::to_vec(&*state).unwrap()
+                    };
+                    write(bytes);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                let bytes = {
+                    let mut state: std::sync::MutexGuard<'_, State> = state.lock().unwrap();
+                    let at = state.holds.iter().position(|h| h.id == order.hold);
+                    let hold = state.holds.remove(at.unwrap());
+                    let what = match order.wish {
+                        Wish::End => What::Ended,
+                        Wish::Free => What::Freed,
+                    };
+                    state.done = seq;
+                    state.events.push(Event {
+                        seq: 100 + seq,
+                        at: db::now_ms(),
+                        ..Event::about(what, hold)
+                    });
+                    serde_json::to_vec(&*state).unwrap()
+                };
+                write(bytes);
+                return;
+            }
+            panic!("order {seq} never came");
+        })
+    }
+}
+
+/// Control Panel → Overload protection: administrators see what is held,
+/// are told once, and what they choose reaches the guard.
+#[tokio::test]
+async fn overload_protection_tells_administrators_and_does_what_they_choose() {
+    use rast::overload::types::Way;
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("dana", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let dana = server.login("dana", USER_PASSWORD).await;
+    let get = |path: &'static str| server.request("GET", path, None, admin.headers());
+
+    for (method, path, body) in [
+        ("GET", "/api/overload", None),
+        ("GET", "/api/overload/programs", None),
+        (
+            "PUT",
+            "/api/overload",
+            Some(json!({"enabled": false, "never": []})),
+        ),
+        (
+            "POST",
+            "/api/overload/holds/1",
+            Some(json!({"action": "end"})),
+        ),
+    ] {
+        let (status, _, _) = server
+            .request(method, path, body, dana.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // On by default. A RAST that is not the server's own service leaves the
+    // server alone.
+    let (status, _, view) = get("/api/overload").await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["enabled"], true);
+    assert_eq!(view["status"], "starting");
+    assert_eq!(view["holds"], json!([]));
+
+    let guard = PlayedGuard::new(&server);
+    guard.hold(1, "system.slice/rast-terminal.service", Way::Paused);
+    guard.hold(2, "system.slice/shop.service", Way::Ceiling);
+    let (_, _, view) = get("/api/overload").await;
+    assert_eq!(view["status"], "on", "{view}");
+    let held = view["holds"].as_array().unwrap();
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0]["who"], "node in Terminal");
+    assert_eq!(held[0]["way"], "paused");
+    assert_eq!(
+        (&held[0]["canEnd"], &held[0]["canRestart"]),
+        (&json!(true), &json!(false)),
+        "everybody's shells run in there"
+    );
+    assert_eq!(held[1]["who"], "shop");
+    assert_eq!(
+        (&held[1]["canEnd"], &held[1]["canRestart"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(
+        held[1]["program"],
+        json!({"sort": "service", "name": "shop.service"})
+    );
+
+    // Told once each, with the way to the page; RAST Pro's channels hear it
+    // too.
+    let (_, _, _) = get("/api/overload").await;
+    let (_, _, bell) = get("/api/notifications").await;
+    let mut titles: Vec<&str> = bell["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["title"].as_str().unwrap())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles,
+        [
+            "RAST limited the memory of shop",
+            "RAST paused node in Terminal"
+        ],
+        "{bell}"
+    );
+    let note = &bell["items"][0];
+    assert_eq!(note["appId"], "controlpanel", "{note}");
+    assert!(note.to_string().contains("\"tab\":\"overload\""), "{note}");
+    let logged = server.state.alerts.since(None);
+    assert_eq!(logged.events.len(), 2);
+    assert!(logged.events[0].key.starts_with("overload:held:Memory:"));
+    let (_, _, theirs) = server
+        .request("GET", "/api/notifications", None, dana.headers())
+        .await;
+    assert_eq!(theirs["items"], json!([]), "{theirs}");
+
+    // The service itself is restarted, not ended.
+    let act = |id: u64, action: &'static str| {
+        server.request(
+            "POST",
+            match id {
+                1 => "/api/overload/holds/1",
+                2 => "/api/overload/holds/2",
+                203 => "/api/overload/holds/203",
+                _ => "/api/overload/holds/9",
+            },
+            Some(json!({ "action": action })),
+            admin.headers_with_csrf(),
+        )
+    };
+    let (status, _, body) = act(2, "end").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, _) = act(9, "end").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = act(1, "explode").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // End the one, let the other go on for an hour.
+    let answered = guard.answer(1);
+    let (status, _, view) = act(1, "end").await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["holds"][0]["ending"], true);
+    answered.await.unwrap();
+    let (_, _, view) = get("/api/overload").await;
+    assert_eq!(view["holds"].as_array().unwrap().len(), 1);
+    assert_eq!(view["recent"][0]["who"], "node in Terminal");
+    assert_eq!(view["recent"][0]["over"]["what"], "ended");
+    assert_eq!(view["recent"][0]["over"]["by"], "admin");
+    let answered = guard.answer(2);
+    let (status, _, view) = act(2, "free").await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    answered.await.unwrap();
+    assert_eq!(view["holds"], json!([]));
+    assert_eq!(view["free"][0]["label"], "shop");
+    let free = &guard.orders().free[0];
+    assert_eq!(free.0, "shop.service");
+    let left = free.1 - db::now_ms();
+    assert!((3_500_000..=3_600_000).contains(&left), "{left}");
+
+    // The hour can be ended early.
+    let again = json!({"enabled": true, "never": [], "free": []});
+    let (status, _, view) = server
+        .request(
+            "PUT",
+            "/api/overload",
+            Some(again),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["free"], json!([]));
+    assert!(guard.orders().free.is_empty());
+    guard.hold_at(203, "system.slice/shop.service", Way::Paused, db::now_ms());
+    let answered = guard.answer(3);
+    let (status, _, _) = act(203, "free").await;
+    assert_eq!(status, StatusCode::OK);
+    answered.await.unwrap();
+
+    // It took the last of the memory after all: it is held again, that is
+    // told again, and the hour is over.
+    guard.hold_at(207, "system.slice/shop.service", Way::Paused, db::now_ms());
+    let (_, _, view) = get("/api/overload").await;
+    assert_eq!(view["free"], json!([]), "{view}");
+    assert_eq!(view["holds"][0]["who"], "node in shop");
+    let (_, _, bell) = get("/api/notifications").await;
+    assert_eq!(bell["items"].as_array().unwrap().len(), 3, "{bell}");
+    guard.change(|state| state.holds.clear());
+
+    // Never limited: the names reach the guard.
+    let never = json!([
+        {"sort": "service", "name": "mysql.service"},
+        {"sort": "service", "name": "mysql.service"},
+        {"sort": "account", "name": "1000"},
+    ]);
+    let put = |body: Value| {
+        server.request(
+            "PUT",
+            "/api/overload",
+            Some(body),
+            admin.headers_with_csrf(),
+        )
+    };
+    let (status, _, view) = put(json!({"enabled": true, "never": never})).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["never"].as_array().unwrap().len(), 2);
+    assert_eq!(view["never"][0]["label"], "mysql");
+    assert_eq!(guard.orders().never, ["mysql.service", "user-1000.slice"]);
+    for name in ["../evil.service", "", "a/b"] {
+        let never = json!([{"sort": "service", "name": name}]);
+        let (status, _, _) = put(json!({"enabled": true, "never": never})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}");
+    }
+    let (_, _, running) = get("/api/overload/programs").await;
+    assert!(running["items"].is_array(), "{running}");
+
+    // Off: nothing is held, and the page says so.
+    let (status, _, view) = put(json!({"enabled": false, "never": []})).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(
+        (&view["enabled"], &view["status"]),
+        (&json!(false), &json!("off"))
+    );
+
+    // Everything is in the activity log.
+    let (_, _, log) = get("/api/logs?perPage=100").await;
+    let log = log.to_string();
+    for action in [
+        "overload.limit",
+        "overload.end",
+        "overload.free",
+        "overload.update",
+    ] {
+        assert!(log.contains(action), "{action}");
+    }
+}
+
+/// What the guard did before RAST restarted, or before the server did, is
+/// neither told again nor left open.
+#[tokio::test]
+async fn overload_protection_carries_on_after_a_restart() {
+    use rast::overload::types::Way;
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let guard = PlayedGuard::new(&server);
+    guard.hold(1, "system.slice/shop.service", Way::Ceiling);
+    let titles = |server: &TestServer, admin: &Session| {
+        let (state, id) = (server.state.clone(), admin.user_id);
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT title FROM notifications WHERE user_id = ? ORDER BY id",
+            )
+            .bind(id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap()
+        }
+    };
+    let view = |server: &TestServer| {
+        let state = server.state.clone();
+        async move { rast::overload::service::view(&state).await }
+    };
+    view(&server).await;
+    assert_eq!(titles(&server, &admin).await.len(), 1);
+
+    // RAST restarts: the same limit is still there.
+    let mut again = server.state.clone();
+    again.overload = Default::default();
+    again.overload.play(guard.dir.path());
+    let shown = rast::overload::service::view(&again).await;
+    assert_eq!(shown["holds"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["recent"], json!([]));
+    assert_eq!(titles(&server, &admin).await.len(), 1, "told once");
+
+    // The guard is gone with its limit, and starts counting again.
+    guard.change(|state| {
+        state.holds.clear();
+        state.events.clear();
+    });
+    let shown = rast::overload::service::view(&again).await;
+    assert_eq!(shown["recent"][0]["over"]["what"], "gone", "{shown}");
+    guard.hold(1, "system.slice/game.service", Way::Ceiling);
+    let shown = rast::overload::service::view(&again).await;
+    assert_eq!(shown["holds"][0]["who"], "game");
+    // The same program again within the hour is no news.
+    guard.hold(5, "system.slice/game.service", Way::Ceiling);
+    rast::overload::service::view(&again).await;
+    let told = titles(&server, &admin).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+
+    // A full memory that several programs share.
+    guard.change(|state| {
+        state.events.push(rast::overload::types::Event {
+            seq: 6,
+            at: db::now_ms(),
+            biggest: vec![
+                ("system.slice/mysql.service".into(), 8_000_000_000),
+                ("system.slice/shop.service".into(), 6_000_000_000),
+            ],
+            total: 16_000_000_000,
+            ..rast::overload::types::Event::new(rast::overload::types::What::Crowded)
+        });
+    });
+    let shown = rast::overload::service::view(&again).await;
+    assert_eq!(shown["recent"][0]["crowded"], true, "{shown}");
+    assert_eq!(shown["recent"][0]["biggest"][0][0], "mysql");
+    let told = titles(&server, &admin).await;
+    let full = "The server's memory is full".to_string();
+    assert!(told.contains(&full), "{told:?}");
+}

@@ -75,6 +75,7 @@ export const PAGES: PageInfo[] = [
   { id: "network", label: "Network", icon: "network", tint: "teal", adminOnly: true },
   { id: "security", label: "Security", icon: "shield", tint: "red", adminOnly: true },
   { id: "alerts", label: "Alerts", icon: "bell", tint: "red", adminOnly: true },
+  { id: "overload", label: "Overload protection", icon: "gauge", tint: "orange", adminOnly: true },
   { id: "update", label: "Update", icon: "download", tint: "green", adminOnly: true },
   { id: "settings", label: "Settings", icon: "settings", tint: "slate", adminOnly: true },
 ];
@@ -88,7 +89,7 @@ export const GROUPS: NavGroup[] = [
   { id: "sharing", label: "Users & Files", tabs: ["users", "shares", "links", "storage"] },
   { id: "connectivity", label: "Network & Security", tabs: ["network", "security"] },
   { id: "services", label: "Services", tabs: ["mail"] },
-  { id: "system", label: "System", tabs: ["components", "hardware", "alerts", "update", "settings"] },
+  { id: "system", label: "System", tabs: ["components", "hardware", "alerts", "overload", "update", "settings"] },
 ];
 
 /** A group with the pages this account may open, in the group's order. */
@@ -138,6 +139,8 @@ export function pageDescription(id: string, isAdmin: boolean): string {
       return "Video encoders, who uses them and which apps may";
     case "alerts":
       return "Rules for disks, CPU, memory and containers, and where alerts go: email and, with RAST Pro, chats and webhooks";
+    case "overload":
+      return "Keeps one program from taking the whole server down";
     case "update":
       return "RAST version and updates";
     case "settings":
@@ -188,6 +191,7 @@ export const SEARCH: SearchEntry[] = [
   { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel", adminOnly: true },
   { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs", adminOnly: true },
   { tab: "alerts", words: "alerts alarm notify notification email webhook slack discord disk full cpu memory container down stopped docker threshold cooldown" },
+  { tab: "overload", words: "overload protection limit program memory ram full leak cpu processor disk busy slow server down crash hang freeze pause kill oom never limit" },
   { tab: "update", words: "update upgrade version release helper whats new" },
   { tab: "settings", words: "settings preferences site name login message retention quota server" },
   { tab: "settings", section: "resources", label: "App resources", words: "apps resources vscode vs code code-server android terminal memory ram limit cpu cores processor raise no limit" },
@@ -214,6 +218,7 @@ export const SETTINGS: SettingEntry[] = [
   { tab: "alerts", row: "A Docker container stops", words: "container down unhealthy" },
   { tab: "alerts", row: "Send alerts by email", words: "mail notification" },
   { tab: "alerts", row: "Also tell me when an alert is over", words: "resolved" },
+  { tab: "overload", row: "Protect this server from overload", words: "limit program automatically turn on off" },
   { tab: "settings", row: "Site name", words: "title brand name of this server" },
   { tab: "settings", row: "Login message", words: "sign-in page text" },
   { tab: "settings", row: "Activity log retention (days)", words: "audit log keep" },

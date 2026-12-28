@@ -107,6 +107,12 @@ enum Command {
     /// Internal: the web apps' domains alone, open while RAST is stopped
     #[command(hide = true)]
     Domains,
+    /// Internal: overload protection
+    #[command(hide = true)]
+    Overload {
+        #[command(subcommand)]
+        cmd: OverloadCommand,
+    },
     /// Hardware detection (no server needed)
     #[command(hide = true)]
     Hardware {
@@ -148,6 +154,13 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum OverloadCommand {
+    /// Internal: the guard run by rast-overload.service
+    #[command(hide = true)]
+    Guard,
 }
 
 #[derive(Subcommand, Debug)]
@@ -478,6 +491,14 @@ fn main() -> ExitCode {
     {
         return hardware_metrics(*interval);
     }
+    // The guard locks its memory and must run when nothing else does: no
+    // runtime, no logging setup, no configuration.
+    if let Command::Overload {
+        cmd: OverloadCommand::Guard,
+    } = &command
+    {
+        return overload_guard();
+    }
     // The unpack unit allows four tasks, fewer than a runtime's workers: it
     // reads stdin and writes stdout on the main thread alone.
     if let Command::Hardware {
@@ -539,6 +560,19 @@ fn hardware_metrics(interval: u32) -> ExitCode {
     }
     // Runs until the unit stops; a lost counter exits 75.
     ExitCode::from(metrics_unit::run(interval) as u8)
+}
+
+/// `rast overload guard`.
+fn overload_guard() -> ExitCode {
+    use rast::{overload::types::UNIT, terminal::helper::cgroup_in_unit};
+    let ours = std::fs::read_to_string("/proc/self/cgroup")
+        .is_ok_and(|text| cgroup_in_unit(&text, &format!("{UNIT}.service")));
+    if !ours {
+        eprintln!("this command runs only inside {UNIT}.service, which RAST starts itself");
+        return ExitCode::FAILURE;
+    }
+    let build = format!("{VERSION} {}", env!("RAST_GIT_SHA"));
+    ExitCode::from(rast::overload::guard::run(&build) as u8)
 }
 
 /// `rast hardware nvidia-unpack`, on the one thread of the process.
@@ -690,6 +724,7 @@ async fn run(
                 | Command::Version
                 | Command::Package { .. }
                 | Command::Hardware { .. }
+                | Command::Overload { .. }
                 | Command::Session { .. }
                 | Command::Catalog { .. } => unreachable!(),
             }
@@ -1159,6 +1194,8 @@ async fn serve(
     // request), the firewall watch, certificate checks and block expiry.
     rast::security::load(&state.db).await;
     rast::security::spawn(state.clone());
+    // Overload protection: its guard, and what it does.
+    rast::overload::spawn(state.clone());
     // Hardware: the inventory at once, test encodes through the root helper
     // shortly after (only when drivers or userspace changed).
     rast::hardware::spawn(state.clone());

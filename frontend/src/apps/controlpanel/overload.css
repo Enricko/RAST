@@ -1,0 +1,84 @@
+/* Control Panel → Overload protection. Layout: panel.css. */
+
+.ovl-list {
+  list-style: none;
+  margin: 0 -14px;
+  padding: 0;
+  container-type: inline-size;
+}
+
+.ovl-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+}
+
+.ovl-row + .ovl-row {
+  border-top: 1px solid var(--border);
+}
+
+.ovl-line {
+  margin: 0;
+  padding: 8px 0;
+}
+
+.ovl-line + .ovl-list {
+  border-top: 1px solid var(--border);
+}
+
+.ovl-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.ovl-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.ovl-name .badge {
+  margin-left: 4px;
+}
+
+.ovl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ovl-when {
+  white-space: nowrap;
+}
+
+.ovl-add {
+  padding: 6px 0 8px;
+}
+
+.ovl-helper:empty {
+  display: none;
+}
+
+.ovl-helper {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ovl-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ovl-select {
+  width: 100%;
+}
+
+.syn-hint.is-trouble {
+  color: var(--danger);
+}

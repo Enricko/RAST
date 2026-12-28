@@ -11,6 +11,15 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Overload protection.** One program that takes all memory, disk, processor or
+  processes no longer takes the server down with it. RAST notices, limits that
+  program alone and tells the administrators; everything else goes on as before.
+  A test that leaks in Terminal is paused, and the terminal beside it stays as
+  fast as ever; a disk copy runs slower while others wait for the disk. Control
+  Panel → Overload protection shows what is limited, with **End**, **Restart**,
+  **Let it go on** and **Never limit** on the row. It is on from the start and
+  works through a small program of its own (`rast-overload.service`), so it acts
+  when RAST itself would have to wait. Databases are never paused or ended.
 - **Security has an Overview** that checks the server like a NAS's security
   advisor: administrators without 2-factor sign-in, the firewall, ports open to
   everyone, SSH, certificates, updates and backups. Every finding has a button
@@ -89,6 +98,10 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **One program that runs out of memory no longer closes every terminal.** When
+  the kernel had to end a program in Terminal, systemd stopped the whole service
+  with everybody's shells. Now that one program ends alone, also in RAST itself
+  and in apps from App Center.
 - **RAST restarts in seconds, every time.** A request left open, such as a
   paused download, an app that was slow to stop or a download of RAST's own in
   the background kept RAST waiting until

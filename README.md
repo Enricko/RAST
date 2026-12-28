@@ -40,6 +40,7 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 - **A real desktop in the browser** — windows, taskbar, pinned apps, a phone layout, light and dark themes, wallpapers, and every window kept in sync live across tabs and devices.
 - **NAS-grade access control** — groups, shared-folder and app rules, per-user overrides with an **Effective Access** inspector, live revocation and a full activity log.
 - **An AI assistant that works in your apps** — **RAST AI** chats with the models you connect, uses your files, a browser and the server's tools, and writes in your own WordCraft window while you watch and edit.
+- **Stays up when a program runs wild** — one program that takes all memory, disk or processor is limited by itself, and everything else goes on as fast as before. You are told, and decide what happens to it.
 - **Extensible with App Center** — verified language runtimes (Python, Go, Node.js, Rust, Java, .NET, Bun, Zig and more), **RAST AI**, **RAST Browser**, **RAST DB Studio**, and web apps such as **WordCraft** and **PdfCraft**, which open and save your RAST files.
 - **Security-first defaults** — no default password, Argon2id, 2-factor sign-in, an isolated Docker worker, firewall and fail2ban tools in Control Panel, and signed build provenance on every release.
 
@@ -81,7 +82,7 @@ Each link leads to RAST and that tool side by side, with when to choose which. T
 | **Backup Center** *(optional)* | Database and configuration backups, optional full-server rollback snapshots, schedules, retention and restore. |
 | **Web apps** | With RAST Deploy, an app of RAST Pro: deploy websites and web apps from a folder or a Git repository. RAST's engine builds them, runs each in a container of its own at `/app/<name>`, rolls back to the deployment before, and keeps them online while RAST itself restarts. |
 | **Activity Logs** | Who did what, when, and with what result — for every action. |
-| **Control Panel** | Profile and 2-factor sign-in, appearance, users and groups, shared folders, storage, mail, **Network**, **Security** (sign-in policy, firewall, iptables, fail2ban, Auto Block, certificates, CPU mitigations), components, **Update** and settings. |
+| **Control Panel** | Profile and 2-factor sign-in, appearance, users and groups, shared folders, storage, mail, **Network**, **Security** (sign-in policy, firewall, iptables, fail2ban, Auto Block, certificates, CPU mitigations), components, **Overload protection**, **Update** and settings. |
 
 ### From App Center
 

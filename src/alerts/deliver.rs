@@ -2,6 +2,8 @@
 //! through RAST's Mail. Chat apps and webhooks are RAST Pro's Channels, which
 //! read the same alerts over the host API.
 
+use serde_json::{json, Value};
+
 use crate::{
     auth::{AuthUser, Role},
     db, mail,
@@ -10,6 +12,18 @@ use crate::{
 };
 
 use super::{Event, Kind, Outcome, Settings};
+
+/// What [`Event::app`] says for a program that overload protection holds: its
+/// page in Control Panel.
+pub const OVERLOAD: &str = "overload";
+
+/// The app a message opens, and the page in it.
+fn opens(app: &'static str) -> (&'static str, Option<Value>) {
+    match app {
+        OVERLOAD => ("controlpanel", Some(json!({ "tab": "overload" }))),
+        app => (app, None),
+    }
+}
 
 /// Who gets the in-app notification.
 #[derive(Debug, Clone, Copy)]
@@ -43,10 +57,10 @@ pub async fn deliver(
         Audience::User(id) => vec![id],
     };
     for event in events {
-        let note =
-            NewNotification::new(event.app, app_name(event.app), event.severity, &event.title)
-                .body(&event.body)
-                .action(event.app, None);
+        let (app, page) = opens(event.app);
+        let note = NewNotification::new(app, app_name(app), event.severity, &event.title)
+            .body(&event.body)
+            .action(app, page);
         notifications::create_for_users(&state.db, &state.events, recipients.clone(), note).await;
     }
 
