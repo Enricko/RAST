@@ -1,7 +1,7 @@
 //! Compressed copies of the files that app packages bring for their windows.
 //!
-//! Some are large: WordCraft's program is 133 MB of WebAssembly and a quarter
-//! of that compressed, on its way through a home's uplink. A version's files
+//! Some are large: WordCraft's program is 133 MB of WebAssembly and 40 MB
+//! compressed, on its way through a home's uplink. A version's files
 //! never change, so each is compressed once, by one thread at the lowest
 //! priority, and kept in
 //! `<data_dir>/packages/compressed/<app id>/<version>-<revision>/`. Until its
