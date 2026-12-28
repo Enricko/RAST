@@ -1,7 +1,7 @@
 // The Control Panel in a real browser: a page left while it still loads stays
 // out of the one that is open by then, a failed save says why, a quota that
 // was not touched is not changed, and a double-click opens one editor.
-import { controlPanelApp } from "../../src/apps/controlpanel/index";
+import { controlPanelApp } from "../../src/apps/controlpanel/app";
 import type { AppContext } from "../../src/core/app";
 import { ApiError } from "../../src/core/api";
 import { check, finish } from "./harness";

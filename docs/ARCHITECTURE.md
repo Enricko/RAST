@@ -275,7 +275,8 @@ keeps it inactive in that case.
 | `src/main.rs` | CLI parsing, `serve` bootstrap, `status`, `doctor`, user management, restore entry point |
 | `src/config.rs` | Layered configuration (defaults → TOML → `RAST_*` env → CLI flags), validation, warnings |
 | `src/state.rs` | Shared `AppState` (config, DB pool, secrets, event bus, jobs, monitor, storage, Docker client), maintenance timer |
-| `src/server.rs` | Embedded static assets (`rust-embed`), cache headers, ETag, CSP, SPA fallback |
+| `src/server.rs` | Embedded static assets (`rust-embed`) in the brotli or gzip form the build made, cache headers, an ETag per form, CSP, SPA fallback |
+| `src/encoding.rs` | How answers go out: the encodings a browser takes, JSON of 1 KB and more as gzip (all but `/api/auth/…`), files in pieces of up to 256 KB |
 | `src/api/` | Axum router and handlers; auth, users, files, apps, monitor, jobs, logs, settings, backup, system, events |
 | `src/auth/` | Argon2id passwords, opaque server-side sessions, CSRF, rate limiting and lockout, client-IP resolution, middleware |
 | `src/storage/` | Safe path resolution, quota accounting, recycle bin, streaming file operations, shared-folder ACLs |
@@ -289,7 +290,7 @@ keeps it inactive in that case.
 | `src/backup/` | Tar.gz backup archives (`db`, `config`, `users`, `apps` scopes), verification, restore, scheduling/retention |
 | `src/packages/` | App Center: manifest schema and validation (`manifest.rs`), signed catalog fetch/verify with anti-rollback (`catalog.rs`), origin-checked downloads (`net.rs`), safe tar.gz/tar.xz/zip extraction (`archive.rs`), staged install, checks and atomic activation (`install.rs`), the sandbox for version checks (`sandbox.rs`), detection of the runtimes the operating system already has (`system.rs`) and of services the server runs by itself that App Center has an app for, such as its own MySQL (`host_service.rs`), installing and updating those with apt through the root helper, databases saved first (`host_update.rs` and its script `host_service.sh`), the login-shell PATH entry and runtime permissions (`shell.rs`), GitHub release inspection (`github.rs`), host detection, persistence and the `PackageManager` service (jobs, events, audit) |
 | `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`), and live GPU metrics: unprivileged sysfs readers (`readings.rs`), the sleep policy that keeps GPUs asleep (`watch.rs`), Intel engine counters through `perf_event_open` (`pmu.rs`), NVML metrics (`nvml.rs`, which also holds the library wrapper the probe uses), the program of `rast-gpu-metrics.service` (`metrics_unit.rs`), and the sample's types and the helper's side: device set, unit template, start or adopt, relay (`metrics.rs`); and phase 3's hardware broker: grants and slot settings (`grants.rs`), request checks, device choice and refusals (`broker.rs`), the lease table (`leases.rs`), the broker task and the activity log entries (`lease_service.rs`) |
-| `src/apphost/` | App package servers: the unit and socket supervisor, the proxy to `app.sock`, the host API over `host.sock` (`host_api.rs`, hardware routes in `host_hardware.rs`, sessions and chunked uploads in `host_sessions.rs`, web apps in `host_webapps.rs`), the WebSocket pass-through (`ws.rs`) and an app's web addresses of its own (`site.rs`: one public folder at names an administrator chooses, answered by the `apps_bind` listener) |
+| `src/apphost/` | App package servers: the unit and socket supervisor (`exit.rs`: the kernel says when a program ends), compressed copies of their windows' files (`copies.rs`), the proxy to `app.sock`, the host API over `host.sock` (`host_api.rs`, hardware routes in `host_hardware.rs`, sessions and chunked uploads in `host_sessions.rs`, web apps in `host_webapps.rs`), the WebSocket pass-through (`ws.rs`) and an app's web addresses of its own (`site.rs`: one public folder at names an administrator chooses, answered by the `apps_bind` listener) |
 | `src/server_id.rs` | The server's own ID (`settings` row `server.id`), made once at the first start and kept for good; a package's license names it |
 | `src/update.rs` | GitHub-Release self-update with checksum verification, DB backup, atomic binary replacement and rollback of the binary |
 | `src/audit.rs` | Append-only audit log writer |
@@ -387,15 +388,37 @@ Change sources:
 * A bounded `notify` filesystem watcher covers only `storage_dir/homes` and
   `storage_dir/shared`, coalesces bursts and maps paths to authorized accounts
   (homes) or share members (shared); overflow triggers `files.resync`.
-* A low-frequency Docker reconciler compares managed application state and
-  emits `app.changed`; application logs stream through a bounded admin-only SSE
+* A Docker reconciler compares managed application state after each of Docker's
+  events (and now and then besides) and emits `app.changed`; application logs stream through a bounded admin-only SSE
   endpoint.
-* The resource monitor samples once per process (~5 s) and broadcasts snapshots.
+* The resource monitor samples once per process (~5 s) and broadcasts snapshots
+  while a page is open. With nobody looking it takes only the totals that the
+  history and the alerts need: no process list, temperatures or `docker stats`.
 
 The frontend keeps a small shared store (`frontend/src/core/realtime.ts`) with a
 query cache; windows subscribe to event kinds or cache keys, debounce bursts and
 update only the affected view, preserving scroll, selection, filters and
 unsaved forms.
+
+## The desktop loads in parts
+
+The first script is the desktop: windows, taskbar, start menu, the shared
+modules in `frontend/src/core/`. Every built-in app has two files that matter
+here:
+
+* `apps/<app>/app.ts` says what the app is (its name, icon, size, the files it
+  opens) and is part of the first script. It imports types, small constants and
+  `core/` only.
+* `apps/<app>/index.ts` is the app itself with its style sheet, behind a dynamic
+  `import()` in `mount`: the browser fetches it when the window opens.
+
+`core/parts.ts` wraps these imports. Two seconds after the desktop is up it also
+gets the remaining parts ready, one by one and at the lowest priority (the build
+lists them in `<meta name="rast-parts">`): the browser reads and compiles the
+scripts and keeps the sheets in its cache, so a first window opens at once, also
+after an update replaced the files on the server.
+Sheets of two apps may load in either order: a rule that changes another
+sheet's class names both classes.
 
 ## Appearance storage
 
@@ -501,6 +524,9 @@ left or right the taskbar is a column of icon-only buttons.
     imported-bin/<executable>        shims of imported (third-party) packages: after the
                                      system's own directories, never on root's PATH
     catalog/catalog.json(.sig)       last verified catalog (used when offline)
+    compressed/<app>/<version>-<rev>/  brotli and gzip copies of an app window's files, made
+                                     in the background and removed with the version;
+                                     safe to delete (made again at the next start)
     .staging/  .trash/               install staging and removal, cleaned at start
                                      (a replaced version tree waits in .trash/displaced.*
                                      until the new one is recorded; restored after a crash)

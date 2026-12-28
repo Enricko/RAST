@@ -6,7 +6,8 @@
 // history folded away. Catalog, server and terminal information live in
 // Settings.
 
-import type { AppContext, AppDefinition } from "../../core/app";
+import "../../styles/app-center.css";
+import type { AppContext } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
 import { createLiveIndicator, NoticeBar, type LiveIndicator } from "../../components/live";
@@ -2892,21 +2893,6 @@ function catalogTooltip(c: CatalogStatus): string {
   return lines.join("\n");
 }
 
-export const packagesApp: AppDefinition = {
-  id: "packages",
-  name: "App Center",
-  icon: "package",
-  description: "Install and manage apps and verified runtimes",
-  adminOnly: true,
-  singleton: true,
-  defaultSize: { w: 1060, h: 700 },
-  minSize: { w: 380, h: 340 },
-  async mount(ctx: AppContext) {
-    const app = new PackageCenterApp(ctx);
-    await app.start();
-  },
-};
-
 /** A server component's state, as a card's or row's short line. */
 function componentState(c: ServerComponent): string {
   if (c.installed === "all") return c.version ? `Installed · ${c.version}` : "Installed";
@@ -2919,4 +2905,9 @@ function componentState(c: ServerComponent): string {
 
 function capitalize(text: string): string {
   return text ? text[0]!.toUpperCase() + text.slice(1) : text;
+}
+
+export async function mountPackages(ctx: AppContext): Promise<void> {
+  const app = new PackageCenterApp(ctx);
+  await app.start();
 }

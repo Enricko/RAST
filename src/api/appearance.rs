@@ -16,12 +16,12 @@ use axum::{
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio_util::io::ReaderStream;
 
 use crate::{
     appearance,
     audit::{self, AuditLog},
     auth::{AuthUser, ClientIp},
+    encoding::body_of,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -270,7 +270,7 @@ pub async fn serve_wallpaper(
         return Err(AppError::NotFound("wallpaper not found"));
     }
     let length = meta.len();
-    let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
+    let mut response = Response::new(body_of(file, length));
     *response.status_mut() = StatusCode::OK;
     let response_headers = response.headers_mut();
     match HeaderValue::from_str(&upload.mime) {

@@ -4,7 +4,7 @@ RAST itself is AGPL-3.0-only licensed (see [LICENSE](../LICENSE)). This file lis
 
 **Generated file — do not edit manually.** Regenerate with `scripts/generate-third-party-licenses.sh` after changing `Cargo.lock`.
 
-The locked dependency graph (`Cargo.lock`) contains 443 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
+The locked dependency graph (`Cargo.lock`) contains 447 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
 
 Frontend build tooling (Vite, TypeScript and their transitive dependencies) is used only to build `frontend/dist` and is not distributed inside the binary; their exact versions and licenses are pinned in `frontend/package-lock.json`.
 
@@ -26,10 +26,10 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | Unicode-3.0 | 18 |
 | Zlib OR Apache-2.0 OR MIT | 6 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 5 |
+| BSD-3-Clause | 5 |
 | Unlicense OR MIT | 5 |
 | ISC | 4 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 3 |
-| BSD-3-Clause | 3 |
 | Apache-2.0 | 2 |
 | BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
@@ -45,6 +45,8 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | Apache-2.0 OR GPL-2.0-only | 1 |
 | Apache-2.0 OR ISC OR MIT | 1 |
 | Apache-2.0/MIT | 1 |
+| BSD-3-Clause AND MIT | 1 |
+| BSD-3-Clause/MIT | 1 |
 | CC0-1.0 | 1 |
 | CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 |
 | CDLA-Permissive-2.0 | 1 |
@@ -61,6 +63,8 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `aes` | 0.8.4 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/block-ciphers> |
 | `aes-gcm` | 0.10.3 | Apache-2.0 OR MIT | <https://github.com/RustCrypto/AEADs> |
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT | <https://github.com/BurntSushi/aho-corasick> |
+| `alloc-no-stdlib` | 3.0.0 | BSD-3-Clause | <https://github.com/dropbox/rust-alloc-no-stdlib> |
+| `alloc-stdlib` | 0.3.0 | BSD-3-Clause | <https://github.com/dropbox/rust-alloc-no-stdlib> |
 | `allocator-api2` | 0.2.21 | MIT OR Apache-2.0 | <https://github.com/zakarumych/allocator-api2> |
 | `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 | <https://github.com/nical/android_system_properties> |
 | `anstream` | 1.0.0 | MIT OR Apache-2.0 | <https://github.com/rust-cli/anstyle.git> |
@@ -93,6 +97,8 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `blake2` | 0.11.0 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/hashes> |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/utils> |
 | `block-buffer` | 0.12.1 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/utils> |
+| `brotli` | 9.1.6 | BSD-3-Clause AND MIT | <https://github.com/dropbox/rust-brotli> |
+| `brotli-decompressor` | 6.4.2 | BSD-3-Clause/MIT | <https://github.com/dropbox/rust-brotli-decompressor> |
 | `bstr` | 1.13.1 | MIT OR Apache-2.0 | <https://github.com/BurntSushi/bstr> |
 | `bumpalo` | 3.20.3 | MIT OR Apache-2.0 | <https://github.com/fitzgen/bumpalo> |
 | `byteorder` | 1.5.0 | Unlicense OR MIT | <https://github.com/BurntSushi/byteorder> |

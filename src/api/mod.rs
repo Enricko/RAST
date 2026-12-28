@@ -180,6 +180,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
             crate::security::autoblock::guard,
         ))
         .layer(middleware::from_fn_with_state(state.clone(), one_session))
+        .layer(middleware::from_fn(crate::encoding::compress_json))
         .layer(middleware::map_response(says_rast))
         .with_state(state)
 }

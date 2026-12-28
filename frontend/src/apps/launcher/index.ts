@@ -6,10 +6,13 @@
 // the … button) to add or remove the desktop shortcut and the taskbar pin.
 // Apps that are not installed live in App Center ("Get more apps").
 
+import "../../styles/app-center.css";
+import "../../styles/launcher.css";
 import { APP_DRAG_TYPE, type AppContext, type AppDefinition } from "../../core/app";
 import { h } from "../../core/dom";
 import { appIconSvg, iconSvg } from "../../core/icons";
 import { contextMenu, type ContextMenuEntry } from "../../core/ui";
+import { LAUNCHER_ID } from "./app";
 import {
   LAUNCHER_GROUPS,
   appCount,
@@ -22,23 +25,8 @@ import {
   type LauncherViewId,
 } from "./model";
 
-export const LAUNCHER_ID = "launcher";
-
 const LAYOUT_KEY = "rast.launcher.layout";
 type Layout = "cards" | "icons";
-
-export const launcherApp: AppDefinition = {
-  id: LAUNCHER_ID,
-  name: "Applications",
-  icon: "apps",
-  description: "Every app you can open",
-  singleton: true,
-  defaultSize: { w: 900, h: 600 },
-  minSize: { w: 360, h: 320 },
-  mount(ctx) {
-    mountLauncher(ctx);
-  },
-};
 
 interface ViewInfo {
   title: string;
@@ -92,7 +80,7 @@ function writeLayout(layout: Layout): void {
   }
 }
 
-function mountLauncher(ctx: AppContext): void {
+export function mountLauncher(ctx: AppContext): void {
   ctx.setTitle("Applications");
   let query = "";
   let signature = "";

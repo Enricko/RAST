@@ -2,18 +2,18 @@
 
 import type { AppDefinition } from "../core/app";
 import type { Permissions } from "../core/types";
-import { applicationsApp } from "./applications";
-import { backupApp } from "./backup";
-import { controlPanelApp } from "./controlpanel";
-import { filesApp } from "./files";
-import { launcherApp } from "./launcher";
-import { liveApp } from "./live";
-import { logsApp } from "./logs";
-import { mailApp } from "./mail";
-import { monitorApp } from "./monitor";
-import { notepadApp } from "./notepad";
-import { packagesApp } from "./packages";
-import { terminalApp } from "./terminal";
+import { applicationsApp } from "./applications/app";
+import { backupApp } from "./backup/app";
+import { controlPanelApp } from "./controlpanel/app";
+import { filesApp } from "./files/app";
+import { launcherApp } from "./launcher/app";
+import { liveApp } from "./live/app";
+import { logsApp } from "./logs/app";
+import { mailApp } from "./mail/app";
+import { monitorApp } from "./monitor/app";
+import { notepadApp } from "./notepad/app";
+import { packagesApp } from "./packages/app";
+import { terminalApp } from "./terminal/app";
 
 export const APPS: AppDefinition[] = [
   launcherApp,

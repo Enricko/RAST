@@ -96,6 +96,7 @@ pub fn parse_device<'a>(metric: &str, device: Option<&'a str>) -> AppResult<Opti
 /// maintenance timer has not produced one yet.
 pub async fn snapshot(State(state): State<AppState>, user: AuthUser) -> Json<Value> {
     let view = view_for(&state, &user).await;
+    state.monitor.look();
     let snapshot = match state.monitor.latest() {
         Some(snapshot) => snapshot,
         None => state.monitor.sample().await,
@@ -148,6 +149,7 @@ pub async fn history(
 /// list (with a reason) when Docker is disabled or the worker is unavailable.
 pub async fn containers(State(state): State<AppState>, user: AuthUser) -> Json<Value> {
     let view = view_for(&state, &user).await;
+    state.monitor.look();
     let mut body = state.monitor.containers();
     if let Some(snapshot) = state.monitor.latest() {
         if let Some(object) = body.as_object_mut() {

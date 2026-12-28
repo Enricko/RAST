@@ -1,7 +1,8 @@
-// File Station application. OWNER: teammate `frontend-apps`.
-import type { AppDefinition } from "../../core/app";
+// File Station as the desktop knows it; the window's code loads when it opens.
+
+import type { AppContext, AppDefinition } from "../../core/app";
+import { fromPart } from "../../core/parts";
 import { FILES_WIDGETS } from "./widgets";
-import { mountFileStation } from "./station";
 
 export const filesApp: AppDefinition = {
   id: "files",
@@ -13,7 +14,5 @@ export const filesApp: AppDefinition = {
   defaultSize: { w: 1080, h: 680 },
   minSize: { w: 380, h: 300 },
   widgets: FILES_WIDGETS,
-  mount(ctx) {
-    return mountFileStation(ctx);
-  },
+  mount: fromPart(() => import("./station"), (part, ctx: AppContext) => part.mountFileStation(ctx)),
 };

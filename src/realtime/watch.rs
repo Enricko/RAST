@@ -52,7 +52,7 @@ pub const MAX_EVENTS_PER_SECOND: usize = 200;
 pub const MAX_PENDING_PATHS: usize = 4096;
 /// Bounded channel between the OS watcher callback and the async task.
 pub const CHANNEL_CAPACITY: usize = 4096;
-/// How often the async loop checks debounce/overflow state.
+/// How often the async loop checks debounce/overflow state while changes come in.
 const TICK: Duration = Duration::from_millis(100);
 /// Paths per `file.changed` payload (keeps SSE frames bounded).
 const MAX_PATHS_PER_EVENT: usize = 100;
@@ -187,7 +187,9 @@ async fn run(
                 }
                 flush_at = Some(Instant::now() + DEBOUNCE);
             }
-            _ = ticker.tick() => {
+            // Without a change there is nothing to check (an overflow comes with
+            // changes too): an idle server is not woken ten times a second.
+            _ = ticker.tick(), if flush_at.is_some() => {
                 if overflow.swap(false, Ordering::Relaxed) || debouncer.overflowed() {
                     debouncer.clear();
                     flush_at = None;

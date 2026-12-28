@@ -8,7 +8,7 @@
 // The routine Refresh button and auto-refresh toggle are gone; `resync` after a
 // reconnect refetches the current page.
 
-import type { AppContext, AppDefinition } from "../../core/app";
+import type { AppContext } from "../../core/app";
 import { apiErrorMessage } from "../../core/api";
 import { badge, pager, type Pager } from "../../core/components";
 import { clear, debounce, h } from "../../core/dom";
@@ -36,21 +36,6 @@ interface Filters {
 const EMPTY_FILTERS: Filters = { actor: "", action: "", result: "", q: "", from: "", to: "" };
 
 type NewActivityReason = "scroll" | "page" | "filters";
-
-export const logsApp: AppDefinition = {
-  id: "logs",
-  name: "Activity Logs",
-  icon: "logs",
-  description: "Audit trail of sign-ins, file operations and administrative actions",
-  singleton: true,
-  defaultSize: { w: 1080, h: 680 },
-  minSize: { w: 420, h: 360 },
-  mount(ctx) {
-    void mountLogs(ctx).catch((error) => {
-      console.error("Activity Logs failed to start", error);
-    });
-  },
-};
 
 function humanizeAction(action: string): string {
   const known: Record<string, string> = {
@@ -118,6 +103,13 @@ function resultBadge(result: string): HTMLElement {
   if (result === "denied") return badge("denied", "warn");
   if (result === "failure") return badge("failure", "error");
   return badge(result || "—", "neutral");
+}
+
+/** Show the logs in the window; they load while it is already there. */
+export function openLogs(ctx: AppContext): void {
+  void mountLogs(ctx).catch((error) => {
+    console.error("Activity Logs failed to start", error);
+  });
 }
 
 async function mountLogs(ctx: AppContext): Promise<() => void> {

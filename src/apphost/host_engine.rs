@@ -1784,13 +1784,13 @@ async fn download_files(
             return Err(AppError::internal(format!("cannot pack the files: {error}")).into())
         }
     };
-    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    let length = file.metadata().map_err(AppError::from)?.len();
     Ok((
         [
             (header::CONTENT_TYPE, "application/gzip"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        Body::from_stream(stream),
+        crate::encoding::body_of(tokio::fs::File::from_std(file), length),
     )
         .into_response())
 }

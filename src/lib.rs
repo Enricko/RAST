@@ -17,6 +17,7 @@ pub mod codeserver;
 pub mod config;
 pub mod db;
 pub mod docker;
+pub mod encoding;
 pub mod error;
 pub mod events;
 pub mod fonts;

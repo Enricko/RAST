@@ -15,11 +15,8 @@
 import type { AppContext } from "./app";
 import { followCodeTerminals } from "./code-terminals";
 import { switchControl } from "./components";
+import { CODE_APP } from "./package-apps";
 import { errorMessage } from "./ui";
-
-/** The package and app this is for. */
-export const CODE_PACKAGE = "code-server";
-export const CODE_APP = "vscode";
 
 const FRAME = "iframe.vsc-frame";
 /** How often the frame's address is looked at: VS Code may change it without a load. */

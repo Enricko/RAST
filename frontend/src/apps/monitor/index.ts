@@ -5,8 +5,7 @@
 // OWNER: teammate `frontend-apps`.
 
 import "./monitor.css";
-import { MONITOR_WIDGETS } from "./widgets";
-import type { AppDefinition, AppContext } from "../../core/app";
+import type { AppContext } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { formatBytes, formatDuration, formatPercent, formatSpeed, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
@@ -1466,17 +1465,7 @@ function table(headers: string[], rows: Array<Array<string | HTMLElement>>, nume
 
 // ---------------------------------------------------------------------------
 
-export const monitorApp: AppDefinition = {
-  id: "monitor",
-  name: "Resource Monitor",
-  icon: "monitor",
-  description: "Live CPU, memory, disk and network use, with 30 days of history",
-  singleton: true,
-  defaultSize: { w: 1080, h: 720 },
-  minSize: { w: 380, h: 320 },
-  widgets: MONITOR_WIDGETS,
-  async mount(ctx: AppContext) {
-    const app = new MonitorApp(ctx);
-    await app.start();
-  },
-};
+export async function mountMonitor(ctx: AppContext): Promise<void> {
+  const app = new MonitorApp(ctx);
+  await app.start();
+}

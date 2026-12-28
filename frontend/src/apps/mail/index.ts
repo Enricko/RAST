@@ -3,9 +3,8 @@
 // the middle, a compose panel at the bottom right.
 
 import "./mail.css";
-import { MAIL_WIDGETS } from "./widgets";
 
-import type { AppContext, AppDefinition } from "../../core/app";
+import type { AppContext } from "../../core/app";
 import { apiErrorMessage } from "../../core/api";
 import { debounce, h } from "../../core/dom";
 import { formatBytes, formatDateTime, formatTime } from "../../core/format";
@@ -14,20 +13,6 @@ import { getRealtime } from "../../core/realtime";
 import { confirmDialog, contextMenu } from "../../core/ui";
 import { answer, compose, type ComposeHost } from "./compose";
 import type { Folder, MailAddress, MailMessage, MailOverview, MailPlace, MailThread, ThreadPage, ThreadSummary } from "./types";
-
-export const mailApp: AppDefinition = {
-  id: "mail",
-  name: "Mail",
-  icon: "mail",
-  description: "Email on the server's domain",
-  singleton: true,
-  defaultSize: { w: 1120, h: 720 },
-  minSize: { w: 560, h: 420 },
-  widgets: MAIL_WIDGETS,
-  mount(ctx) {
-    void mountMail(ctx).catch((error) => console.error("Mail failed to start", error));
-  },
-};
 
 const FOLDERS: Array<{ id: Folder; label: string; icon: string }> = [
   { id: "inbox", label: "Inbox", icon: "inbox" },
@@ -90,6 +75,11 @@ function parsePlace(params: unknown): Partial<MailPlace> & { message?: number } 
   if (typeof p.thread === "number" || p.thread === null) out.thread = p.thread as number | null;
   if (typeof p.message === "number") out.message = p.message;
   return out;
+}
+
+/** Show the mailbox in the window; it loads while the window is already there. */
+export function openMail(ctx: AppContext): void {
+  void mountMail(ctx).catch((error) => console.error("Mail failed to start", error));
 }
 
 async function mountMail(ctx: AppContext): Promise<void> {

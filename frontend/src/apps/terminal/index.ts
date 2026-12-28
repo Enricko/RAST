@@ -5,7 +5,8 @@
 // home folder, no network. Shells keep running when the window closes or the
 // page reloads; opening Terminal again shows them.
 
-import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
+import "../../styles/terminal.css";
+import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
@@ -65,27 +66,13 @@ function storage(): Storage | null {
   }
 }
 
-export const terminalApp: AppDefinition = {
-  id: "terminal",
-  name: "Terminal",
-  icon: "terminal",
-  description: "Shells on this server: root for administrators, a private sandbox for others",
-  adminOnly: true,
-  singleton: true,
-  defaultSize: { w: 920, h: 580 },
-  minSize: { w: 420, h: 300 },
-  mount(ctx) {
-    return mountTerminalApp(ctx);
-  },
-};
-
 interface Tab {
   view: ShellView | null;
   button: HTMLButtonElement;
   label: HTMLElement;
 }
 
-function mountTerminalApp(ctx: AppContext): AppInstance {
+export function mountTerminalApp(ctx: AppContext): AppInstance {
   ctx.root.classList.add("app-terminal");
   // The shell keeps what was typed and shown: the desktop session does not.
   ctx.root.dataset.sync = "off";

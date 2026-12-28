@@ -11,7 +11,7 @@
 // buttons open the chat, stop the work and open what the work made in the
 // person's own app.
 
-import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
+import type { AppContext, AppInstance } from "../../core/app";
 import { button, h } from "../../core/dom";
 import { appIconSvg, iconSvg } from "../../core/icons";
 import { errorMessage } from "../../core/ui";
@@ -39,20 +39,10 @@ const HOVER_MS = 100;
 /** One message about input that did not arrive, at most per this long. */
 const FAILED_QUIET_MS = 10_000;
 
-export const liveApp: AppDefinition = {
-  id: "live",
-  name: "Live window",
-  icon: "eye",
-  description: "An app's window on the server, as it happens",
-  defaultSize: { w: 1040, h: 720 },
-  minSize: { w: 420, h: 320 },
-  mount: (ctx) => mountLive(ctx),
-};
-
 const POINTER_SVG =
   '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M5 3.2 19.2 13.6l-6.4.9 3.7 6.6-2.6 1.4-3.7-6.6-4.4 4.6z" fill="#fff" stroke="#1d242c" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
-function mountLive(ctx: AppContext): AppInstance {
+export function mountLive(ctx: AppContext): AppInstance {
   const params = (typeof ctx.params === "object" && ctx.params !== null ? ctx.params : {}) as Record<string, unknown>;
   const source = sourceOf(params);
   const appId = typeof params.app === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(params.app) ? params.app : "";

@@ -138,26 +138,30 @@ function autosaveDefault(key: string): boolean {
   }
 }
 
-/** A response's bytes, saying how many came so far. */
-async function readAll(response: Response, progress: ((done: number) => void) | null): Promise<ArrayBuffer> {
+/**
+ * A response's bytes, saying how many came so far. `size` is how many there
+ * will be: they go straight to their place, so that a program of 100 MB is
+ * held once and not twice. When it is wrong there is room for more.
+ */
+export async function readAll(response: Response, size: number, progress: ((done: number) => void) | null): Promise<ArrayBuffer> {
   if (!progress || !response.body) return response.arrayBuffer();
   const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
+  let bytes = new Uint8Array(Math.max(0, size));
   let done = 0;
   for (;;) {
     const next = await reader.read();
     if (next.done) break;
-    chunks.push(next.value);
-    done += next.value.byteLength;
+    const end = done + next.value.byteLength;
+    if (end > bytes.byteLength) {
+      const more = new Uint8Array(Math.max(end, bytes.byteLength * 2));
+      more.set(bytes.subarray(0, done));
+      bytes = more;
+    }
+    bytes.set(next.value, done);
+    done = end;
     progress(done);
   }
-  const bytes = new Uint8Array(done);
-  let at = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, at);
-    at += chunk.byteLength;
-  }
-  return bytes.buffer;
+  return done === bytes.byteLength ? bytes.buffer : bytes.slice(0, done).buffer;
 }
 
 /** Show a web page window: its page fills the window. */
@@ -456,10 +460,12 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     const response = await fetch(url, { credentials: "omit", signal: lifecycle.signal });
     if (!response.ok) throw new Error(`the server answered ${response.status}`);
     const keeping = store ? store.put(url, response.clone()).catch(() => undefined) : Promise.resolve();
-    // A compressed file's length is not what arrives: its progress goes unsaid.
+    // A compressed file's length is not what arrives: RAST says its whole size.
+    // Where something in between compressed it, its progress goes unsaid.
     const encoded = (response.headers.get("content-encoding") ?? "identity") !== "identity";
-    const total = encoded ? 0 : Number(response.headers.get("content-length") ?? "0");
-    const bytes = await readAll(response, total >= PROGRESS_FROM_BYTES ? (done) => downloading(done, total) : null);
+    const size = response.headers.get("x-rast-size") ?? (encoded ? null : response.headers.get("content-length"));
+    const total = Number(size ?? "0");
+    const bytes = await readAll(response, total, total >= PROGRESS_FROM_BYTES ? (done) => downloading(done, total) : null);
     await keeping;
     return { type: response.headers.get("content-type") ?? "", bytes };
   }

@@ -270,6 +270,7 @@ pub async fn components(State(state): State<AppState>, user: AuthUser) -> AppRes
             .unwrap_or(false);
     let data_ok = state.config.data_dir.is_dir();
     let monitor = if is_admin {
+        state.monitor.look();
         state.monitor.latest()
     } else {
         None

@@ -63,6 +63,8 @@ struct StreamState {
     /// The desktop page this stream is (app packages' requests reach the
     /// person's own windows through it, see `desktop_requests`).
     _page: Option<crate::api::desktop_requests::PageGuard>,
+    /// The page gets the monitor's samples.
+    _viewer: Option<crate::monitor::Viewer>,
 }
 
 /// `GET /api/events?page=<id>`: the desktop page asking (its random id).
@@ -105,6 +107,8 @@ pub async fn stream(
 
     let monitor_allowed = access::event_allowed(&state.db, &user, "monitor", &json!({})).await
         && window.as_ref().is_none_or(|scope| scope.app == "monitor");
+    // While this page is open the monitor samples what only pages show.
+    let viewer = monitor_allowed.then(|| state.monitor.view());
     let initial = {
         let snapshot = state.monitor.latest().unwrap_or_else(
             || json!({"ts": db::now_ms(), "unavailable": true, "reason": "no sample yet"}),
@@ -164,6 +168,7 @@ pub async fn stream(
         window,
         state: state.clone(),
         _page: page,
+        _viewer: viewer,
     };
 
     let live = futures::stream::unfold(state_data, move |mut st| {

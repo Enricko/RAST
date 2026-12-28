@@ -2,7 +2,7 @@
 // serves another desktop bundle.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { entryScript, servesNewVersion } from "../src/shell/new-version";
+import { entryScript, servesNewVersion } from "../src/core/new-version";
 
 const page = (bundle: string) =>
   `<!doctype html><html><head><script src="/boot-splash.js"></script>\n<script type="module" crossorigin src="${bundle}"></script>\n<link rel="stylesheet" crossorigin href="/assets/index-abc.css"></head><body></body></html>`;
