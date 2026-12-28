@@ -8,9 +8,10 @@
 //!   own, in a transient unit the root helper starts (`docs/PACKAGE-USERS.md`):
 //!   RAST asks the helper to `prepare` the user and folders, then to `start`
 //!   the unit, reads its state when the program ends (and now and then
-//!   besides, [`exit`]) and asks `stop` when the app ends. Without a helper that serves `apps` the server stays stopped
-//!   (`needs` in its status says why). `app_servers_same_user` (development
-//!   only) runs it as a child of RAST instead, with a cleared environment;
+//!   besides, [`exit`]) and asks `stop` when the app ends. Without a helper
+//!   that serves `apps` the server stays stopped (`needs` in its status says
+//!   why). `app_servers_same_user` (development only) runs it as a child of
+//!   RAST instead, with a cleared environment;
 //! * gives the program `RAST_APP_SOCKET` (where it serves HTTP),
 //!   `RAST_HOST_SOCKET` (where RAST answers the host API, [`host_api`]),
 //!   `RAST_APP_TOKEN` (the secret both sides send) and `RAST_APP_DATA` (its own
