@@ -268,6 +268,86 @@ the default profile; the worker has `Wants=docker.service` (not `Requires`) so
 boot does not fail when Docker is absent, and a `ConditionPathExists` guard
 keeps it inactive in that case.
 
+### Overload protection
+
+A program that leaks memory stops a server without any program crashing: the
+kernel throws out the code of all the others again and again, nothing gets on,
+and even its OOM killer may never act. When it does, systemd stops the whole
+service the program ran in, such as the terminal with everybody's shells. So
+RAST acts earlier, on the one program.
+
+The guard (`rast overload guard`) is a unit of its own, `rast-overload.service`,
+because RAST may be among the programs that wait. RAST starts it through the
+root helper with a fixed script (`unit.rs`), as a transient unit: root with only
+`CAP_KILL` and `CAP_SYS_NICE`, no network, no devices, a read-only system, its
+memory locked and `OOMScoreAdjust=-1000`. The two talk through
+`/run/rast-overload` (root's, readable by RAST's group): RAST writes
+`orders.json` and sends SIGHUP; the guard writes `state.json`, which RAST
+follows with inotify.
+
+**What it looks at.** `/proc/meminfo`, `/proc/pressure/*` and the cgroups'
+own counters: every 2 seconds, and four times before a program that takes 2 GB
+in a second could fill the memory. One look takes 0.08 ms. Memory that a program *needs* is
+all it has without cached files. *Available* memory is not all free for the
+taking: the files programs run from count as available, and a server without
+them stands still. The guard keeps those, and 3 % of the memory, for the
+others.
+
+**What it does:**
+
+| Short | Sign | What it does |
+| --- | --- | --- |
+| Memory | less than 40 % available, and a program that took 8 % or more in 15 minutes, or 16 % in a day | `memory.high` = what it has + what is left for it, long before it gets there. The kernel holds it at that ceiling whatever its speed |
+| | it pushes against the ceiling and nothing is left, or others wait | the one program inside the unit gets SIGSTOP when the unit goes on without it (other programs in it, or somebody's terminal), and the unit room for the others. A service that is the program itself stays at its ceiling, with `memory.max` a little above: past that the kernel ends it alone, and what starts it again starts it again |
+| | programs wait for memory (`full` ≥ 4–10 %) although some seems left | the one that took most gets no more, and later ceilings keep that distance |
+| Disk | all wait (30 % of 2 seconds), one program does 60 % of the traffic, another waits 10 % of the time | `io.max` at half of what it did, at a third when another one hardly runs; ×0.6 while others still wait, ×1.4 after a calm while. Left alone when that changes nothing |
+| Processor | all cores busy for 8 seconds, one unit uses 40 % | niceness +10 for the one program in it, so that its neighbours go first. Between units the kernel is fair by itself |
+| Processes | 2000 young processes of one name in a unit, or half of the server's maximum | `pids.max` = what the unit has; the young ones get SIGSTOP, and their neighbours room for 256 more |
+
+**What it treats differently.**
+
+- RAST, the ways in, Docker and systemd's own services are always left alone
+  (`exempt.rs`), and so is what administrators never want limited. When one of
+  those took the memory, others that took far less are not held for it.
+- Databases may take nearly all there is, are never paused, slowed or ended:
+  other programs wait for them. Virtual machines are never ended.
+- Memory that belongs to no process (files in `/dev/shm`) is nobody's fault:
+  the unit gets its ceiling, and nobody in it is paused.
+- A program that an administrator let go on may take nearly all of it for an
+  hour. When nothing is left it is held again, and that is told again.
+- A container at the limit its owner gave it is no lack of memory.
+
+A paused program goes on when its memory fits again, after 10 seconds at
+least and twice as long each time. One that is asked to end (Ctrl+C, a closed
+terminal) is continued so that it can. The guard names a process by its number
+and start time and signals through a pidfd, so a number that went to another
+process is never hit.
+
+**Why cgroup files and no drop-ins.** Writing `memory.high` takes effect at
+once and needs no `systemctl daemon-reload`, which would wait for a server that
+hardly runs. systemd writes its own values again when it reloads; the guard
+sees that and sets its own. On SIGTERM it puts back what was there before. A
+crash or an update leaves the limits: the next guard reads them from
+`holds.json` and goes on.
+
+**When the guard fails.** systemd starts it again after a second. After four
+starts in two minutes it lifts everything it took over and begins afresh, notes
+it does not understand are undone, and a unit that stood still while the guard
+was ended goes on. RAST replaces a guard that wrote nothing for four minutes.
+And should the kernel have to end a program after all, it ends that one only:
+RAST's units have `OOMPolicy=continue`, so the terminals beside it stay open.
+
+**Measured** with RAST installed on a virtual server with 4 GB, 4 cores and a
+slow disk (100 MB/s; 2026-12-28), while visitors asked a page, a database, a web
+terminal and an app with 450 MB of mapped files five times a second:
+
+| In RAST's Terminal | Without the guard | With it |
+| --- | --- | --- |
+| a program leaks 200 MB/s | after 30 seconds nothing answers any more, RAST and SSH included | it is paused; the longest wait of any visitor is 20 ms, of typing in the terminal beside it 52 ms |
+| a fork bomb | the terminal beside it stops answering, then both are closed | paused at 3200 processes; the longest wait beside it is 0.1 s |
+| a disk copy without end | the database answers after 2.5 s (median), and 70 of 225 requests fail | the same for 6 to 9 seconds, then 8 ms |
+| 200 busy threads | a page in the same service takes 1.7 s | 75 ms |
+
 ## Code map
 
 | Path | Responsibility |
@@ -291,6 +371,7 @@ keeps it inactive in that case.
 | `src/packages/` | App Center: manifest schema and validation (`manifest.rs`), signed catalog fetch/verify with anti-rollback (`catalog.rs`), origin-checked downloads (`net.rs`), safe tar.gz/tar.xz/zip extraction (`archive.rs`), staged install, checks and atomic activation (`install.rs`), the sandbox for version checks (`sandbox.rs`), detection of the runtimes the operating system already has (`system.rs`) and of services the server runs by itself that App Center has an app for, such as its own MySQL (`host_service.rs`), installing and updating those with apt through the root helper, databases saved first (`host_update.rs` and its script `host_service.sh`), the login-shell PATH entry and runtime permissions (`shell.rs`), GitHub release inspection (`github.rs`), host detection, persistence and the `PackageManager` service (jobs, events, audit) |
 | `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`), and live GPU metrics: unprivileged sysfs readers (`readings.rs`), the sleep policy that keeps GPUs asleep (`watch.rs`), Intel engine counters through `perf_event_open` (`pmu.rs`), NVML metrics (`nvml.rs`, which also holds the library wrapper the probe uses), the program of `rast-gpu-metrics.service` (`metrics_unit.rs`), and the sample's types and the helper's side: device set, unit template, start or adopt, relay (`metrics.rs`); and phase 3's hardware broker: grants and slot settings (`grants.rs`), request checks, device choice and refusals (`broker.rs`), the lease table (`leases.rs`), the broker task and the activity log entries (`lease_service.rs`) |
 | `src/apphost/` | App package servers: the unit and socket supervisor (`exit.rs`: the kernel says when a program ends), compressed copies of their windows' files (`copies.rs`), the proxy to `app.sock`, the host API over `host.sock` (`host_api.rs`, hardware routes in `host_hardware.rs`, sessions and chunked uploads in `host_sessions.rs`, web apps in `host_webapps.rs`), the WebSocket pass-through (`ws.rs`) and an app's web addresses of its own (`site.rs`: one public folder at names an administrator chooses, answered by the `apps_bind` listener) |
+| `src/overload/` | Overload protection: the guard of `rast-overload.service` (`guard.rs`) with its decisions (`engine/`: `memory.rs`, `disk.rs`, `processor.rs`, `processes.rs`; tests play whole crises on a simulated server), what it reads and writes of the kernel (`kernel.rs`, behind the `World` trait of `world.rs`), which program inside a unit is the one (`family.rs`) and what is left alone (`exempt.rs`); RAST's side: starting it (`unit.rs`), following it, messages and choices (`service.rs`, `names.rs`, `words.rs`), and the files both share (`types.rs`) |
 | `src/server_id.rs` | The server's own ID (`settings` row `server.id`), made once at the first start and kept for good; a package's license names it |
 | `src/update.rs` | GitHub-Release self-update with checksum verification, DB backup, atomic binary replacement and rollback of the binary |
 | `src/audit.rs` | Append-only audit log writer |
@@ -582,6 +663,7 @@ release notes (see [OPERATIONS.md](OPERATIONS.md#updates)).
 | RAST ↔ worker | Unix socket, mode 0660, group `rast`, optional peer-uid allowlist (`RAST_WORKER_ALLOWED_UID`, installer sets it), JSON-lines protocol, action whitelist, strict argument validation, timeouts; terminal sessions switch the connection to bounded binary frames |
 | Browser ↔ terminal | WebSocket, admin only, same-origin `Origin` required, CSRF token in the first message, session re-checked every minute, terminal policy checked by the API and again by the worker, every session audited |
 | Worker ↔ Docker | Worker is in the `docker` group — practically root-equivalent; it runs no shell and only whitelisted operations |
+| RAST ↔ overload guard | Two files in `/run/rast-overload` (root's; RAST's group reads). The guard takes names and numbers of limits only (`deny_unknown_fields`, 256 KB, no path in a name) and refuses a file that does not parse; RAST's orders can lift a limit or end a program the guard itself holds, nothing else |
 | RAST ↔ filesystem | Per-user roots resolved and canonicalised under `storage_dir`; traversal and symlink escapes rejected on every operation |
 | RAST ↔ data dir | Contains the SQLite DB and master key; 0750 `rast:rast`, master key 0600 |
 | RAST ↔ package sources | Official catalog accepted only with a valid Ed25519 signature from a trusted key and a sequence not lower than the last accepted one; artifacts downloaded over HTTPS from the catalog's allowed hosts (redirects re-checked), size and SHA-256 verified before extraction; extraction refuses absolute paths, `..`, devices and links leaving the version directory; extension records over 64 KiB and archives that would leave less than 512 MiB free are refused. Declared version checks execute the package's own files as the `rast` user, without a shell, in a sandbox: own process group (killed on timeout and after exit; `setsid`/`setpgid` denied), seccomp (no sockets, io_uring or ptrace), Landlock (read/execute only in the package and system library directories, write only to a scratch home, TCP denied), no core dumps, 64 MiB file limit, output to files. GitHub imports are third-party code: Landlock is mandatory for them, they are pinned to the inspected release and digests, bound to one repository and publisher (re-checked at install time and in the same transaction that records the install), and can never take an official package id or command name. Expired catalogs drive no installs |

@@ -149,6 +149,7 @@ mod tests {
         ("/api/jobs", "the account's own jobs"),
         ("/api/network", "administrators only"),
         ("/api/notifications", "the account's own"),
+        ("/api/overload", "administrators only"),
         ("/api/packages", "asks about App Center itself"),
         ("/api/public", "public: the link's secret"),
         ("/api/security", "administrators only"),

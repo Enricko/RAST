@@ -834,6 +834,36 @@ table (`alerts.state`) across restarts. With the container rule on, Docker not
 answering for the rule's minutes is an alert with key `docker`. Changes and
 alert state publish `alerts.changed` (Admin).
 
+## Overload protection (admin; Control Panel → Overload protection)
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/overload` | `{enabled, status, detail, pressure, holds:[…], recent:[…], never:[{program, label}], free:[{program, label, until}]}` (below) |
+| PUT | `/api/overload` | `{enabled, never:[program], free?:[program]}`; at most 100 programs. `free` names those that were let go on and keep the rest of their hour (left out: all of them). Answers like `GET`. Audited as `overload.update` |
+| GET | `/api/overload/programs` | `{items:[{program, label, memory}]}`: what runs now, the biggest first, without what is always left alone |
+| POST | `/api/overload/holds/{id}` | `{action}`: `end` (the one program; 400 when it is the service itself), `restart` (its service or container), `free` (lift the limit for an hour, or until nothing is left) or `never`. Answers like `GET`; 404 when the limit is over. Audited as `overload.<action>` |
+
+- `program` is `{sort, name}`: `service` (`mysql.service`), `container` (its
+  name), `webapp` (its id, whatever the release) or `account` (a uid of the
+  server).
+- `status`: `on`, `off`, `starting`, `helper` (the root helper is off),
+  `unsupported` or `trouble`, with `detail`. `pressure: false` means that the
+  kernel keeps no record of waiting programs, so disks are not watched.
+- A hold: `{id, program, label, who, kind, way, since, used, limit, processes,
+  ending, canEnd, canRestart}`. `kind` is `memory`, `disk`, `processor` or
+  `processes`; `way` is `ceiling`, `paused`, `slowed`, `yields` or `counted`.
+  `used` and `limit` are bytes, bytes per second, hundredths of a percent of
+  the processor, or processes.
+- `recent` holds the last 30 that are over: the same fields with `at`, `total`
+  (the server's memory) and `over:{at, what, by}`; `what` is `eased`, `gone`,
+  `killed`, `freed` or `ended`. `{crowded: true, biggest:[[label, bytes]]}` is
+  a memory that several programs filled together.
+- The first time in an hour that a program is held, administrators get an
+  alert the ways Alerts sends them (key `overload:held:<kind>:<name>`), and
+  the activity log an `overload.limit`. The account whose terminal or app a
+  container is gets a notification of its own. Changes publish
+  `overload.changed` (Admin).
+
 ## Backup Center (admin; read-only grant sees status metadata)
 
 Archives contain the account database (password/session hashes), the server

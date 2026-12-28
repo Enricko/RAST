@@ -325,6 +325,9 @@ pub const MYSQL_CLIENT_FILE: &str = ".local/share/rast-mysql/client.cnf";
 /// container and their VS Code share that folder and nothing else.
 pub const ADB_SOCKET: &str = ".android/rast-adb.sock";
 
+/// Every program that runs for one account at a time.
+pub static ALL: [&Program; 6] = [&CODE, &PHONE, &MYSQL, &PHPMYADMIN, &DB_STUDIO, &EDITOR];
+
 impl Program {
     /// Containers are named `<prefix><account id>`.
     pub fn container(&self, owner: i64) -> String {

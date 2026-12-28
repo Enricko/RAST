@@ -713,11 +713,11 @@ settings**, and the pages under these groups:
 | **Users & Files** | **Users & Groups** (for others: **My Groups**) · **Shared folders** · **Share links** · **Storage** |
 | **Network & Security** | **Network** (read only) · **Security** |
 | **Services** | **Mail** |
-| **System** | **Components** · **Hardware** · **Alerts** · **Update** · **Settings** |
+| **System** | **Components** · **Hardware** · **Alerts** · **Overload protection** · **Update** · **Settings** |
 
 Accounts that are not administrators see only the pages they may open;
-Share links, Network & Security, Hardware, Alerts, Update and Settings are for
-administrators. In a narrow window the sidebar becomes a row of icons.
+Share links, Network & Security, Hardware, Alerts, Overload protection, Update
+and Settings are for administrators. In a narrow window the sidebar becomes a row of icons.
 
 **Share links** (administrators) lists every link people made in File Station
 to share a file or folder without an account: whose it is, how long it works,
@@ -776,6 +776,33 @@ arrive. Each problem sends one message when it starts and, if you like, one
 when it is over. Alerts are on from the start (notifications only), and they
 carry on across restarts: a container that was running before a reboot and
 did not come back is reported too.
+
+**Overload protection** (administrators) keeps one program from taking the
+whole server down. RAST watches memory, disk, processor and the number of
+processes, and when one program takes so much that others would stop, it limits
+that program alone:
+
+- **Memory:** it gets no more. If it goes on, RAST pauses it where it stands,
+  so a test that leaks in Terminal leaves the terminal, and everything else,
+  as fast as before.
+- **Disk:** a copy that others wait for runs slower, and gets faster again as
+  soon as they are fine.
+- **Processor:** the others go first.
+- **Processes:** a program that starts itself again and again can start no
+  more.
+
+You get a notification (and an email, if **Alerts** sends them), and the page
+shows what is limited now. The person whose program it is hears about it too. A
+paused program goes on by itself once there is enough memory again, or:
+
+- **End** the program, or **Restart** the service.
+- **Let it go on** for an hour. RAST steps in again only when nothing is left.
+- **Never limit** a service that may take everything, such as a big
+  calculation. **Add a program** does the same before anything happens.
+
+Databases may take nearly all the memory, and RAST never pauses or ends them.
+**Lately** shows what happened, also before a restart of the server. Protection
+is on from the start; it needs the root helper (`sudo rast terminal enable`).
 
 **Update** (administrators) checks for new RAST releases every 6 hours and
 updates with **Update now**; RAST restarts by itself and the desktop offers

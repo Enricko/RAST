@@ -85,7 +85,8 @@ pub struct Event {
     pub severity: &'static str,
     pub title: String,
     pub body: String,
-    /// The app that shows more: `monitor` or `applications`.
+    /// The app that shows more: `monitor`, `applications` or
+    /// [`super::deliver::OVERLOAD`].
     pub app: &'static str,
 }
 

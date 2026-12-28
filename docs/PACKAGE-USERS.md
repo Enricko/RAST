@@ -243,6 +243,7 @@ variables, then `-- <executable>`. A golden-argv test pins it.
 | `Restart`, `RestartSec`, `RestartSteps`, `RestartMaxDelaySec` | `always`, `1s`, `6`, `60s` | today's 1, 2, 4 … 60 s (systemd ≥ 254; this server has 259) |
 | `StartLimitIntervalSec` | `0` | the backoff limits restarts |
 | `TimeoutStopSec`, `KillMode` | `10`, `control-group` | today's SIGTERM then SIGKILL after 10 s, children included |
+| `OOMPolicy` | `continue` | when the kernel ends one process for lack of memory, the others of the app go on; the app's own program is started again |
 | `WorkingDirectory` | the data folder | as today |
 | `TemporaryFileSystem` | `<data_dir>:ro` | hides RAST's data |
 | `BindReadOnlyPaths` | version folder; `host/` | the program; RAST's socket (connecting works on a read-only bind) |

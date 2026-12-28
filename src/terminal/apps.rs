@@ -1362,6 +1362,8 @@ impl Apps {
             "StartLimitIntervalSec=0".into(),
             "TimeoutStopSec=10".into(),
             "KillMode=control-group".into(),
+            // The kernel ends one process of it: the others go on.
+            "OOMPolicy=continue".into(),
             format!("WorkingDirectory={}", shown(&data)),
             format!("TemporaryFileSystem={}:ro", shown(&self.settings.data_dir)),
             format!(
@@ -2528,6 +2530,7 @@ pub(crate) mod tests {
             "StartLimitIntervalSec=0",
             "TimeoutStopSec=10",
             "KillMode=control-group",
+            "OOMPolicy=continue",
             "WorkingDirectory=/var/lib/rast/apps/agent/data",
             "TemporaryFileSystem=/var/lib/rast:ro",
             "BindReadOnlyPaths=/var/lib/rast/packages/runtimes/ai-agent/1.20.0 /var/lib/rast/apps/agent/host",

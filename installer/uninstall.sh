@@ -32,6 +32,7 @@ UNITS="rast.service rast-worker.service rast-domains.service"
 LINK_UNITS="rast-packages-links.path rast-packages-links.service"
 # Terminal app helper (`rast terminal enable`); only removed when RAST wrote it.
 TERMINAL_UNIT="rast-terminal.service"
+OVERLOAD_UNIT="rast-overload.service"
 PROFILE_SCRIPT="/etc/profile.d/rast-packages.sh"
 
 RAST_PURGE=${RAST_PURGE:-0}
@@ -325,6 +326,7 @@ if [ -f "$UNIT_DIR/$TERMINAL_UNIT" ] && head -n 1 "$UNIT_DIR/$TERMINAL_UNIT" | g
     else
         systemctl_maybe disable --now "$TERMINAL_UNIT"
         remove_file "$UNIT_DIR/$TERMINAL_UNIT"
+        remove_file "/run/systemd/system/$TERMINAL_UNIT.d/50-rast-oom.conf"
     fi
 fi
 
@@ -365,6 +367,17 @@ for _unit in $UNITS; do
         fi
     fi
 done
+
+# Overload protection's guard, a unit RAST starts while it runs: it lifts
+# every limit it set when it stops.
+if have_systemd && systemctl is-active --quiet "$OVERLOAD_UNIT"; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "dry run: would stop $OVERLOAD_UNIT"
+    else
+        systemctl_maybe stop "$OVERLOAD_UNIT"
+        remove_tree "/run/rast-overload"
+    fi
+fi
 
 if have_systemd; then
     for _unit in $UNITS; do
