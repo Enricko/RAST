@@ -25,7 +25,7 @@ import {
   searchFor,
   untitledName,
 } from "../src/apps/notepad/text";
-import { maybeText, NOTEPAD_OPENS } from "../src/apps/notepad/kinds";
+import { maybeText, NOTEPAD_OPENS, recentTexts } from "../src/apps/notepad/kinds";
 import { mainOpener, openersFor } from "../src/apps/files/types";
 import type { AppDefinition } from "../src/core/app";
 import type { FileEntry } from "../src/core/types";
@@ -189,4 +189,11 @@ test("text opens in Notepad first; pictures and PDFs keep the preview", () => {
   assert.deepEqual(openersFor(apps, file("archive.zip", "application/zip")), []);
   assert.deepEqual(openersFor(apps, file("README", "")).map((a) => a.id), ["notepad"]);
   assert.deepEqual(openersFor(apps, { ...file("dir", ""), kind: "dir" }), []);
+});
+
+test("Open recent lists texts only, newest first, as many as a look takes in", () => {
+  const file = (name: string, mime = "text/plain", kind = "file") => ({ name, mime, kind });
+  const files = [file("notes.txt"), file("photo.jpg", "image/jpeg"), file("report.pdf", "application/pdf"), file("Dockerfile", "application/octet-stream"), file("src", "", "dir")];
+  assert.deepEqual(recentTexts(files).map((one) => one.name), ["notes.txt", "Dockerfile"]);
+  assert.equal(recentTexts(Array.from({ length: 40 }, (_, n) => file(`${n}.md`))).length, 12);
 });

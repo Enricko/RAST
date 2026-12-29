@@ -3,6 +3,7 @@
 // the DOM; tests/logs.test.ts checks that every entry the server writes has
 // its words here.
 
+import { formatBytes } from "../../core/format";
 import type { LogEntry } from "../../core/types";
 
 // ----------------------------------------------------------------- kinds
@@ -434,6 +435,9 @@ export function shownDetail(entry: LogEntry): string {
   const detail = entry.detail.trim();
   if (!detail) return "";
   if (toneOf(entry) !== "ok") return detail;
+  // An upload's size, as people read sizes.
+  const size = /^(?:chunked upload completed: )?(\d+) bytes$/.exec(detail);
+  if (size) return formatBytes(Number(size[1]));
   return /^[[{]|\b[\w-]+=\S/.test(detail) ? "" : detail;
 }
 

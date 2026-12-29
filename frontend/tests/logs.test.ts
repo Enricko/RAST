@@ -81,6 +81,8 @@ test("details that are settings stay in the entry's window", () => {
   assert.equal(shownDetail(entry("user.create", { detail: "role=user, quota=5" })), "");
   assert.equal(shownDetail(entry("file.extract", { detail: '{"bytes":2}' })), "");
   assert.equal(shownDetail(entry("mail.smtp", { detail: "smtp.example.com:465" })), "smtp.example.com:465");
+  assert.equal(shownDetail(entry("file.upload", { detail: "580728 bytes" })), "567 KiB");
+  assert.equal(shownDetail(entry("file.upload", { detail: "chunked upload completed: 1048576 bytes" })), "1.0 MiB");
   assert.equal(shownDetail(entry("package.update", { result: "failure", detail: "error=the check failed" })), "error=the check failed");
 });
 

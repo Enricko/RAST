@@ -1132,7 +1132,9 @@ fn packages_path(cfg: &Config, cmd: PathCommand) -> Result<ExitCode, Box<dyn std
 }
 
 fn init_tracing(level: &str) {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| level.to_string());
+    // The library that watches folders warns once for every subfolder of one
+    // that was deleted; nothing is wrong then.
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| format!("{level},notify=error"));
     let env_filter = tracing_subscriber::EnvFilter::try_new(&filter)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()

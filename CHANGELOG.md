@@ -72,6 +72,9 @@ this file by `scripts/changelog-section.sh`.
   after the update waits while RAST builds the new image (about 1.4 GB); an
   open VS Code or RAST Code gets it when it next starts.
 
+- **Notepad has Open recent**: File → Open recent lists the text files you opened
+  last, whichever app opened them; files opened or saved in Notepad join File
+  Station's Recent files.
 - **Resource Monitor shows what each program uses**: the page Programs lists
   services, containers, web apps and accounts with their processor, memory, disk
   and number of processes, busiest first, and marks what overload protection
@@ -151,6 +154,11 @@ this file by `scripts/changelog-section.sh`.
   systemd ended it after 30 seconds, with the desktop away meanwhile. Requests
   now get 3 seconds to finish and all apps together 3 more, and RAST no longer
   starts an app again while it stops itself.
+- **RAST's log** no longer gets a warning for every subfolder of a deleted
+  folder that was being watched.
+- **A web app that stops right after its start** is reported with the line that
+  names the error, such as "Cannot find module 'express'". RAST kept the last 15
+  lines, which for Node.js are the end of its own stack.
 
 ### Security
 
