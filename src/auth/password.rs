@@ -181,7 +181,7 @@ mod tests {
         // More at the same time than get a turn at once: all are answered.
         let mut many = tokio::task::JoinSet::new();
         for _ in 0..12 {
-            many.spawn(hash_password_async("Another-Good-Pass1!".to_string()));
+            many.spawn(hash_password_async(uuid::Uuid::new_v4().to_string()));
         }
         assert!(many.join_all().await.iter().all(Result::is_ok));
         let phc = hash_password_async("Another-Good-Pass1!".to_string())

@@ -44,6 +44,8 @@ try {
       "--allow-file-access-from-files",
       `--user-data-dir=${join(out, "profile")}`,
       "--virtual-time-budget=10000",
+      // A sandboxed page in a process of its own would not follow that clock.
+      "--disable-features=IsolateSandboxedIframes",
       "--dump-dom",
       pathToFileURL(page).href,
     ];
