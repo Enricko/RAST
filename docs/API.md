@@ -322,9 +322,12 @@ The WebSocket follows the container terminal's rules (same origin, CSRF token
 in the first message, session re-checked every minute) with these
 differences: the start message may carry `"session":"<id>"` to reattach to an
 open shell (its recent output is sent first); `ready` is
-`{"type":"ready","session":{…},"created":bool}`; a shell opened in another
-window sends `{"type":"detached"}` to this one; and closing the WebSocket only
-detaches — the shell keeps running. A new shell is audited as `terminal.open`
+`{"type":"ready","session":{…},"created":bool}`; several WebSockets may show
+one shell, and all may type in it. It has the size of the one that typed last:
+`{"type":"size","cols":N,"rows":N,"mine":bool}` says which size and whether it
+is this one's (`"visible":false` in the start message leaves the size to the
+others). `{"type":"detached"}` says that another server took the shell over.
+Closing the WebSocket only detaches — the shell keeps running. A new shell is audited as `terminal.open`
 (detail `root` or `sandbox`). A new sandbox shell is refused while the image
 is not built yet or the home folder is over its quota.
 
@@ -1086,7 +1089,10 @@ only its own session; deleting the account deletes it.
 
 Pages that are open at the same time stay in sync: every save is published to
 the account's pages as a `desktop.session` event (`{session, updatedAt,
-origin}`), and they open, move, restack and close windows to match.
+origin}`), and they open, move, restack and close windows to match. Pages that
+are looked at together are connected with each other besides (`GET
+/api/desktop/live`): they show each other's pointers, windows on their way and
+text as it is typed.
 `updatedAt` is the session's version and grows with every save, even two in
 the same millisecond. A page sends a random id of its own in the
 `X-RAST-Desktop` header (1–64 letters, digits, `-` or `_`; echoed as `origin`,
@@ -1098,6 +1104,13 @@ realtime stream was interrupted.
 | --- | --- | --- |
 | GET | `/api/desktop/session` | `{session, updatedAt}`; `session` is `null` until the desktop saved one (or when a saved one cannot be read) |
 | PUT | `/api/desktop/session` | `{version: 1, windows: [{key, appId, params?, rect: {x,y,w,h}\|null, state, minimized}], focused: key\|null, stage: {w,h}\|null}` -> `{updatedAt}`; replaces the session and publishes `desktop.session` |
+| POST | `/api/desktop/session/changes` | `{base, changes}` -> `{updatedAt, session?}`: what changed on this page since version `base`, put into the session piece by piece, so that two pages that save at once keep both changes. `session` is the whole one when the page missed something. Publishes `desktop.session` |
+| GET (WebSocket) | `/api/desktop/live` | the connection between the account's open pages; see below |
+
+`changes` is `{windows?: [{key, appId?, place?: {rect, state, snap?, minimized},
+params?, scroll?, fields?, dialogs?}], closed?: [key], order?: [key], focused?,
+dialogs?}`: only the pieces that changed (`appId` with a new window, `value:
+null` in `fields` for a text that is gone). The last writer of a piece wins.
 
 `windows` are listed from the bottom of the stack to the top (at most 16).
 `key` is the window's id in the session and `appId` the application (both 1–64
@@ -1130,7 +1143,44 @@ with it. `snap` is only allowed with `snapped` (`left`/`right` from older
 sessions are halves without a group). Unknown
 fields, invalid values and a `focused` key that is not in `windows` are `400`.
 
+### The live desktop (`/api/desktop/live`)
 
+A page connects when it hears that another page of the account is open
+(`pages` in the event stream's `hello`, or a `desktop.pages` event with `{open}`)
+while somebody looks at it, and leaves when it has been alone or hidden for 25
+seconds. It takes the same origin as RAST and the CSRF token in the first
+message, and ends with the session. At most 24 pages are connected per account;
+a message has at most 8 MiB, and a page says at most 400 a second. Messages are
+JSON objects named by `t`:
+
+| The page says | What happens |
+| --- | --- |
+| `start {csrf, page, version, name, device, color, visible}` | the first message; the page gets `hello {you, people, v, held, session?}` (`session` when its `version` is not the newest). Each of `people` is `{p, page, name, device, color, visible, focus, follow}` |
+| `at {at}`, `off` | the others hear where it points: `at` is `{i: [x, y, w, h], w?, e?, o?, d?, touch?}`, a place in the window `w` (or the desktop) and in the element `e` under the pointer |
+| `grab {w}`, `move {w, r\|s}`, `drop {w}` | a window on its way; `held {w, p}` answers when somebody else has it |
+| `set {id, changes}` | changes of the session, as above; `ok {id, b, v}` or `no {id, error, v, session}` answers, and the others hear `set {p, b, v, changes}` |
+| `text {k, n, b, edits, start?, of?, has?, file?}` | somebody typed in the text `k` (`<window>/<field>`): each of `edits`, `{at, del?, ins?}`, one after the other, puts `ins` in the place of `del` UTF-16 units at `at`. They were made for version `b`, or (`null`) for `start`, a change of the file as of `of`, which nobody shares yet. `typed {k, n, v, has?}` answers, or `whole {k, n, v, text, of, saved, has}` when the page has to put its words into that first; the others hear `text {p, page, n, k, v, edits, start?, of?, has?}` |
+| `whole {k, n}` | `whole {k, n, v, text, of, saved, has}` answers (`v` is `null` without such a text; `saved`: it is the file as of `of`) |
+| `end {k, v?, of}` | the text was saved as it was at `v`, as the file of the time `of`; the others hear `saved {k, of}` if that is new. Without `v` it goes on under another name |
+| `forget {k}` | the changes of the text are given up: all pages, this one too, hear `forget {p, k}` |
+| `in {k}` | the field it types in |
+| `me {name?, visible?, focus?, follow?}` | the others hear `who {who}` |
+| `say {text}` | a few words beside its pointer (at most 280 letters) |
+| `all` | `all {v, session}` answers |
+
+`gone {p}` says that a page left, and `bye {why}` that the server ends the
+connection. The server says `hi` every 25 seconds, and the page answers `hi`.
+Pointers and windows on their way are passed on and never kept; texts are kept
+in memory while a page is connected.
+
+`n` numbers a page's questions about texts, and the answer has it too. `has`
+says whose words are in a text: `[[page, n], …]`, with the number of each page's
+last ones. By it a page that was away knows which of its words arrived, and what
+a text lacks that began again without it; it puts both together then, so that
+every word is there once. `p-file` stands there for words that came with a file,
+with the file's time as the number, and `file` says that a text has all of such
+a file. A text that is a change of a newer file takes the place of one of an
+older file; pages that have words in that one bring them along.
 
 ## Users, groups and access policy (admin)
 

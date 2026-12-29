@@ -375,6 +375,7 @@ terminal and an app with 450 MB of mapped files five times a second:
 | `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`), and live GPU metrics: unprivileged sysfs readers (`readings.rs`), the sleep policy that keeps GPUs asleep (`watch.rs`), Intel engine counters through `perf_event_open` (`pmu.rs`), NVML metrics (`nvml.rs`, which also holds the library wrapper the probe uses), the program of `rast-gpu-metrics.service` (`metrics_unit.rs`), and the sample's types and the helper's side: device set, unit template, start or adopt, relay (`metrics.rs`); and phase 3's hardware broker: grants and slot settings (`grants.rs`), request checks, device choice and refusals (`broker.rs`), the lease table (`leases.rs`), the broker task and the activity log entries (`lease_service.rs`) |
 | `src/apphost/` | App package servers: the unit and socket supervisor (`exit.rs`: the kernel says when a program ends), compressed copies of their windows' files (`copies.rs`), the proxy to `app.sock`, the host API over `host.sock` (`host_api.rs`, hardware routes in `host_hardware.rs`, sessions and chunked uploads in `host_sessions.rs`, web apps in `host_webapps.rs`), the WebSocket pass-through (`ws.rs`) and an app's web addresses of its own (`site.rs`: one public folder at names an administrator chooses, answered by the `apps_bind` listener) |
 | `src/overload/` | Overload protection: the guard of `rast-overload.service` (`guard.rs`) with its decisions (`engine/`: `memory.rs`, `disk.rs`, `processor.rs`, `processes.rs`; tests play whole crises on a simulated server), what it reads and writes of the kernel (`kernel.rs`, behind the `World` trait of `world.rs`), which program inside a unit is the one (`family.rs`) and what is left alone (`exempt.rs`); RAST's side: starting it (`unit.rs`), following it, messages and choices (`service.rs`, `names.rs`, `words.rs`), and the files both share (`types.rs`) |
+| `src/together/` | Several people on one desktop: the room of an account's connected pages and the one copy of its session (`mod.rs`), its changes piece by piece (`changes.rs`), texts typed in on several pages (`text.rs`) and shells shown on several (`shells.rs`) |
 | `src/server_id.rs` | The server's own ID (`settings` row `server.id`), made once at the first start and kept for good; a package's license names it |
 | `src/update.rs` | GitHub-Release self-update with checksum verification, DB backup, atomic binary replacement and rollback of the binary |
 | `src/audit.rs` | Append-only audit log writer |
@@ -484,6 +485,36 @@ The frontend keeps a small shared store (`frontend/src/core/realtime.ts`) with a
 query cache; windows subscribe to event kinds or cache keys, debounce bursts and
 update only the affected view, preserving scroll, selection, filters and
 unsaved forms.
+
+## Several people on one desktop
+
+While more than one page of an account is looked at, they are connected with
+each other (`GET /api/desktop/live`, `src/api/together.rs`) and share one
+desktop. `src/together/` holds a room per account, in memory, for as long as a
+page is in it:
+
+* **What lasts a moment** (pointers, a window that is dragged) is passed on and
+  never kept. For a page on a slow line only the newest of it waits.
+* **The session** (which windows are open, and where) has one copy at the
+  server while it is used. Pages send the pieces they changed, never the whole,
+  so two that change something at once keep both; the last writer of a piece
+  wins. Pages that save over HTTP go through the same copy. It is written to
+  the database at most every 0.7 seconds, and once more when RAST stops.
+* **Texts** are kept in order: every page sends what it typed as a splice of the
+  text it knows, the server moves it over what others typed since, and each
+  page moves the others' splices over its own words on their way. All end with
+  the same text, and nobody's words are lost, also those typed where somebody
+  else takes text out (`text.rs`, `text.ts`). The server forgets a text when
+  nobody is there. Pages remember whose words they have (`seen.ts`): one that
+  typed while it was offline, or comes back to a file that was saved without it,
+  puts its words and the others' together.
+* **Shells** (`shells.rs`): RAST is the one viewer the root helper or the sandbox
+  knows, and gives the output to every page that shows the shell.
+
+The page's side (`frontend/src/shell/together/`) loads with the first other
+page. Each screen keeps what belongs to its own person: the window they work in
+stays in front, windows behind it take no focus, and a phone chooses its own
+window.
 
 ## The desktop loads in parts
 

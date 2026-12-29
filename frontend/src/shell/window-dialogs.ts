@@ -25,13 +25,13 @@ export const MAX_DIALOGS = 4;
 const REOPEN_MS = 15_000;
 /** How long the next saved dialog waits for the one before to open. */
 const REOPEN_STEP_MS = 5_000;
-const MAX_PARAMS_CHARS = 4_000;
+const MAX_PARAMS_BYTES = 4_000;
 
 function plainParams(params: unknown): unknown {
   if (params === undefined || params === null) return undefined;
   try {
     const text = JSON.stringify(params);
-    if (text === undefined || text.length > MAX_PARAMS_CHARS) return undefined;
+    if (text === undefined || new TextEncoder().encode(text).length > MAX_PARAMS_BYTES) return undefined;
     return JSON.parse(text) as unknown;
   } catch {
     return undefined;

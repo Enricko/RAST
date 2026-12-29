@@ -4,7 +4,16 @@
 import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
 import { browserFor, followLinks, type Address } from "../core/links";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
-import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions, type NewWindowPlace } from "../core/app";
+import {
+  APP_DRAG_TYPE,
+  type AppContext,
+  type AppDefinition,
+  type AppRequestHandler,
+  type DesktopActions,
+  type NewWindowPlace,
+  type TextShare,
+  type TextSource,
+} from "../core/app";
 import { activeFileDrag, FILES_DRAG_TYPE, hasDragType } from "../apps/files/drag";
 import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
@@ -33,7 +42,7 @@ import { confirmDialog, contextMenu, dialogOpen, errorMessage, type ContextMenuE
 import { getRealtime } from "../core/realtime";
 import { runningEntryScript, servesNewVersion } from "../core/new-version";
 import { keepParts, loadPart } from "../core/parts";
-import { WindowManager, type SnapPlace, type WindowInfo, type WindowPlacement } from "../core/wm";
+import { WindowManager, type SnapPlace, type WindowFrame, type WindowInfo, type WindowPlacement } from "../core/wm";
 import { sameRect } from "../core/snap";
 import { setFavicon } from "./brand";
 import { forcePasswordChange, forceTwoFactorSetup, showAboutDialog, showShortcutsDialog } from "./dialogs";
@@ -71,10 +80,14 @@ import {
 import { ViewTracker, type WindowView } from "./window-view";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
 import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
+import { merged, type SessionChanges, type WindowChange } from "./together/changes";
+import type { SharedTextNews, Together } from "./together";
 
 const MAX_PINNED = 8;
 const MAX_TASKBAR_WINDOWS = 10;
 const SESSION_WARNING_MS = 10 * 60_000;
+/** A window somebody works in here stays in front this long when another comes forward elsewhere. */
+const IN_HAND_MS = 8_000;
 
 export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOptions): DesktopController {
   deps.api.setCsrfToken(me.csrfToken);
@@ -154,12 +167,27 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   const windowDialogs = new Map<string, WindowDialogs>();
   const disposers: Array<() => void> = [() => notifications.dispose()];
 
+  /** Other pages of the account that are open now, once there was one (shell/together). */
+  let together: Together | null = null;
+  /** Others are connected to this desktop now; apps hear it (`ctx.onLive`). */
+  let othersHere = false;
+  const liveListeners = new Set<(live: boolean) => void>();
+  const withKey = (id: string, act: (key: string) => void): void => {
+    const key = windowKeys.get(id);
+    if (key) act(key);
+  };
+
   const wm = new WindowManager(windowsLayer, {
     taskbarHeight: options.solo ? 0 : 58,
     onChange: () => {
       renderTaskbar();
       if (sessionReady) sessionSaver.schedule();
+      together?.changed();
     },
+    onGrab: (id) => withKey(id, (key) => together?.grab(key)),
+    onFrame: (id, frame) => withKey(id, (key) => together?.frame(key, frame)),
+    onRelease: (id) => withKey(id, (key) => together?.release(key)),
+    onFrameFocus: (frame) => together?.took(frame) ?? true,
   });
   disposers.push(() => wm.destroy());
   // Open windows follow the account: a reload, another tab or another device
@@ -360,6 +388,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       placement: WindowPlacement;
       view?: WindowView | undefined;
       dialogs?: SavedDialog[] | undefined;
+      /** Opened on another device just now: the focus stays where it is. */
+      background?: boolean;
     },
     /** A window more, where the app may have several. */
     extra?: { placement?: WindowPlacement | undefined },
@@ -385,6 +415,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         const windowId = mount.window.id;
         starting.set(windowId, []);
         mount.onDispose(() => {
+          withKey(windowId, (key) => together?.closed(key));
           starting.delete(windowId);
           windowParams.delete(windowId);
           windowKeys.delete(windowId);
@@ -393,9 +424,19 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           sessionPlaces.delete(windowId);
         });
         mount.contentEl.replaceChildren();
-        const view = new ViewTracker(mount.contentEl, () => {
-          if (sessionReady) sessionSaver.schedule();
-        });
+        const view = new ViewTracker(
+          mount.contentEl,
+          (what) => {
+            if (sessionReady) sessionSaver.schedule(what === "text" ? "text" : undefined);
+          },
+          {
+            typed: (field, before) => withKey(windowId, (key) => together?.typed(key, field, before)),
+            entered: (field) => withKey(windowId, (key) => together?.entered(key, field)),
+            composed: (field) => withKey(windowId, (key) => together?.composed(key, field)),
+            shares: (field) => together?.shares(windowKeys.get(windowId) ?? "", field) ?? false,
+            live: () => together?.live() ?? false,
+          },
+        );
         windowViews.set(windowId, view);
         mount.onDispose(() => {
           view.dispose();
@@ -438,6 +479,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           window: mount.window,
           root: appHost,
           params,
+          ...(restore?.background ? { elsewhere: true } : {}),
           setTitle: (title: string) => mount.window.setTitle(title),
           refreshUser: async () => {
             const fresh = await deps.api.get<MeResponse>("/api/auth/me");
@@ -482,6 +524,35 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           onRequest: (handler: AppRequestHandler) => {
             if (!mount.window.isClosed()) requestHandlers.set(windowId, { appId: app.id, handle: handler });
           },
+          onLive: (callback: (live: boolean) => void) => {
+            liveListeners.add(callback);
+            const stop = (): void => void liveListeners.delete(callback);
+            mount.onDispose(stop);
+            callback(othersHere);
+            return stop;
+          },
+          shareText: (name: string, field: HTMLTextAreaElement, source: TextSource): TextShare => {
+            const own = view.share(name, field, source);
+            const tell = (what: SharedTextNews): void => withKey(windowId, (key) => together?.text(what, key, own.name));
+            tell("shared");
+            return {
+              get live() {
+                return together?.shares(windowKeys.get(windowId) ?? "", own.name) ?? false;
+              },
+              origin: () => together?.origin(windowKeys.get(windowId) ?? "", own.name) ?? null,
+              typed: () => withKey(windowId, (key) => together?.typed(key, own.name, "")),
+              sent: () => together?.sent(windowKeys.get(windowId) ?? "", own.name) ?? Promise.resolve(),
+              saving: () => together?.saving(windowKeys.get(windowId) ?? "", own.name) ?? (() => undefined),
+              settled: () => tell("settled"),
+              fresh: () => tell("fresh"),
+              dropped: () => tell("dropped"),
+              moved: () => tell("moved"),
+              end: () => {
+                own.stop();
+                tell("ended");
+              },
+            };
+          },
         };
         let early: unknown[] = [];
         try {
@@ -501,6 +572,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         // The windows of a saved session are all opened again.
         singleton: app.singleton && !(app.extraWindows && (restore || extra)),
         ...(restore ? { placement: restore.placement } : extra?.placement ? { placement: extra.placement } : {}),
+        ...(restore?.background ? { background: true } : {}),
       },
     );
     if (!openBefore.has(handle.id)) {
@@ -597,16 +669,29 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (shown) sessionPlaces.set(id, { shown, saved: { ...saved, rect: saved.rect ? { ...saved.rect } : null } });
   }
 
+  /**
+   * A phone shows one window at a time: beside somebody at another device,
+   * which one that is (and going home) is its own.
+   */
+  const ownScreen = (): boolean => wm.isMobile && (together?.beside() ?? false);
+
   /** Where a window is, for the session (see `sessionPlaces`). */
   function sessionPlacement(id: string): WindowPlacement | null {
     const placement = wm.placement(id);
     if (!placement) return null;
     const kept = sessionPlaces.get(id);
     if (kept) {
-      const shown = { ...kept.shown, minimized: placement.minimized };
-      if (samePlace(shown, placement)) return { ...kept.saved, minimized: placement.minimized };
+      // What a phone shows beside others is its own, also once they are gone:
+      // only what somebody opens or puts away there later goes to the session.
+      if (ownScreen()) kept.shown.minimized = placement.minimized;
+      if (kept.shown.minimized !== placement.minimized) kept.shown.minimized = kept.saved.minimized = placement.minimized;
+      const minimized = kept.saved.minimized;
+      if (samePlace(kept.shown, placement)) return { ...kept.saved };
       sessionPlaces.delete(id);
+      if (!ownScreen()) return placement;
+      placement.minimized = minimized;
     }
+    if (ownScreen()) rememberPlace(id, placement);
     return placement;
   }
 
@@ -639,6 +724,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     return entry;
   }
 
+  /** The window in front as the others last heard it. */
+  let toldFront: string | null = null;
+
   function captureSession(): SavedSession {
     const infos = new Map(wm.list().map((win) => [win.id, win]));
     const windows: SavedWindow[] = [];
@@ -648,8 +736,11 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       const entry = info ? captureWindow(id, info.appId) : null;
       if (!info || !entry) continue;
       windows.push(entry);
-      if (info.focused && !entry.minimized) focused = entry.key;
+      if (info.focused && (!entry.minimized || ownScreen())) focused = entry.key;
     }
+    // Going home on a phone is no change for the others.
+    if (focused === null && ownScreen() && windows.some((entry) => entry.key === toldFront)) focused = toldFront;
+    toldFront = focused;
     const stage = stageSize();
     const session: SavedSession = {
       version: 1,
@@ -662,11 +753,33 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     return session;
   }
 
-  function restoreSession(session: SavedSession): void {
+  /** The apps a session's windows need, as far as this page may open them. */
+  const mayShow = (entry: SavedWindow | null | undefined): entry is SavedWindow =>
+    Boolean(entry) &&
+    typeof entry?.appId === "string" &&
+    typeof entry.key === "string" &&
+    isAppAllowed(entry.appId, store.get().permissions, store.isAdmin());
+
+  /** A window of the same app, for apps that have only one. */
+  function twinOf(entry: SavedWindow): string | null {
+    const app = findApp(entry.appId);
+    if (!app?.singleton || app.extraWindows) return null;
+    return wm.list().find((win) => win.appId === entry.appId)?.id ?? null;
+  }
+
+  /**
+   * Open a saved session's windows. Returns those of it that are open
+   * already in another window (an app that has only one).
+   */
+  function restoreSession(session: SavedSession): SavedWindow[] {
     desktopDialogs.apply(session.dialogs ?? [], false);
+    const twice: SavedWindow[] = [];
     for (const entry of session.windows.slice(-MAX_SESSION_WINDOWS)) {
-      if (!entry || typeof entry.appId !== "string" || typeof entry.key !== "string") continue;
-      if (!isAppAllowed(entry.appId, store.get().permissions, store.isAdmin())) continue;
+      if (!mayShow(entry)) continue;
+      if (twinOf(entry)) {
+        twice.push(entry);
+        continue;
+      }
       openApp(entry.appId, entry.params, {
         key: entry.key,
         placement: placementOf(entry),
@@ -681,80 +794,152 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         if (win && !win.minimized) wm.focus(id);
       }
     }
+    return twice;
+  }
+
+  /** Somebody works in this window here now, or did a moment ago. */
+  function inHand(id: string): boolean {
+    if (windowViews.get(id)?.inUse(IN_HAND_MS)) return true;
+    const active = document.activeElement;
+    return active instanceof HTMLIFrameElement && document.hasFocus() && (wm.element(id)?.contains(active) ?? false);
+  }
+
+  /** The window here that shows the session's window `key`. */
+  function idOfKey(key: string): string | null {
+    for (const [id, own] of windowKeys) if (own === key) return id;
+    return null;
   }
 
   /**
-   * Show the session another page saved: open, move, restack and close
-   * windows until this page shows the same desktop. Windows stay mounted
-   * when they only moved; their apps follow a new place (`ctx.onPlace`).
+   * Show what other pages changed: open, move, restack and close windows
+   * until this page shows the same desktop. Windows stay mounted when they
+   * only moved; their apps follow a new place (`ctx.onPlace`). Beside
+   * somebody at another device, the window somebody works in here stays in
+   * front. Returns what this page did not take over (see `SessionSyncOptions`).
    */
-  function applySession(session: SavedSession): void {
-    const allowed = (entry: SavedWindow | null | undefined): entry is SavedWindow =>
-      Boolean(entry) &&
-      typeof entry?.appId === "string" &&
-      typeof entry.key === "string" &&
-      isAppAllowed(entry.appId, store.get().permissions, store.isAdmin());
-    desktopDialogs.apply(session.dialogs ?? [], true);
-    const entries = session.windows.slice(-MAX_SESSION_WINDOWS).filter(allowed);
-    const wanted = new Set(entries.map((entry) => entry.key));
-    const appOf = new Map(wm.list().map((win) => [win.id, win.appId]));
-    const idOf = new Map<string, string>();
-    for (const [id, key] of windowKeys) if (wanted.has(key)) idOf.set(key, id);
-    // A window this page opened while the other page opened the same app
-    // has another key: keep it (mounted) as that window.
-    const spare = wm.stackOrder().filter((id) => !wanted.has(windowKeys.get(id) ?? ""));
-    for (const entry of entries) {
-      if (idOf.has(entry.key)) continue;
-      const index = spare.findIndex((id) => appOf.get(id) === entry.appId);
-      if (index < 0) continue;
-      const [id] = spare.splice(index, 1);
-      if (!id) continue;
-      windowKeys.set(id, entry.key);
-      idOf.set(entry.key, id);
-    }
-    for (const id of spare) wm.close(id);
+  function applySession(changes: SessionChanges, session: SavedSession): SessionChanges | null {
+    const beside = together?.beside() ?? false;
+    const follows = together?.following() ?? false;
+    const front = wm.focusedWindowId();
+    const mine = beside && !follows && front !== null && inHand(front);
+    const kept: WindowChange[] = [];
+    let twins = false;
+    if (changes.dialogs) desktopDialogs.apply(changes.dialogs, true);
 
-    for (const entry of entries) {
-      const target = placementOf(entry);
-      const id = idOf.get(entry.key);
+    for (const key of changes.closed ?? []) {
+      const id = idOfKey(key);
+      if (!id) continue;
+      if (mine && id === front) offerAgain(id);
+      wm.close(id);
+    }
+
+    const entries = new Map(session.windows.map((entry, at) => [entry.key, { entry, at }]));
+    for (const change of changes.windows ?? []) {
+      const saved = entries.get(change.key);
+      let id = idOfKey(change.key);
       if (!id) {
-        openApp(entry.appId, entry.params, {
-          key: entry.key,
-          placement: target,
-          view: entry.view,
-          dialogs: entry.dialogs,
-        });
-        continue;
+        const entry = saved?.entry;
+        if (!saved || !entry || !mayShow(entry)) continue;
+        const twin = twinOf(entry);
+        if (!twin) {
+          openElsewhere(entry);
+          continue;
+        }
+        // Opened here and there in the same moment, and the app has one
+        // window: the one the server had first is that window everywhere.
+        twins = true;
+        const own = windowKeys.get(twin) ?? "";
+        const ownAt = entries.get(own)?.at;
+        if (ownAt !== undefined && ownAt < saved.at) {
+          kept.push({ key: entry.key, appId: entry.appId, place: { rect: entry.rect, state: entry.state, minimized: entry.minimized } });
+          continue;
+        }
+        if (ownAt !== undefined) kept.push({ key: own, appId: entry.appId });
+        windowKeys.set(twin, entry.key);
+        id = twin;
       }
-      const current = sessionPlacement(id);
-      if (!current || !samePlace(current, target)) {
-        wm.arrange(id, target);
-        rememberPlace(id, target);
+      if (change.place && saved) {
+        const target = placementOf(saved.entry);
+        const current = sessionPlacement(id);
+        if (!current || !samePlace(current, target)) {
+          const shown = wm.placement(id);
+          wm.arrange(id, ownScreen() && shown ? { ...target, minimized: shown.minimized } : target);
+          rememberPlace(id, target);
+        }
       }
-      const params = storableParams(entry.params);
+      const params = "params" in change ? storableParams(change.params) : undefined;
       if (params !== undefined && JSON.stringify(params) !== JSON.stringify(windowParams.get(id))) {
         windowParams.set(id, params);
         try {
           placeListeners.get(id)?.(params);
         } catch (error) {
-          console.error(`${entry.appId} could not show its new place`, error);
+          console.error("an app could not show its new place", error);
         }
       }
-      windowViews.get(id)?.apply(entry.view, true);
-      windowDialogs.get(id)?.apply(entry.dialogs ?? [], true);
+      if (change.scroll || change.fields) {
+        const fields = windowViews.get(id)?.follow({ scroll: change.scroll, fields: change.fields }, beside && !follows) ?? [];
+        if (fields.length) kept.push({ key: change.key, fields });
+      }
+      if (change.dialogs) windowDialogs.get(id)?.apply(change.dialogs, true);
     }
 
-    const order: string[] = [];
-    let focusedId: string | null = null;
-    for (const [id, key] of windowKeys) {
-      if (key === session.focused) focusedId = id;
+    const stack = wm.stackOrder();
+    let order = stack;
+    if (changes.order) {
+      const listed = changes.order.map(idOfKey).filter((id): id is string => id !== null);
+      order = [...listed, ...stack.filter((id) => !listed.includes(id))];
     }
-    for (const entry of entries) {
-      for (const [id, key] of windowKeys) if (key === entry.key) order.push(id);
+    const now = wm.focusedWindowId();
+    let focus = now;
+    if (front !== null && (mine || ownScreen()) && order.includes(front)) {
+      order = [...order.filter((id) => id !== front), front];
+      focus = front;
+    } else if (follows) {
+      const key = together?.leadKey();
+      focus = (key ? idOfKey(key) : null) ?? now;
+    } else if (!ownScreen() && ("focused" in changes || changes.order || (changes.windows ?? []).some((change) => change.appId))) {
+      focus = session.focused ? idOfKey(session.focused) : null;
     }
-    const focusedNow = wm.list().find((win) => win.focused)?.id ?? null;
-    const stackNow = wm.stackOrder();
-    if (focusedNow !== focusedId || order.join() !== stackNow.join()) wm.setStack(order, focusedId);
+    if (order.join() !== stack.join() || focus !== now) wm.setStack(order, focus);
+    return kept.length || twins ? { windows: kept } : null;
+  }
+
+  /** A window somebody opened on another device. */
+  function openElsewhere(entry: SavedWindow): void {
+    const placement = placementOf(entry);
+    // On a phone it waits in the taskbar.
+    const own = ownScreen();
+    openApp(entry.appId, entry.params, {
+      key: entry.key,
+      placement: own ? { ...placement, minimized: true } : placement,
+      view: entry.view,
+      dialogs: entry.dialogs,
+      background: true,
+    });
+    const id = own ? idOfKey(entry.key) : null;
+    if (id) rememberPlace(id, placement);
+  }
+
+  /** Somebody at another device closed the window that was in use here. */
+  function offerAgain(id: string): void {
+    const info = wm.list().find((win) => win.id === id);
+    const entry = info && captureWindow(id, info.appId);
+    if (!info || !entry) return;
+    toast.info(`${together?.speaker() ?? "Another device"} closed it.`, {
+      title: info.title,
+      forcePopup: true,
+      timeoutMs: 10_000,
+      action: {
+        label: "Open again",
+        onClick: () =>
+          openApp(entry.appId, entry.params, {
+            key: newWindowKey(),
+            placement: placementOf(entry),
+            view: entry.view,
+            dialogs: entry.dialogs,
+          }),
+      },
+    });
   }
 
   async function startSession(fromMemory: SessionSnapshot | null): Promise<void> {
@@ -778,14 +963,113 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       // Signed in again in this page: its windows, saved if they changed.
       restoreSession(fromMemory.session);
       sessionReady = true;
-      sessionSaver.started(fromMemory.version, false);
+      sessionSaver.started({
+        session: loaded?.session ?? null,
+        version: loaded ? loaded.updatedAt : null,
+        ...(loaded?.session ? { agreed: loaded.session } : {}),
+      });
       sessionSaver.schedule();
+      meetPages(pagesOpen);
       return;
     }
-    if (loaded?.session) restoreSession(loaded.session);
+    const twice = loaded?.session ? restoreSession(loaded.session) : [];
     sessionReady = true;
-    sessionSaver.started(loaded?.updatedAt ?? null, loaded !== null);
-    if (!loaded) sessionSaver.schedule();
+    sessionSaver.started({
+      session: loaded?.session ?? null,
+      version: loaded ? loaded.updatedAt : null,
+      // Windows saved twice (an app that has only one) are closed.
+      ...(twice.length
+        ? { agreed: merged(captureSession(), { windows: twice.map(({ key, appId }) => ({ key, appId })) }) }
+        : {}),
+    });
+    if (!loaded || twice.length) sessionSaver.schedule();
+    meetPages(pagesOpen);
+  }
+
+  // ------------------------------------------- others on the same desktop
+  // Another page of the account is open (a second device, somebody else):
+  // both show one desktop live, with everybody's pointers. That part of RAST
+  // loads with the first other page.
+  let pagesOpen = 0;
+  let meeting = false;
+  function meetPages(open: unknown): void {
+    pagesOpen = typeof open === "number" ? open : 0;
+    if (pagesOpen < 2 || !sessionReady || disposed || options.solo) return;
+    if (together) {
+      together.meet();
+      return;
+    }
+    if (meeting) return;
+    meeting = true;
+    void loadPart(() => import("./together"))
+      .then(({ startTogether }) => {
+        if (disposed) return;
+        together = startTogether({
+          csrf: () => store.get().csrfToken,
+          saver: sessionSaver,
+          desktop,
+          windows: windowsLayer,
+          tray: taskbarTray,
+          wm,
+          toast,
+          idOf: idOfKey,
+          keyOf: (id) => windowKeys.get(id) ?? null,
+          view: (key) => windowViews.get(idOfKey(key) ?? "") ?? null,
+          title: (key) => {
+            const id = idOfKey(key);
+            const info = id ? wm.list().find((win) => win.id === id) : undefined;
+            return info ? (findApp(info.appId)?.name ?? info.title) : null;
+          },
+          showFrame: (id, frame) => showFrame(id, frame),
+          putBack: (id) => {
+            const saved = sessionPlaces.get(id)?.saved ?? wm.placement(id);
+            if (!saved) return;
+            wm.arrange(id, saved);
+            rememberPlace(id, saved);
+          },
+          lead: (key) => {
+            const id = idOfKey(key);
+            if (id) wm.activate(id);
+          },
+          openPanel: (build, anchor) =>
+            showPanel(
+              "together",
+              () => {
+                const built = build();
+                panelCleanup = built.dispose;
+                return built.el;
+              },
+              anchor,
+            ),
+          closePanel,
+          live: (on) => {
+            othersHere = on;
+            for (const listener of [...liveListeners]) {
+              try {
+                listener(on);
+              } catch (error) {
+                console.error("an app could not hear who is here", error);
+              }
+            }
+          },
+        });
+        together.meet();
+      })
+      .catch((error) => console.warn("the live desktop did not load", error))
+      .finally(() => {
+        meeting = false;
+      });
+  }
+  disposers.push(() => {
+    together?.dispose();
+    together = null;
+  });
+
+  /** A window on its way in somebody else's hand: the session has it where it was until they let go. */
+  function showFrame(id: string, frame: WindowFrame): void {
+    const saved = sessionPlacement(id);
+    wm.showFrame(id, frame);
+    if (saved) rememberPlace(id, saved);
   }
 
   function openAccount(tab: string, section?: string): void {
@@ -1317,12 +1601,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   );
   paletteButton.dataset.tip = "Command Palette (Ctrl+Shift+P / Alt+K)";
 
-  taskbar.append(
-    startButton,
-    paletteButton,
-    taskbarApps,
-    h("div", { class: "taskbar-tray" }, connectionButton, notificationButton, themeButton, fullscreenButton, clockButton, userButton),
-  );
+  const taskbarTray = h("div", { class: "taskbar-tray" }, connectionButton, notificationButton, themeButton, fullscreenButton, clockButton, userButton);
+  taskbar.append(startButton, paletteButton, taskbarApps, taskbarTray);
 
   // ------------------------------------------------------ taskbar tooltips
   // One themed tooltip for every taskbar control (`data-tip`), shown on hover
@@ -2013,6 +2293,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // The account's other pages saved their windows: show them here too.
   if (!options.solo) {
     disposers.push(realtime.on<SessionUpdate>("desktop.session", (data) => sessionSaver.receive(data)));
+    // How many pages of the account are open: when this one connects, and
+    // when another one opens.
+    disposers.push(
+      realtime.on<{ pages?: number }>("hello", (data) => meetPages(data?.pages)),
+      realtime.on<{ open?: number }>("desktop.pages", (data) => meetPages(data?.open)),
+    );
     // RAST AI works in this page's own app windows (RAST host API 10).
     disposers.push(
       realtime.on<DesktopRequestEvent>("desktop.request", (data) => {
@@ -2420,6 +2706,17 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   window.addEventListener("keyup", onKeyUp, true);
   disposers.push(() => window.removeEventListener("keyup", onKeyUp, true));
   disposers.push(bridgeSameOriginIframes(windowsLayer, { onKeyDown, onKeyUp }));
+  // Another window came forward from another device while somebody paused
+  // here: what they type next goes on in their window, which comes forward.
+  windowsLayer.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.ctrlKey || event.altKey || event.metaKey || !isTextField(event.target)) return;
+      const id = wm.windowOf(event.target as Element);
+      if (id && id !== wm.focusedWindowId()) wm.focus(id);
+    },
+    true,
+  );
   // Tap ⌘ Cmd (Mac) / the Windows key: open or close the start menu.
   disposers.push(
     watchOsKeyTap(() => {

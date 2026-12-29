@@ -35,9 +35,7 @@ Logs (`terminal.open`, `terminal.close`); what is typed in it is not.
 
 Closing the window, reloading the page or losing the network only
 *detaches*: the shell keeps running on the server, and opening Terminal again
-shows it with its recent output (256 KiB per shell). A shell opened in a
-second browser window moves there; the first window says so and can take it
-back. A shell ends when:
+shows it with its recent output (256 KiB per shell). A shell ends when:
 
 - it exits (`exit`, Ctrl+D);
 - its tab is closed (× or middle-click; asks first when a program is still
@@ -47,6 +45,20 @@ back. A shell ends when:
 - `rast-terminal.service` stops (`rast terminal disable`, or a restart).
 
 At most 8 shells can be open on the server at once.
+
+## One shell on several devices
+
+A shell shows on every page of the account that has the Terminal window open,
+and each of them may type in it. RAST holds the one connection to the shell and
+gives every page all of its output. The shell has the size of the window
+somebody typed in last (as tmux does with `window-size latest`); the others show
+that size, with smaller letters if they have less room. What a terminal answers
+by itself (its colours, where the cursor is) comes from that one window only,
+and so does what a program copies. A page on a slow line that falls behind gets
+the latest output again and slows nobody down.
+
+The tabs, their order and the shell in view are the same on every page; somebody
+who typed in a shell in the last seconds keeps it in view.
 
 ## Using the window
 

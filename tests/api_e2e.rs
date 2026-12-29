@@ -4166,6 +4166,333 @@ async fn desktop_sessions_follow_the_account_and_stay_private() {
     assert_eq!(left, 0);
 }
 
+/// A page of an account, connected with the account's other pages.
+struct LivePage {
+    socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+}
+
+impl LivePage {
+    /// The server on a port of its own: a WebSocket needs a real connection.
+    async fn listen(server: &TestServer) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        address
+    }
+
+    /// Open the connection and say who it is; the answer to that.
+    async fn open(
+        address: SocketAddr,
+        session: &Session,
+        origin: &str,
+        start: Value,
+    ) -> Result<(Self, Value), StatusCode> {
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
+        let mut request = format!("ws://{address}/api/desktop/live")
+            .into_client_request()
+            .unwrap();
+        for (name, value) in session.headers().iter() {
+            request.headers_mut().insert(name.clone(), value.clone());
+        }
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        match tokio_tungstenite::client_async(request, stream).await {
+            Ok((socket, _)) => {
+                let mut page = Self { socket };
+                page.say(start).await;
+                let answer = page.hears().await.expect("an answer");
+                Ok((page, answer))
+            }
+            Err(Error::Http(answer)) => Err(answer.status()),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    async fn join(address: SocketAddr, session: &Session, id: &str) -> (Self, Value) {
+        let start = json!({"t": "start", "csrf": session.csrf, "page": id, "device": "Linux", "visible": true});
+        let (page, hello) = Self::open(address, session, "https://rast.test", start)
+            .await
+            .expect("connected");
+        assert_eq!(hello["t"], "hello", "{hello}");
+        (page, hello)
+    }
+
+    async fn say(&mut self, word: Value) {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        self.socket
+            .send(Message::Text(word.to_string().into()))
+            .await
+            .expect("sent");
+    }
+
+    /// The next message (`None`: the connection ended).
+    async fn hears(&mut self) -> Option<Value> {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), self.socket.next())
+                .await
+                .expect("something within five seconds");
+            match next {
+                Some(Ok(Message::Text(text))) => {
+                    return Some(serde_json::from_str(text.as_str()).unwrap())
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// The next message named `t`; others before it are passed over.
+    async fn until(&mut self, t: &str) -> Value {
+        loop {
+            let message = self.hears().await.expect("still connected");
+            if message["t"] == t {
+                return message;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pages_open_at_the_same_time_work_on_one_desktop() {
+    let server = TestServer::start().await;
+    for name in ["alice", "bob"] {
+        server.create_user(name, USER_PASSWORD, Role::User).await;
+    }
+    let one = server.login("alice", USER_PASSWORD).await;
+    let two = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let address = LivePage::listen(&server).await;
+
+    // Only RAST's own page connects, and only with its token.
+    let start = |csrf: &str| json!({"t": "start", "csrf": csrf, "page": "p-x", "visible": true});
+    let foreign = LivePage::open(address, &one, "https://evil.test", start(&one.csrf)).await;
+    assert_eq!(foreign.err(), Some(StatusCode::FORBIDDEN));
+    let (_, answer) = LivePage::open(address, &one, "https://rast.test", start(&two.csrf))
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({"t": "bye", "why": "session"}));
+    assert_eq!(server.state.together.connected(one.user_id), 0);
+
+    let (mut first, hello) = LivePage::join(address, &one, "p-one").await;
+    assert_eq!(hello["people"].as_array().unwrap().len(), 1);
+    assert_eq!(hello["v"], Value::Null, "nothing saved yet");
+    let (mut second, hello) = LivePage::join(address, &two, "p-two").await;
+    let (a, b) = (hello["people"][0]["p"].clone(), hello["you"].clone());
+    assert_eq!(first.until("who").await["who"]["p"], b);
+    // Another account is in a room of its own.
+    let (mut other, hello) = LivePage::join(address, &bob, "p-bob").await;
+    assert_eq!(hello["people"].as_array().unwrap().len(), 1);
+
+    // A window opened on one page is there on the other at once.
+    first
+        .say(json!({"t": "set", "id": 1, "changes": {
+            "windows": [{"key": "w-a", "appId": "files", "params": {"path": "/Documents"},
+                         "place": {"rect": {"x": 40, "y": 30, "w": 900, "h": 600}, "state": "normal"}}],
+            "order": ["w-a"], "focused": "w-a"}}))
+        .await;
+    let ok = first.until("ok").await;
+    assert_eq!((&ok["id"], &ok["b"]), (&json!(1), &Value::Null));
+    let set = second.until("set").await;
+    assert_eq!((&set["p"], &set["v"]), (&a, &ok["v"]));
+    assert_eq!(set["changes"]["windows"][0]["params"]["path"], "/Documents");
+
+    // Both work at the same moment: nothing of either is lost.
+    first
+        .say(
+            json!({"t": "set", "id": 2, "changes": {"windows": [{"key": "w-a",
+            "place": {"rect": {"x": 300, "y": 30, "w": 900, "h": 600}, "state": "normal"}}]}}),
+        )
+        .await;
+    second
+        .say(json!({"t": "set", "id": 1, "changes": {
+            "windows": [{"key": "w-b", "appId": "logs", "place": {"state": "maximized"}}],
+            "order": ["w-a", "w-b"]}}))
+        .await;
+    let (_, ok) = (first.until("ok").await, second.until("ok").await);
+    let (status, _, body) = server
+        .request("GET", "/api/desktop/session", None, one.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let windows = body["session"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2, "{body}");
+    assert_eq!(windows[0]["rect"]["x"].as_f64(), Some(300.0));
+    assert_eq!(windows[1]["appId"], "logs");
+    assert!(body["updatedAt"].as_i64() >= ok["v"].as_i64());
+
+    // Pointers, a window on its way, words typed: passed on as they come.
+    second
+        .say(json!({"t": "at", "at": {"w": "w-a", "i": [10, 20, 900, 560], "d": true}}))
+        .await;
+    let at = first.until("at").await;
+    assert_eq!((&at["p"], &at["at"]["i"][1]), (&b, &json!(20.0)));
+    second.say(json!({"t": "grab", "w": "w-a"})).await;
+    second
+        .say(json!({"t": "move", "w": "w-a", "r": [320, 40, 900, 600]}))
+        .await;
+    assert_eq!(first.until("grab").await["w"], "w-a");
+    assert_eq!(first.until("move").await["r"][0], json!(320.0));
+    first.say(json!({"t": "grab", "w": "w-a"})).await;
+    assert_eq!(first.until("held").await["p"], b);
+    second
+        .say(json!({"t": "text", "k": "w-a/input|Search|0", "edits": [{"at": 0, "ins": "tax"}], "start": ""}))
+        .await;
+    let text = first.until("text").await;
+    let typed = json!([{"at": 0, "ins": "tax"}]);
+    assert_eq!((&text["edits"], &text["v"]), (&typed, &json!(1)));
+    // Numbers no text has are answered with the text as it is.
+    second
+        .say(json!({"t": "text", "n": 7, "k": "w-a/input|Search|0", "b": 1, "edits": [{"at": u64::MAX, "del": 2}]}))
+        .await;
+    let whole = second.until("whole").await;
+    assert_eq!((&whole["text"], &whole["n"]), (&json!("tax"), &json!(7)));
+    // What is not valid is refused, and says what counts.
+    second
+        .say(json!({"t": "set", "id": 9, "changes": {"windows": [{"key": "w-a", "place": {"state": "snapped"}}]}}))
+        .await;
+    let no = second.until("no").await;
+    assert_eq!(no["id"], 9);
+    assert_eq!(no["session"]["windows"][0]["rect"]["x"], json!(300.0));
+
+    // Written soon, and what a page saves over HTTP reaches the others too.
+    let in_database = || async {
+        sqlx::query_scalar::<_, String>("SELECT state FROM desktop_sessions WHERE user_id = ?")
+            .bind(one.user_id)
+            .fetch_optional(&server.state.db)
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    };
+    let mut written = String::new();
+    for _ in 0..50 {
+        written = in_database().await;
+        if written.contains("w-b") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(written.contains("w-b"), "{written}");
+    let mut from_page = one.headers_with_csrf();
+    from_page.insert("x-rast-desktop", "p-three".parse().unwrap());
+    let change = json!({"base": 5, "changes": {"closed": ["w-b"]}});
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/desktop/session/changes",
+            Some(change.clone()),
+            one.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the token is needed");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/desktop/session/changes",
+            Some(change),
+            from_page.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["session"]["windows"].as_array().unwrap().len(),
+        1,
+        "the page was behind: it gets the whole"
+    );
+    let version = body["updatedAt"].clone();
+    let set = second.until("set").await;
+    assert_eq!(set["changes"], json!({"closed": ["w-b"]}));
+    assert_eq!((&set["v"], &set["page"]), (&version, &json!("p-three")));
+    assert!(!in_database().await.contains("w-b"));
+    let (_, _, body) = server
+        .request(
+            "POST",
+            "/api/desktop/session/changes",
+            Some(json!({"base": version, "changes": {"focused": null}})),
+            from_page,
+        )
+        .await;
+    assert!(body.get("session").is_none(), "nothing it does not know");
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/desktop/session",
+            Some(json!({"version": 1, "windows": []})),
+            two.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let all = first.until("all").await;
+    assert_eq!(all["v"], body["updatedAt"]);
+    assert_eq!(all["session"]["windows"], json!([]));
+
+    // Nothing of this reached the other account.
+    other.say(json!({"t": "all"})).await;
+    assert_eq!(other.hears().await.unwrap()["t"], "all");
+
+    // Signing out ends that page's connection; the others see it leave.
+    let (status, _, _) = server
+        .request("POST", "/api/auth/logout", None, two.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    while second.hears().await.is_some() {}
+    assert_eq!(first.until("gone").await["p"], b);
+    assert_eq!(server.state.together.connected(one.user_id), 1);
+}
+
+#[tokio::test]
+async fn a_live_desktop_is_written_later_when_the_database_would_not() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let address = LivePage::listen(&server).await;
+    let (mut page, _) = LivePage::join(address, &alice, "p-one").await;
+    let run = |statement: &'static str| sqlx::query(statement).execute(&server.state.db);
+    run("CREATE TRIGGER full BEFORE INSERT ON desktop_sessions
+         BEGIN SELECT RAISE(ABORT, 'the disk is full'); END")
+    .await
+    .unwrap();
+    page.say(
+        json!({"t": "set", "id": 1, "changes": {"windows": [{"key": "w-a", "appId": "files",
+        "place": {"state": "maximized"}}], "order": ["w-a"]}}),
+    )
+    .await;
+    page.until("ok").await;
+    // Nobody is connected any more when it could not be written.
+    drop(page);
+    let written = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM desktop_sessions")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap()
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(written().await, 0);
+    assert_eq!(server.state.together.connected(alice.user_id), 0);
+    let (_, _, body) = server
+        .request("GET", "/api/desktop/session", None, alice.headers())
+        .await;
+    assert_eq!(body["session"]["windows"][0]["key"], "w-a", "still here");
+    run("DROP TRIGGER full").await.unwrap();
+    for _ in 0..80 {
+        if written().await == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(written().await, 1);
+}
+
 /// Access decisions are cached per process; two servers in one process (as
 /// in these tests) each have their own accounts with the same ids, and one
 /// server's grant must never answer for the other.

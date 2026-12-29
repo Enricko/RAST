@@ -15,35 +15,44 @@
 //! itself (outside any window, such as "Sign out?") are kept the same way in
 //! the session's own `dialogs`.
 //!
-//! Every save is published to the account's open pages as a
-//! `desktop.session` event (`{session, updatedAt, origin}`), so the other
+//! A page saves what it changed (`POST /api/desktop/session/changes`), and
+//! the server puts it into the session property by property
+//! ([`crate::together::changes`]), so two devices that work at the same time
+//! never undo each other. Every save is published to the account's open pages
+//! as a `desktop.session` event (`{session, updatedAt, origin}`), so the other
 //! tabs and devices show the change live. `updatedAt` only ever grows for an
 //! account: pages apply a session only when it is newer than the one they
 //! have, and ignore their own saves by `origin` (the `X-RAST-Desktop` header
-//! the page sent, a random id per page).
+//! the page sent, a random id per page). Pages open at the same time are also
+//! connected with each other ([`crate::together`]): then changes go that way,
+//! and arrive while they are made.
 
-use axum::{extract::State, http::HeaderMap, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::HeaderMap,
+    routing::{get, post},
+    Json, Router,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::Row;
 
 use crate::{
     auth::AuthUser,
-    db,
     error::{AppError, AppResult},
     state::AppState,
+    together::changes::SessionChanges,
 };
 
 /// More windows than the desktop opens at once (it restores at most 8).
-const MAX_WINDOWS: usize = 16;
+pub(crate) const MAX_WINDOWS: usize = 16;
 /// What one app may keep about where it was (a folder path, a tab).
 const MAX_PARAMS_BYTES: usize = 4 * 1024;
 /// Far outside any screen: a window there is a bug, not a position.
 const MAX_COORDINATE: f64 = 100_000.0;
 /// Scroll positions and typed text of one window.
-const MAX_VIEW_BYTES: usize = 192 * 1024;
-const MAX_VIEW_SCROLLS: usize = 32;
-const MAX_VIEW_FIELDS: usize = 64;
+pub(crate) const MAX_VIEW_BYTES: usize = 192 * 1024;
+pub(crate) const MAX_VIEW_SCROLLS: usize = 32;
+pub(crate) const MAX_VIEW_FIELDS: usize = 64;
 const MAX_FIELD_BYTES: usize = 64 * 1024;
 /// A scroll area or a field is named by where it is in the window.
 const MAX_VIEW_NAME: usize = 512;
@@ -57,7 +66,9 @@ pub const ORIGIN_HEADER: &str = "x-rast-desktop";
 pub const SESSION_EVENT: &str = "desktop.session";
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/desktop/session", get(get_session).put(put_session))
+    Router::new()
+        .route("/api/desktop/session", get(get_session).put(put_session))
+        .route("/api/desktop/session/changes", post(change_session))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,7 +296,35 @@ fn validate_dialogs(dialogs: &[SavedDialog], owner: &str) -> Result<(), String> 
     Ok(())
 }
 
+impl SavedWindow {
+    /// A window of `app_id` in its default place.
+    pub fn new(key: &str, app_id: &str) -> Self {
+        Self {
+            key: key.into(),
+            app_id: app_id.into(),
+            params: None,
+            rect: None,
+            state: WindowState::Normal,
+            snap: None,
+            minimized: false,
+            view: None,
+            dialogs: Vec::new(),
+        }
+    }
+}
+
 impl DesktopSession {
+    /// A desktop without windows.
+    pub fn empty() -> Self {
+        Self {
+            version: 1,
+            windows: Vec::new(),
+            focused: None,
+            stage: None,
+            dialogs: Vec::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_dialogs(&self.dialogs, "desktop")?;
         if self.version != 1 {
@@ -356,21 +395,17 @@ impl DesktopSession {
 /// GET /api/desktop/session — `{session, updatedAt}`; `session` is null
 /// until the account's desktop saved one.
 pub async fn get_session(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
-    let row = sqlx::query("SELECT state, updated_at FROM desktop_sessions WHERE user_id = ?")
-        .bind(user.id)
-        .fetch_optional(&state.db)
-        .await?;
-    let Some(row) = row else {
-        return Ok(Json(json!({"session": null, "updatedAt": null})));
-    };
-    let raw: String = row.get("state");
-    let updated_at: i64 = row.get("updated_at");
-    // A session saved by another version that this one cannot read starts
-    // the desktop empty instead of failing it.
-    let session = serde_json::from_str::<DesktopSession>(&raw)
-        .ok()
-        .filter(|s| s.validate().is_ok());
+    let (session, updated_at) = state.together.session(&state.db, user.id).await?;
     Ok(Json(json!({"session": session, "updatedAt": updated_at})))
+}
+
+/// The page that saves (`X-RAST-Desktop`), when it says a valid id.
+fn origin(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(ORIGIN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| plain_id(v, 64))
+        .map(str::to_string)
 }
 
 /// PUT /api/desktop/session — replace the account's session.
@@ -381,32 +416,43 @@ pub async fn put_session(
     Json(session): Json<DesktopSession>,
 ) -> AppResult<Json<Value>> {
     session.validate().map_err(AppError::bad_request)?;
-    let origin = headers
-        .get(ORIGIN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| plain_id(v, 64))
-        .map(str::to_string);
-    let raw = serde_json::to_string(&session)
-        .map_err(|e| AppError::internal(format!("cannot store the desktop session: {e}")))?;
-    // The version only grows, even for two saves in the same millisecond, so
-    // pages can tell which of two sessions is newer.
-    let updated_at: i64 = sqlx::query_scalar(
-        "INSERT INTO desktop_sessions (user_id, state, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(user_id) DO UPDATE SET state = excluded.state,
-             updated_at = MAX(excluded.updated_at, desktop_sessions.updated_at + 1)
-         RETURNING updated_at",
-    )
-    .bind(user.id)
-    .bind(raw)
-    .bind(db::now_ms())
-    .fetch_one(&state.db)
-    .await?;
-    state.events.publish_user(
-        SESSION_EVENT,
-        user.id,
-        json!({"session": session, "updatedAt": updated_at, "origin": origin}),
-    );
+    let updated_at = state
+        .together
+        .replace(&state, user.id, origin(&headers).as_deref(), |_| {
+            Some(session)
+        })
+        .await?;
     Ok(Json(json!({"updatedAt": updated_at})))
+}
+
+/// What a page changed since it last had the server's session.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeBody {
+    /// The version (`updatedAt`) of the session the page had, if any.
+    #[serde(default)]
+    pub base: Option<i64>,
+    pub changes: SessionChanges,
+}
+
+/// POST /api/desktop/session/changes — put a page's changes into the
+/// session: `{updatedAt}`, with the whole `session` when other pages changed
+/// it since `base`.
+pub async fn change_session(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Json(body): Json<ChangeBody>,
+) -> AppResult<Json<Value>> {
+    let changed = state
+        .together
+        .change(&state, user.id, origin(&headers).as_deref(), &body.changes)
+        .await?;
+    let mut answer = json!({"updatedAt": changed.version});
+    if body.base != changed.before {
+        answer["session"] = json!(changed.session);
+    }
+    Ok(Json(answer))
 }
 
 /// The built-in window that shows an app's window on the server live (an
@@ -433,15 +479,8 @@ impl LiveWindow {
 
     fn saved(&self) -> SavedWindow {
         SavedWindow {
-            key: self.session_key(),
-            app_id: LIVE_APP.into(),
             params: Some(json!({"source": self.source, "app": self.app, "key": self.key})),
-            rect: None,
-            state: WindowState::Normal,
-            snap: None,
-            minimized: false,
-            view: None,
-            dialogs: Vec::new(),
+            ..SavedWindow::new(&self.session_key(), LIVE_APP)
         }
     }
 }
@@ -453,13 +492,7 @@ pub fn with_live_window(
     session: Option<DesktopSession>,
     live: &LiveWindow,
 ) -> Option<DesktopSession> {
-    let mut session = session.unwrap_or(DesktopSession {
-        version: 1,
-        windows: Vec::new(),
-        focused: None,
-        stage: None,
-        dialogs: Vec::new(),
-    });
+    let mut session = session.unwrap_or_else(DesktopSession::empty);
     let key = live.session_key();
     if session.windows.iter().any(|window| window.key == key) {
         return None;
@@ -487,36 +520,13 @@ pub fn with_live_window(
 /// desktop that starts later shows it) and published to its open pages
 /// (they show it now). False when it is there already.
 pub async fn add_live_window(state: &AppState, user_id: i64, live: &LiveWindow) -> AppResult<bool> {
-    let row = sqlx::query("SELECT state FROM desktop_sessions WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_optional(&state.db)
+    let added = state
+        .together
+        .replace(state, user_id, Some("rast-host"), |session| {
+            with_live_window(session.cloned(), live)
+        })
         .await?;
-    let current = row
-        .and_then(|row| serde_json::from_str::<DesktopSession>(&row.get::<String, _>("state")).ok())
-        .filter(|s| s.validate().is_ok());
-    let Some(session) = with_live_window(current, live) else {
-        return Ok(false);
-    };
-    session.validate().map_err(AppError::bad_request)?;
-    let raw = serde_json::to_string(&session)
-        .map_err(|e| AppError::internal(format!("cannot store the desktop session: {e}")))?;
-    let updated_at: i64 = sqlx::query_scalar(
-        "INSERT INTO desktop_sessions (user_id, state, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(user_id) DO UPDATE SET state = excluded.state,
-             updated_at = MAX(excluded.updated_at, desktop_sessions.updated_at + 1)
-         RETURNING updated_at",
-    )
-    .bind(user_id)
-    .bind(raw)
-    .bind(db::now_ms())
-    .fetch_one(&state.db)
-    .await?;
-    state.events.publish_user(
-        SESSION_EVENT,
-        user_id,
-        json!({"session": session, "updatedAt": updated_at, "origin": "rast-host"}),
-    );
-    Ok(true)
+    Ok(added.is_some())
 }
 
 #[cfg(test)]

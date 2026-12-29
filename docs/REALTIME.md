@@ -40,7 +40,8 @@ Events are additionally filtered by the account's current **application access**
 Activity Logs receives none of that app's events, and `access.changed` is always
 delivered so clients can reauthorize.
 
-`GET /api/events` (protected) sends `hello` (seq, identity, `sessionId`),
+`GET /api/events` (protected) sends `hello` (seq, identity, `sessionId`, and
+`pages`: how many of the account's desktops are open),
 then filtered events, `ping` heartbeats every 15 s and `resync` when the
 broadcast receiver lagged or a gap was detected (the event that revealed the
 gap is still delivered after the `resync`). Sessions are revalidated every
@@ -69,6 +70,8 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `monitor` | Broadcast | host/container snapshot with `gpus`, redacted per account by the stream (Resource Monitor and the desktop widgets share it); GPU labels, PCI addresses, `needs` and `message` follow the role |
 | `job.queued/start/progress/done/failed/cancelled` | UserAndAdmin(owner) | `{id, kind, progress, total, message, userId, result?, error?}` |
 | `file.changed` | `User(owner)` for homes; `Share(shareId)` for shared folders; recycle-bin purges `User(actor)` | `{op, path, paths:[parent dirs to refetch], userId (actor, `null` for external), shareId? , entry? (without the actor's `readable`/`writable`), source:"api"|"external"}` — copy/move/delete jobs publish the source and destination entries that changed, also when the job fails or is cancelled part-way |
+| `desktop.session` | User | `{session, updatedAt, origin}` after the account's windows changed on one of its pages |
+| `desktop.pages` | User | `{open}` when several of the account's desktops are open and some are not connected with each other yet (see *The live desktop*) |
 | `file.quota` | owner | `{usedBytes, quotaBytes, trashBytes, userId}` |
 | `file.marks` | owner | `{what:"tags"\|"recents"}`: color tags or recently opened files changed; they also go along with `rename`, `move`, `delete` and `restore` |
 | `file.dragged` | owner | `{id}` when the browser asks for a file or zip dragged out of a page, which named the drag in the address (`&drag=<id>`) |
@@ -179,7 +182,39 @@ Application rules:
 5. Unsubscribe on window close (`ctx.onDispose`) and when the shell stops the
    stream at sign-out.
 
+## The live desktop
+
+The event stream tells a page what changed. People who work on one desktop at
+the same time need more: pointers, windows on their way and text while it is
+typed. Pages of one account that are open together are connected with each
+other for that by a WebSocket, `GET /api/desktop/live` ([API.md](API.md) has
+its messages); a page alone has none. `src/together/` is the server's side,
+`frontend/src/shell/together/` the page's, which loads with the first other
+page.
+
+For an app this comes by itself, as long as it keeps to the rules above:
+
+* **Fields** are shared as they are typed in, unless they are in an element
+  with `data-sync="off"`. The app gets an `input` event for the others' words.
+* **Where the app is** (`ctx.saveState`, `ctx.onPlace`) is the same everywhere:
+  save what somebody chose, not what the app did by itself.
+* **A text the app keeps itself**, such as a document, is shared with
+  `ctx.shareText(name, field, source)`. `saving()` goes before a save, and what
+  it returns after it; `settled()` makes it a save for all; `fresh()` goes with
+  a text that was read anew; and `core/undo.ts` takes back one's own words among
+  those of others. `source.before()` says what the file was earlier, so that a
+  device which comes back with words for that file finds its place.
+* **`ctx.elsewhere`** is true in a window that somebody opened on another page
+  just now: what the app starts by itself (a shell, a new document) starts
+  there. `ctx.onLive` says whether others are here at all.
+* **Focus**: an app may focus its field when it opens. While others are here,
+  windows behind the one in front are `inert`, so that it takes nobody's keys.
+
 ## Verification hooks
 
 `docs/REALTIME.md` is covered by tests: event scoping (`src/events.rs`),
 SSE authorization/lifecycle, filesystem watcher mapping and API event emission.
+The live desktop is covered from both ends: `src/together/` and
+`frontend/tests/together-*.test.ts` follow the same vectors
+(`tests/fixtures/together-*.json`), and simulated pages on slow lines type, save,
+come and go in random order until all must show the same.

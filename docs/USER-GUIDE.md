@@ -38,8 +38,8 @@ settings that are yours. Server owners set RAST up with
 
 - **Windows** move, resize, snap and stay where you left them: reload the
   page or sign in from another browser and your windows come back, with
-  their files, scroll position and typed text. Two tabs of the same account
-  stay in step live.
+  their files, scroll position and typed text. On several devices at once they
+  move together: see [Together on one desktop](#together-on-one-desktop).
 - **Snapping** works as on Windows: drag a window's title bar to the left
   or right edge for half the screen, into a corner for a quarter, or to the
   top to maximize. Drag it near the top middle and a bar of layouts drops
@@ -115,6 +115,30 @@ gets:
 
 Links to this server's `localhost`, such as the ports in Docker, open in RAST
 Browser for administrators.
+
+### Together on one desktop
+
+Sign in on a second device, or let somebody else sign in to the same account
+on theirs, and everybody works on the same desktop at the same time.
+
+- **Pointers.** You see where the others point, with their names, at the same
+  thing on your screen, also when it has another size. On a phone or tablet a
+  dot shows where they touch.
+- **Windows** open, move, resize and close for everybody while it happens.
+  Whoever grabs a window first moves it. The window you work in stays in front
+  of you and keeps your keyboard, whatever the others open; a window somebody
+  closed while you used it can be opened again from the message. A phone shows
+  one window at a time and chooses its own: new ones wait in its taskbar.
+- **Text** appears as it is typed, and several people may type in the same
+  field or [Notepad](#notepad) document. A ring shows the field somebody is in.
+- **Who is here**: the circles in the taskbar. Click them to see what each one
+  works in, to **Follow** somebody (their window and place come along until you
+  do something yourself), to say a few words beside your pointer, to give
+  yourself a name, or to hide the pointers.
+
+Everybody on a desktop has that account's rights, so share an account only with
+people who may do all it can do. Passwords somebody types stay on their own
+screen.
 
 ## File Station
 
@@ -254,6 +278,12 @@ Station may open Notepad; it reads and writes files as you.
   page) show at once in a tab without unsaved changes, and a log stays at
   its end. A tab with unsaved changes says so and offers **Show theirs** or
   **Keep mine**, and Save asks before writing over a newer file.
+- **Several people in one document**: with others on the same desktop, everybody
+  sees the same tabs and types in the same text, new documents included. A save
+  is a save for all, and Undo takes back what you typed yourself. What you type
+  while your device is offline goes into the document when it is back. When
+  somebody discards changes you had too, **Bring them back** is in the message;
+  what you are typing in stays.
 - **Unsaved text stays in this browser** while you type: after a reload, or
   when Notepad opens again, its tabs come back, as in Windows Notepad, for
   30 days.
@@ -373,6 +403,9 @@ shows it as the picture); files dragged from File Station are typed as their
 own paths. A web address in a shell opens with a click, and pointing at it says
 where it leads.
 
+- **On several devices** a shell shows everywhere at once, and everybody on the
+  desktop may type in it. It has the size of the window somebody typed in last;
+  the others show it smaller if they have less room.
 - **Administrators** get root shells once the root helper is on
   (`sudo rast terminal enable` on the server).
 - **Other accounts** an administrator allows get a sandboxed shell of their

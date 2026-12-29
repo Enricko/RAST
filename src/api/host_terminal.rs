@@ -19,9 +19,15 @@
 //!   a new shell or (with `session`) shows an open one again. Then binary
 //!   messages carry terminal bytes both ways, text `{"type":"resize",…}`
 //!   resizes. The server sends `{"type":"ready","session":{…},"created":bool}`,
-//!   `{"type":"exit","code":N|null}`, `{"type":"detached"}` (opened in another
-//!   window) or `{"type":"error","message":"…"}`. Closing the WebSocket only
-//!   detaches: the shell keeps running.
+//!   `{"type":"exit","code":N|null}`, `{"type":"detached"}` (taken over by
+//!   another server) or `{"type":"error","message":"…"}`. Closing the
+//!   WebSocket only detaches: the shell keeps running.
+//!
+//!   Several pages may show one shell at the same time and type in it (see
+//!   [`crate::together::shells`]). It has the size of the page somebody typed
+//!   in last: `{"type":"size","cols":N,"rows":N,"mine":bool}` says which.
+//!   `"visible":false` in the first message is a page nobody looks at, which
+//!   leaves the size to the others.
 //!
 //! The same safety rules as container terminals apply (same-origin
 //! WebSocket, CSRF token in the first message, the session re-checked every
@@ -41,19 +47,19 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 
 use super::terminal::{refuse, same_origin, still_admin};
 use crate::{
     audit::{self, AuditLog},
     auth::{csrf, AuthUser},
     db,
-    docker::exec::{clamp_size, read_frame, write_frame, Frame},
+    docker::exec::clamp_size,
     error::{AppError, AppResult},
     sandbox,
     state::AppState,
     storage::{self, Access},
-    terminal::{valid_session_id, HostSession, TerminalClient, TerminalError, MAX_SESSIONS},
+    terminal::{valid_session_id, TerminalClient, TerminalError, MAX_SESSIONS},
+    together::shells::{Hand, Look, Viewer},
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -373,6 +379,8 @@ enum ClientMessage {
         rows: Option<u16>,
         #[serde(default)]
         session: Option<String>,
+        #[serde(default)]
+        visible: Option<bool>,
     },
     Resize {
         cols: u16,
@@ -392,6 +400,7 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser, mode: Mode)
         cols,
         rows,
         session,
+        visible,
     }) = start
     else {
         refuse(
@@ -422,132 +431,104 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser, mode: Mode)
         // Memory and cores as administrators chose them (App resources).
         client = client.with_limits(crate::resources::for_role(&state.db, user.role).await);
     }
-    let opened = match session.as_deref() {
+    let look = Look {
+        cols,
+        rows,
+        visible: visible.unwrap_or(true),
+    };
+    let ended = {
+        let (state, user_id) = (state.clone(), user.id);
+        move || shells_changed(&state, user_id, "exited")
+    };
+    let shells = &state.together.shells;
+    let viewer = match session.as_deref() {
         Some(id) if !valid_session_id(id) => {
             refuse(&mut socket, "This terminal is no longer open.").await;
             return;
         }
-        Some(id) => client
-            .attach(user.id, id, cols, rows)
-            .await
-            .map(|s| (s, false)),
-        None => client
-            .open(user.id, &user.username.to_ascii_lowercase(), cols, rows)
-            .await
-            .map(|s| (s, true)),
-    };
-    let (shell, created) = match opened {
-        Ok(opened) => opened,
-        Err(error) => {
-            if session.is_none() {
-                let entry = AuditLog::new("terminal.open").actor(&user);
-                let detail = format!("{}: {error}", mode.as_str());
-                audit::record_with_events(&state.db, &state.events, entry.failure().detail(detail))
+        Some(id) => {
+            let key = (mode.as_str(), user.id, id.to_string());
+            let attach = client.attach(user.id, id, cols, rows);
+            shells.join(key, look, attach, ended).await
+        }
+        None => {
+            let name = user.username.to_ascii_lowercase();
+            let open = client.open(user.id, &name, cols, rows);
+            match shells.open(mode.as_str(), user.id, look, open, ended).await {
+                Ok((id, viewer)) => {
+                    let entry = AuditLog::new("terminal.open")
+                        .actor(&user)
+                        .object("terminal", &id)
+                        .detail(mode.as_str());
+                    audit::record_with_events(&state.db, &state.events, entry.success()).await;
+                    shells_changed(&state, user.id, "opened");
+                    Ok(viewer)
+                }
+                Err(error) => {
+                    let entry = AuditLog::new("terminal.open").actor(&user);
+                    let detail = format!("{}: {error}", mode.as_str());
+                    audit::record_with_events(
+                        &state.db,
+                        &state.events,
+                        entry.failure().detail(detail),
+                    )
                     .await;
+                    Err(error)
+                }
             }
+        }
+    };
+    match viewer {
+        Ok(viewer) => show(socket, viewer, &state, &user, mode).await,
+        Err(error) => {
             let message = match helper_error(mode, error) {
                 AppError::NotFound(_) => "This terminal is no longer open.".to_string(),
                 other => other.public_message(),
             };
             refuse(&mut socket, &message).await;
-            return;
         }
-    };
-    if created {
-        let entry = AuditLog::new("terminal.open")
-            .actor(&user)
-            .object("terminal", &shell.info.id)
-            .detail(mode.as_str());
-        audit::record_with_events(&state.db, &state.events, entry.success()).await;
-        shells_changed(&state, user.id, "opened");
     }
-    let ready = json!({"type": "ready", "session": shell.info, "created": created}).to_string();
-    if socket.send(Message::Text(ready.into())).await.is_err() {
-        return;
-    }
-    bridge(socket, shell, &state, &user, mode).await;
 }
 
-enum Output {
-    Data(Vec<u8>),
-    Exit(Option<i32>),
-    Detached,
-}
-
-async fn bridge(
+/// Show a shell on this page until it ends or the page goes away.
+async fn show(
     mut socket: WebSocket,
-    shell: HostSession,
+    mut viewer: Viewer,
     state: &AppState,
     user: &AuthUser,
     mode: Mode,
 ) {
-    let HostSession {
-        mut reader,
-        mut writer,
-        ..
-    } = shell;
-    let (output_tx, mut output) = mpsc::channel::<Output>(16);
-    let pump = tokio::spawn(async move {
-        loop {
-            let next = match read_frame(&mut reader).await {
-                Ok(Some(Frame::Data(bytes))) => Output::Data(bytes),
-                Ok(Some(Frame::Exit(code))) => Output::Exit(Some(code)),
-                Ok(Some(Frame::Detached)) => Output::Detached,
-                _ => Output::Exit(None),
-            };
-            let last = !matches!(next, Output::Data(_));
-            if output_tx.send(next).await.is_err() || last {
-                break;
-            }
-        }
-    });
     let mut session_check = tokio::time::interval(SESSION_CHECK);
     session_check.tick().await;
-
+    let (page, hands) = viewer.hands();
+    // One at a time: the shell's output goes on while it waits.
+    let mut hand: Option<Hand> = None;
     loop {
         tokio::select! {
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Binary(bytes))) => {
-                    if write_frame(&mut writer, &Frame::Data(bytes.to_vec())).await.is_err() {
-                        break;
-                    }
-                }
+            permit = hands.reserve(), if hand.is_some() => match (permit, hand.take()) {
+                (Ok(permit), Some(hand)) => permit.send((page, hand)),
+                _ => break,
+            },
+            incoming = socket.recv(), if hand.is_none() => match incoming {
+                Some(Ok(Message::Binary(bytes))) => hand = Some(Hand::Typed(bytes.to_vec())),
                 Some(Ok(Message::Text(text))) => {
                     if let Ok(ClientMessage::Resize { cols, rows }) =
                         serde_json::from_str::<ClientMessage>(text.as_str())
                     {
-                        let (cols, rows) = clamp_size(Some(cols), Some(rows));
-                        if write_frame(&mut writer, &Frame::Resize { cols, rows }).await.is_err() {
-                            break;
-                        }
+                        hand = Some(Hand::Size(clamp_size(Some(cols), Some(rows))));
                     }
                 }
                 // The page closed: detach (the shell keeps running).
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {}
             },
-            next = output.recv() => match next {
-                Some(Output::Data(bytes)) => {
-                    if socket.send(Message::Binary(bytes.into())).await.is_err() {
+            message = viewer.next() => match message {
+                Some(message) => {
+                    if socket.send(message).await.is_err() {
                         break;
                     }
                 }
-                Some(Output::Detached) => {
-                    let _ = socket
-                        .send(Message::Text(json!({"type": "detached"}).to_string().into()))
-                        .await;
-                    break;
-                }
-                next @ (Some(Output::Exit(_)) | None) => {
-                    let code = match next {
-                        Some(Output::Exit(code)) => code,
-                        _ => None,
-                    };
-                    let exit = json!({"type": "exit", "code": code}).to_string();
-                    let _ = socket.send(Message::Text(exit.into())).await;
-                    shells_changed(state, user.id, "exited");
-                    break;
-                }
+                None => break,
             },
             _ = session_check.tick() => {
                 let allowed = match mode {
@@ -567,16 +548,15 @@ async fn bridge(
             }
         }
     }
-    // Ending the connection without a close frame detaches.
-    drop(writer);
-    pump.abort();
+    drop(viewer);
     let _ = socket.send(Message::Close(None)).await;
 }
 
 /// The browser session behind a shell is still signed in.
-async fn session_valid(state: &AppState, user: &AuthUser) -> bool {
+pub(crate) async fn session_valid(state: &AppState, user: &AuthUser) -> bool {
     let found: Result<Option<i64>, _> = sqlx::query_scalar(
-        "SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?",
+        "SELECT 1 FROM sessions JOIN users ON users.id = sessions.user_id
+         WHERE sessions.id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ? AND active",
     )
     .bind(&user.session_id)
     .bind(user.id)

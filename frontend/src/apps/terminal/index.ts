@@ -13,7 +13,21 @@ import { debounceTask, getRealtime } from "../../core/realtime";
 import { askAi, canAskAi, fenced, tailOf } from "../../core/ask-ai";
 import { confirmDialog, contextMenu, copyText, errorMessage, promptDialog, type ContextMenuEntry } from "../../core/ui";
 import { countText } from "./find";
-import { isBusy, mountShell, parseNames, parseShellList, sandboxSummary, tabLabel, type ScreenKey, type ShellInfo, type ShellPhase, type ShellView } from "./shell";
+import {
+  inOrder,
+  isBusy,
+  mountShell,
+  parseNames,
+  parsePlace,
+  parseShellList,
+  sandboxSummary,
+  tabLabel,
+  type ScreenKey,
+  type ShellInfo,
+  type ShellPhase,
+  type ShellView,
+  type TerminalPlace,
+} from "./shell";
 import {
   clampFontSize,
   DEFAULT_PREFS,
@@ -71,10 +85,14 @@ interface Tab {
   view: ShellView | null;
   button: HTMLButtonElement;
   label: HTMLElement;
+  /** The shell the window's place knows it by. */
+  known: string | undefined;
 }
 
 /** Names given to shells on this device; the window's state carries them to others. */
 const NAMES_KEY = "rast.terminal.names";
+/** Somebody who typed here a moment ago keeps the shell they type in. */
+const IN_USE_MS = 8_000;
 /** A shell that calls says so again only after this long. */
 const CALL_AGAIN_MS = 60_000;
 
@@ -109,7 +127,11 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   let active: Tab | null = null;
   /** Foreground program per shell, from the last poll. */
   const programs = new Map<string, string>();
-  let names = { ...readNames(), ...parseNames((ctx.params as { names?: unknown } | null)?.names) };
+  let place = parsePlace(ctx.params);
+  let names = { ...readNames(), ...place.names };
+  /** The shell the window shows on the page it was last used on. */
+  let wanted = place.active;
+  let usedAt = 0;
   const calledAt = new Map<string, number>();
 
   let prefs = loadPrefs(storage());
@@ -224,6 +246,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   ctx.root.dataset.termTheme = theme;
 
   newButton.addEventListener("click", () => newShell());
+  for (const type of ["keydown", "pointerdown", "paste"]) stage.addEventListener(type, () => (usedAt = Date.now()), { capture: true, passive: true });
   // Double-clicking the empty part of the tab strip opens a shell, as in
   // desktop terminals.
   bar.addEventListener("dblclick", (event) => {
@@ -256,15 +279,62 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     }
   }
 
-  function keepNames(next: Record<string, string>): void {
+  function storeNames(next: Record<string, string>): void {
     names = next;
     try {
       storage()?.setItem(NAMES_KEY, JSON.stringify(names));
     } catch {
       /* the names stay in this window */
     }
-    ctx.saveState(Object.keys(names).length ? { names } : null);
+  }
+
+  function keepNames(next: Record<string, string>): void {
+    storeNames(next);
+    keepPlace();
     for (const tab of tabs) updateTab(tab);
+  }
+
+  const idOf = (tab: Tab | null): string | undefined => tab?.view?.info?.id;
+
+  /** Every page of the account shows this window with the same shells, the same one in view. */
+  function keepPlace(): void {
+    const ids = tabs.map(idOf).filter((id): id is string => id !== undefined);
+    place = { names, tabs: ids, active: idOf(active) ?? null };
+    ctx.saveState({
+      ...(Object.keys(names).length ? { names } : {}),
+      tabs: ids,
+      ...(place.active ? { active: place.active } : {}),
+    });
+  }
+
+  /** The window was used on another page: show it as it is there. */
+  function follow(next: TerminalPlace): void {
+    place = next;
+    names = next.names;
+    wanted = next.active;
+    // A shell that ended, and whose tab was closed there.
+    for (const tab of [...tabs]) {
+      const id = idOf(tab);
+      if (id && tab.view?.phase === "ended" && next.tabs && !next.tabs.includes(id)) dropTab(tab);
+    }
+    arrange();
+    for (const tab of tabs) updateTab(tab);
+  }
+
+  /** The tabs in the place's order, with the shell in view that it names. */
+  function arrange(): void {
+    const sorted = inOrder(tabs, place.tabs ?? [], idOf);
+    if (sorted.some((tab, at) => tab !== tabs[at])) {
+      tabs.splice(0, tabs.length, ...sorted);
+      tabsEl.append(...sorted.map((tab) => tab.button));
+    }
+    const target = wanted ? tabs.find((tab) => idOf(tab) === wanted) : undefined;
+    if (!target) return;
+    wanted = null;
+    if (target === active || (active && Date.now() - usedAt < IN_USE_MS)) return;
+    show(target);
+    // The keyboard was in the shell that was in view.
+    if (ctx.root.contains(document.activeElement) || document.activeElement === document.body) target.view?.focus();
   }
 
   async function rename(tab: Tab): Promise<void> {
@@ -464,6 +534,11 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   function updateTab(tab: Tab): void {
     const view = tab.view;
     const info = view?.info;
+    if (info && info.id !== tab.known) {
+      // A shell that was started here.
+      tab.known = info.id;
+      keepPlace();
+    }
     const program = info ? (programs.get(info.id) ?? info.program) : "";
     tab.label.textContent = info ? tabLabel({ number: info.number, program }, names[info.id]) : "…";
     tab.button.dataset.phase = view?.phase ?? "loading";
@@ -473,6 +548,12 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   }
 
   function select(tab: Tab | null): void {
+    show(tab);
+    tab?.view?.focus();
+    if (tab === null || idOf(tab)) keepPlace();
+  }
+
+  function show(tab: Tab | null): void {
     if (active !== tab && !findBar.classList.contains("hidden")) {
       active?.view?.find("");
       findBar.classList.add("hidden");
@@ -488,15 +569,14 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     }
     empty.classList.toggle("hidden", tabs.length > 0);
     tab?.button.scrollIntoView({ block: "nearest", inline: "nearest" });
-    tab?.view?.focus();
     renderStatus();
   }
 
-  function addTab(session?: ShellInfo, detached = false): Tab {
+  function addTab(session?: ShellInfo): Tab {
     const label = h("span", { class: "term-tab-label" }, "…");
     const close = h("span", { class: "term-tab-close", title: "Close shell", ariaHidden: true }, iconSvg("close", 11));
     const button = h("button", { class: "term-tab", type: "button", role: "tab" }, h("span", { class: "term-tab-dot", ariaHidden: true }), label, close) as HTMLButtonElement;
-    const tab: Tab = { view: null, button, label };
+    const tab: Tab = { view: null, button, label, known: session?.id };
     button.addEventListener("click", (event) => {
       if (close.contains(event.target as Node)) {
         void closeTab(tab);
@@ -532,7 +612,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     tabsEl.append(button);
     tab.view = mountShell({
       ctx,
-      ...(session ? { session, detached } : {}),
+      ...(session ? { session } : {}),
       prefs,
       theme,
       onChange: () => updateTab(tab),
@@ -579,13 +659,19 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
         if (!/no longer open|not found/i.test(errorMessage(error))) ctx.toast.error(`Could not close the shell: ${errorMessage(error)}`);
       }
     }
-    view?.detach();
+    const next = dropTab(tab);
+    select(next);
+  }
+
+  /** Take a tab away; returns the one in view then. */
+  function dropTab(tab: Tab): Tab | null {
+    tab.view?.detach();
     tab.button.remove();
     const index = tabs.indexOf(tab);
     if (index >= 0) tabs.splice(index, 1);
-    if (active === tab) select(tabs[Math.min(index, tabs.length - 1)] ?? null);
-    else select(active);
+    if (active === tab) show(tabs[Math.min(index, tabs.length - 1)] ?? null);
     newButton.disabled = tabs.length >= max;
+    return active;
   }
 
   function showPanel(overview: Overview | null, error?: string): void {
@@ -643,21 +729,23 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
       for (const shell of shells) programs.set(shell.id, shell.program);
       const open = new Set(shells.map((shell) => shell.id));
       const gone = Object.keys(names).filter((id) => !open.has(id));
-      if (gone.length) keepNames(Object.fromEntries(Object.entries(names).filter(([id]) => open.has(id))));
+      if (gone.length) storeNames(Object.fromEntries(Object.entries(names).filter(([id]) => open.has(id))));
       // Shells closed or ended elsewhere end here too.
       for (const tab of tabs) {
         const id = tab.view?.info?.id;
         if (id && !open.has(id) && tab.view?.phase !== "ready" && tab.view?.phase !== "ended") tab.view?.markEnded();
       }
-      // Shells another window or device opened show up as tabs (open there
-      // until chosen here). A shell this window is still starting has no id
-      // yet: the next listing places it.
+      // Shells another window or device opened show up as tabs, on both. A
+      // shell this window is still starting has no id yet: the next listing
+      // places it.
       if (!tabs.some((tab) => !tab.view?.info)) {
         const shown = new Set(tabs.map((tab) => tab.view?.info?.id).filter(Boolean));
         for (const shell of shells) {
           if (shown.has(shell.id) || tabs.length >= max) continue;
-          addTab(shell, true);
+          addTab(shell).view?.setVisible(false);
         }
+        arrange();
+        if (!active && tabs[0]) show(tabs[0]);
         empty.classList.toggle("hidden", tabs.length > 0);
       }
       for (const tab of tabs) updateTab(tab);
@@ -744,9 +832,11 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
       const sessions = parseShellList(overview.sessions);
       for (const session of sessions) programs.set(session.id, session.program);
       if (sessions.length) {
-        const added = sessions.map((session) => addTab(session));
-        select(added[0] ?? null);
-      } else {
+        for (const session of sessions) addTab(session).view?.setVisible(false);
+        arrange();
+        if (!active) show(tabs[0] ?? null);
+        active?.view?.focus();
+      } else if (!ctx.elsewhere) {
         newShell();
       }
     }
@@ -754,7 +844,8 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     renderStatus();
     // load() runs again after the setup screen or a lost helper: one poll loop.
     window.clearTimeout(pollTimer);
-    pollTimer = window.setTimeout(() => void poll(), POLL_MS);
+    // (A shell that starts on another page shows here in a moment.)
+    pollTimer = window.setTimeout(() => void poll(), tabs.length ? POLL_MS : 2_000);
   }
 
   // Shells opened, closed or ended in another window or on another device
@@ -790,10 +881,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
 
   ctx.setTitle("Terminal");
   void load();
-  ctx.onPlace((params) => {
-    names = parseNames((params as { names?: unknown } | null)?.names);
-    for (const tab of tabs) updateTab(tab);
-  });
+  ctx.onPlace((params) => follow(parsePlace(params)));
   ctx.onDialog("shell-name", (params) => {
     const id = ((params ?? {}) as { session?: unknown }).session;
     const tab = tabs.find((candidate) => candidate.view?.info?.id === id);

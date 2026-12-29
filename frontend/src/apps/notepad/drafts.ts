@@ -4,6 +4,7 @@
 // account, so accounts sharing a browser keep apart. The window itself
 // keeps only which tabs are open (the desktop allows it 4 KiB).
 
+import type { TextOrigin } from "../../core/app";
 import type { Eol } from "./text";
 
 export interface Draft {
@@ -18,6 +19,11 @@ export interface Draft {
   at: number;
   /** A new document's number ("Untitled 2" is 2). */
   untitled?: number;
+  /**
+   * What it has of the words other pages typed. With all of it, another page
+   * had the same text then: it may have gone on with it, or saved it.
+   */
+  origin?: TextOrigin;
 }
 
 export interface DraftStore {

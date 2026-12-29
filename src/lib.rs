@@ -45,6 +45,7 @@ pub mod state;
 pub mod storage;
 pub mod studio;
 pub mod terminal;
+pub mod together;
 pub mod update;
 pub mod update_center;
 pub mod users;

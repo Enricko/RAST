@@ -46,6 +46,7 @@ pub mod settings;
 pub mod studio;
 pub mod system;
 pub mod terminal;
+pub mod together;
 pub mod update;
 pub mod users;
 pub mod webstorage;
@@ -75,6 +76,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(notifications::routes())
         .merge(desktop::routes())
         .merge(desktop_requests::routes())
+        .merge(together::routes())
         .merge(apps::routes())
         .merge(docker::routes())
         .merge(terminal::routes())

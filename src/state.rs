@@ -47,6 +47,9 @@ pub struct AppState {
     /// The account's open desktop pages, for app packages' requests to the
     /// person's own app windows (host API 10).
     pub desk: Arc<crate::api::desktop_requests::Desk>,
+    /// The accounts' desktop sessions, and their pages that are open at the
+    /// same time.
+    pub together: Arc<crate::together::Together>,
     /// The server's hardware and the codecs its devices confirmed.
     pub hardware: Arc<crate::hardware::Hardware>,
     /// The browser sessions apps start through the root helper.
@@ -170,6 +173,7 @@ impl AppState {
             alerts: crate::alerts::Runtime::default(),
             overload: crate::overload::Runtime::default(),
             desk: Arc::default(),
+            together: Arc::default(),
             hardware,
             sessions,
             circuit: Arc::default(),

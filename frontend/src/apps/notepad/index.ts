@@ -3,17 +3,22 @@
 // back with RAST's files API as the person who opened it, and follows
 // changes made elsewhere: RAST AI, another tab, a program writing a log.
 // Unsaved words wait in this browser (drafts.ts) and come back when
-// Notepad opens again; the window keeps only which tabs are open.
+// Notepad opens again; the window keeps only which tabs are open. While
+// others are on the same desktop, everybody types in the same text
+// (`ctx.shareText`): a save on one page is a save for all.
 
 import "../../styles/notepad.css";
 import { ApiError } from "../../core/api";
-import type { AppContext, AppInstance } from "../../core/app";
+import type { AppContext, AppInstance, TextOrigin, TextShare } from "../../core/app";
 import { canAskAi, askAi } from "../../core/ask-ai";
 import { h } from "../../core/dom";
 import { formatBytes, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { getRealtime } from "../../core/realtime";
 import type { FileEntry, FileRoot } from "../../core/types";
+import { UndoSteps } from "../../core/undo";
+import { hasAll } from "../../shell/together/diff";
+import { spliceBetween } from "../../shell/together/text";
 import { confirmDialog, contextMenu, errorMessage, modal, pickFiles, pickSave, promptDialog, type ContextMenuEntry } from "../../core/ui";
 import { droppedPaths, FILES_DRAG_TYPE, hasDragType } from "../files/drag";
 import { rootOf } from "../files/explorer";
@@ -35,11 +40,15 @@ import {
   lineCount,
   lineStart,
   loadText,
+  marksOf,
   MAX_READ_BYTES,
   nextUntitled,
   parentOf,
+  placeHas,
   placeWithin,
   readPlace,
+  tabKey,
+  tabMark,
   timeAndDate,
   untitledName,
   type Eol,
@@ -122,7 +131,11 @@ interface Tab {
   button: HTMLElement;
   phase: Phase;
   failure: string;
+  /** What the file holds, or held at `fileAt`. */
   saved: string;
+  fileAt: number;
+  /** What it was before that, the oldest first (see `TextSource.before`). */
+  files: Array<{ of: number; text: string }>;
   eol: Eol;
   savedEol: Eol;
   bom: boolean;
@@ -147,6 +160,28 @@ interface Tab {
   draftTimer: number | undefined;
   /** Where to go once the text is in (a restored session). */
   caret: number | null;
+  /** The text as others on this desktop have it too. */
+  share: TextShare | null;
+  /** The file's time when this window saved it last, on whichever page. */
+  savedAt: number;
+  /** The file changed a moment ago: a page that saved it says so soon. */
+  doubted: boolean;
+  /** What the words here have of the others', when they were kept from before. */
+  origin: TextOrigin | null;
+  /** Saves of it that run, or ask something. */
+  saving: number;
+  /** When somebody typed in it here. */
+  typedAt: number;
+  /** A new document closed without saving on another screen: the words it had here, until somebody types in it again. */
+  givenUp: Draft | null;
+  /** What was typed here, to take it back while others type too. */
+  steps: UndoSteps;
+  /** The text before the last key. */
+  before: string;
+  /** Somebody else's words go in right now. */
+  theirs: boolean;
+  /** Others' words came in: the browser forgot its own steps. */
+  mixed: boolean;
 }
 
 interface TextAnswer {
@@ -157,6 +192,15 @@ interface TextAnswer {
 
 /** A log being written changes often: read it again at most this often. */
 const REREAD_MS = 1500;
+/** Another page that saves a file says so within this long. */
+const SAID_MS = 1200;
+/** Somebody who typed here a moment ago keeps the tab they type in. */
+const IN_USE_MS = 8_000;
+/** Earlier texts of a file kept, and their letters together. */
+const MAX_FILES = 20;
+const MAX_FILES_TEXT = 2_000_000;
+/** Longer texts leave undo to the browser. */
+const MAX_STEPS_TEXT = 400_000;
 /** Server folders send no events: look at their files this often. */
 const SERVER_LOOK_MS = 5000;
 
@@ -192,6 +236,13 @@ class Notepad {
   private menuButton: HTMLButtonElement | null = null;
   private reclick: HTMLButtonElement | null = null;
   private closeSettings: (() => void) | null = null;
+  /** Others are on this desktop now. */
+  private live = false;
+  /** New documents of the window whose words are on no page that is open now. */
+  private unknown: SavedTab[] = [];
+  private unknownTimer: number | undefined;
+  /** Marks of tabs that another page has and that did not fit in the window's list (null: it may have some). */
+  private others: string[] | null = [];
   private readonly cleanups: Array<() => void> = [];
 
   // DOM
@@ -279,16 +330,31 @@ class Notepad {
 
   async start(params: unknown): Promise<void> {
     const place = readPlace(params);
+    this.others = marksOf(place);
     void this.loadRoots();
     // What the window was asked for first, then unsaved work from before.
     if (place.tabs?.length) await this.restoreTabs(place.tabs, place.active ?? 0);
     if (this.disposed) return;
     if (place.path) await this.openPath(place.path, place.line ?? null);
-    await this.restoreDrafts();
+    if (place.back) await this.bringBack(place.back);
+    if (this.ctx.elsewhere && !place.tabs && this.tabs.length === 0) {
+      // The page that opened this window says in a moment what it shows.
+      for (let i = 0; i < 20 && this.tabs.length === 0; i += 1) await new Promise((resolve) => window.setTimeout(resolve, 100));
+      if (this.disposed || this.tabs.length > 0) return;
+    }
+    await this.restoreDrafts(place);
     if (this.disposed) return;
-    if (this.tabs.length === 0) this.newTab();
-    else if (!this.active) this.show(this.tabs[0] ?? null);
+    if (this.tabs.length === 0) {
+      // (The document another page shows now, or one that had no words.)
+      const first = this.unknown.shift();
+      if (first) this.show(this.addOther(first));
+      else this.newTab();
+    } else if (!this.active) this.show(this.tabs[0] ?? null);
     this.remember();
+    // A page that has their words is here by then.
+    this.unknownTimer = window.setTimeout(() => {
+      if (!this.live) this.unknown = this.others = [];
+    }, 15_000);
   }
 
   private async loadRoots(): Promise<void> {
@@ -305,18 +371,44 @@ class Notepad {
     let show: Tab | null = null;
     for (const [index, entry] of saved.entries()) {
       let tab: Tab | null = null;
-      if (entry.path) tab = this.addFileTab(entry.path, null);
-      else if (entry.draft) {
-        const draft = await this.drafts.get(`n:${entry.draft}`);
-        if (draft && !this.tabs.some((t) => t.key === draft.id)) tab = this.addDraftTab(draft);
-      }
+      if (entry.path) {
+        tab = this.addFileTab(entry.path, null);
+        tab.savedAt = entry.at ?? 0;
+      } else tab = await this.addNew(entry);
       if (tab && index === active) show = tab;
     }
     this.show(show ?? this.tabs[0] ?? null);
   }
 
+  /** A new document of the window: with its words from before, or from the page that has it open. */
+  private async addNew(entry: SavedTab): Promise<Tab | null> {
+    const key = `n:${entry.draft}`;
+    const draft = await this.drafts.get(key);
+    const open = this.tabs.find((t) => t.key === key);
+    if (open) return open;
+    if (draft) return this.addDraftTab(draft, entry);
+    if (this.live || this.ctx.elsewhere) return this.addOther(entry);
+    this.unknown.push(entry);
+    return null;
+  }
+
+  /** A new document another page has open: its words come from there. */
+  private addOther(entry: SavedTab): Tab {
+    const tab = this.makeTab(null, this.untitledNumber(entry.n), entry.draft ?? newId());
+    if (entry.name) tab.area.dataset.name = entry.name;
+    this.drawTab(tab);
+    this.shareTab(tab);
+    return tab;
+  }
+
+  /** `wanted`, or the next number that is free. */
+  private untitledNumber(wanted?: number): number {
+    const used = this.tabs.filter((t) => t.untitled > 0).map((t) => t.untitled);
+    return wanted && !used.includes(wanted) ? wanted : nextUntitled(used);
+  }
+
   /** Unsaved work from before (Windows Notepad keeps it the same way). */
-  private async restoreDrafts(): Promise<void> {
+  private async restoreDrafts(place: Place): Promise<void> {
     const old = Date.now() - DRAFT_DAYS * 86_400_000;
     for (const draft of await this.drafts.all()) {
       if (this.disposed) return;
@@ -325,6 +417,11 @@ class Notepad {
         continue;
       }
       if (this.tabs.some((t) => t.key === draft.id)) continue;
+      if (draft.origin?.all && place.tabs && placeHas(place, draft.id) === false) {
+        // Another page went on with these words, and closed them.
+        void this.drafts.drop(draft.id);
+        continue;
+      }
       if (draft.id.startsWith("n:")) this.addDraftTab(draft);
       else if (draft.id.startsWith("f:")) this.addFileTab(draft.id.slice(2), null);
     }
@@ -350,6 +447,8 @@ class Notepad {
       phase: path ? "loading" : "ready",
       failure: "",
       saved: "",
+      fileAt: 0,
+      files: [],
       eol: "lf",
       savedEol: "lf",
       bom: false,
@@ -371,6 +470,17 @@ class Notepad {
       readTimer: undefined,
       draftTimer: undefined,
       caret: null,
+      share: null,
+      savedAt: 0,
+      doubted: false,
+      origin: null,
+      saving: 0,
+      typedAt: 0,
+      givenUp: null,
+      steps: new UndoSteps(),
+      before: "",
+      theirs: false,
+      mixed: false,
     };
     tab.button.replaceChildren(
       h("span", { class: "np-tab-name" }),
@@ -387,31 +497,242 @@ class Notepad {
 
   /** A new, empty document. */
   private newTab(text = "", name?: string): Tab {
-    const n = nextUntitled(this.tabs.filter((t) => t.untitled > 0).map((t) => t.untitled));
-    const tab = this.makeTab(null, n, newId());
-    tab.area.value = text;
+    const tab = this.makeTab(null, this.untitledNumber(), newId());
+    this.fill(tab, text);
     tab.area.setSelectionRange(0, 0);
     if (name) tab.area.dataset.name = name;
     tab.indent = detectIndent(text, name ?? "");
     tab.dirty = text !== "";
     if (tab.dirty) this.keepDraft(tab);
     this.drawTab(tab);
+    this.shareTab(tab);
     this.show(tab);
     return tab;
   }
 
-  private addDraftTab(draft: Draft): Tab {
-    const id = draft.id.slice(2);
-    const used = this.tabs.filter((t) => t.untitled > 0).map((t) => t.untitled);
-    const n = draft.untitled && !used.includes(draft.untitled) ? draft.untitled : nextUntitled(used);
-    const tab = this.makeTab(null, n, id);
-    tab.area.value = draft.text;
+  private addDraftTab(draft: Draft, entry: SavedTab = {}): Tab {
+    const tab = this.makeTab(null, this.untitledNumber(entry.n ?? draft.untitled), draft.id.slice(2));
+    this.fill(tab, draft.text);
+    if (entry.name) tab.area.dataset.name = entry.name;
     tab.eol = draft.eol;
     tab.bom = draft.bom;
     tab.indent = detectIndent(draft.text, "");
     tab.dirty = draft.text !== "";
+    tab.origin = draft.origin ? { text: draft.text, ...draft.origin } : null;
     this.drawTab(tab);
+    this.shareTab(tab);
     return tab;
+  }
+
+  /** Put a text in the tab that nobody typed: there is nothing to take back. */
+  private fill(tab: Tab, text: string): void {
+    tab.area.value = text;
+    tab.before = tab.area.value;
+    tab.steps.clear();
+    tab.mixed = false;
+  }
+
+  // ----------------------------------------------- others in the same text
+
+  /** Everybody on this desktop types in this text. */
+  private shareTab(tab: Tab): void {
+    tab.share?.end();
+    tab.share = null;
+    if (!this.tabs.includes(tab) || this.readOnly(tab)) return;
+    tab.share =
+      this.ctx.shareText?.(tab.key, tab.area, {
+        start: () => tab.saved,
+        of: () => tab.fileAt,
+        before: () => tab.files,
+        changed: () => tab.area.value !== tab.saved,
+        origin: () => tab.origin,
+        theirs: (splice) => {
+          tab.theirs = true;
+          tab.mixed = true;
+          tab.givenUp = null;
+          tab.steps.theirs(splice);
+        },
+        taken: (of, instead) => this.taken(tab, of, instead),
+        givenUp: () => this.givenUp(tab),
+      }) ?? null;
+  }
+
+  /**
+   * Somebody gave up the unsaved changes on another screen, for everybody.
+   * (The field is without them at once: what stands in it counts as typed.)
+   */
+  private givenUp(tab: Tab): boolean {
+    if (!tab.dirty) return true;
+    // Somebody types in it here, or saves it: it stays, for all.
+    if (this.inUse(tab)) return false;
+    const words = this.wordsOf(tab);
+    if (tab.path) {
+      this.offerBack(tab, "Its unsaved changes were discarded on another screen.", words);
+      void this.backToFile(tab);
+    } else {
+      // A new document: it was closed there, and is in a moment here.
+      tab.givenUp = words;
+      tab.dirty = false;
+      this.dropDraft(tab);
+      this.setText(tab, "", true);
+      this.drawTab(tab);
+    }
+    return true;
+  }
+
+  /** The words of the tab as they stand here, for later. */
+  private wordsOf(tab: Tab, text = tab.area.value): Draft {
+    return { id: tab.key, text, eol: tab.eol, bom: tab.bom, base: tab.modifiedAt, at: Date.now() };
+  }
+
+  /** Somebody works with the words of the tab here: others do not take them away. */
+  private inUse(tab: Tab): boolean {
+    return tab.saving > 0 || (tab.dirty && Date.now() - tab.typedAt < IN_USE_MS);
+  }
+
+  /** While a save runs, or asks something, its words stay (see `inUse`). */
+  private async keeping<T>(tab: Tab, work: () => Promise<T>): Promise<T> {
+    tab.saving += 1;
+    try {
+      return await work();
+    } finally {
+      tab.saving -= 1;
+    }
+  }
+
+  /** The tab was closed on another screen: its words, which both had, are saved or given up there. */
+  private closedElsewhere(tab: Tab): void {
+    if (tab.givenUp) this.offerBack(tab, "It was closed without saving on another screen.", tab.givenUp);
+    this.dropDraft(tab);
+  }
+
+  /** Words that somebody else's choice took away here can come back, also when the window went with them. */
+  private offerBack(tab: Tab, what: string, words: Draft): void {
+    const name = tab.area.dataset.name;
+    const entry: SavedTab = tab.path ? { path: tab.path } : { draft: tab.draftId, n: tab.untitled, ...(name ? { name } : {}) };
+    const back = async (): Promise<void> => {
+      await this.drafts.put(words);
+      if (this.disposed) this.ctx.openApp("notepad", { back: entry });
+      else await this.bringBack(entry);
+    };
+    this.ctx.toast.info(what, {
+      title: this.tabName(tab),
+      forcePopup: true,
+      timeoutMs: 12_000,
+      action: { label: "Bring them back", onClick: () => void back() },
+    });
+  }
+
+  /** The words of `offerBack`, a draft by then. */
+  private async bringBack(entry: SavedTab): Promise<void> {
+    const words = await this.drafts.get(tabKey(entry));
+    if (!words || this.disposed) return;
+    const open = this.tabs.find((t) => t.key === words.id);
+    if (open?.phase === "ready") {
+      this.show(open);
+      this.restoreDraft(open, words);
+    } else if (entry.path) await this.openPath(entry.path, null); // (It goes on with them once it has read the file.)
+    else this.show(this.addDraftTab(words, entry));
+  }
+
+  /** The text here is the others' now, with their changes of the file as it was at `at`. */
+  private taken(tab: Tab, at: number, instead: string | null): void {
+    // (Of the file read here: unless it changed since, and the changes here stay.)
+    if (tab.path && at > 0 && (at !== tab.fileAt || tab.modifiedAt < at)) void this.rebase(tab, at, true);
+    if (instead === null) return;
+    const mine = this.wordsOf(tab, instead);
+    tab.notice = {
+      kind: "draft",
+      text: "This text is being changed on another screen, and you see it as it is there. Your own unsaved changes are kept.",
+      actions: [
+        { label: "Restore my changes", primary: true, run: () => this.restoreDraft(tab, mine) },
+        {
+          label: "Discard mine",
+          run: () => {
+            tab.notice = this.infoNotice(tab);
+            this.drawNotice();
+          },
+        },
+      ],
+    };
+    if (tab === this.active) this.drawNotice();
+  }
+
+  /** Another page saved the file at `at`. `told`: with the words that are here, so that the text is a change of that now. */
+  private async rebase(tab: Tab, at: number, told = false): Promise<void> {
+    const path = tab.path;
+    if (!path) return;
+    if (tab.area.value !== tab.saved && !told) {
+      // Maybe apart from the changes here: then somebody has to choose.
+      this.lookAgain(tab);
+      return;
+    }
+    let entry: FileEntry;
+    let answer: TextAnswer | null = null;
+    try {
+      entry = await this.ctx.api.get<FileEntry>("/api/files/stat", { path });
+      if (entry.modifiedAt === at) answer = await this.ctx.api.get<TextAnswer>("/api/files/text", { path, maxBytes: MAX_READ_BYTES });
+    } catch {
+      return; // the next look at the file says what became of it
+    }
+    if (!this.tabs.includes(tab) || tab.path !== path || tab.phase !== "ready") return;
+    tab.modifiedAt = at;
+    if (!answer || answer.encoding === "binary") {
+      // It changed again since.
+      this.lookAgain(tab);
+      return;
+    }
+    const loaded = loadText(answer.content);
+    if (tab.eol === tab.savedEol) tab.eol = loaded.eol;
+    if (tab.bom === tab.savedBom) tab.bom = loaded.bom;
+    const clean = tab.area.value === tab.saved;
+    this.holds(tab, loaded.text, at);
+    if (clean && tab.area.value !== loaded.text) this.renew(tab);
+    tab.savedEol = loaded.eol;
+    tab.savedBom = loaded.bom;
+    tab.size = entry.size;
+    tab.lastRead = Date.now();
+    tab.server = "current";
+    if (tab.notice?.kind === "changed") tab.notice = this.infoNotice(tab);
+    this.settle(tab);
+  }
+
+  /** The file has another text than the one here, which nobody changed. */
+  private renew(tab: Tab): void {
+    this.setText(tab, tab.saved, true);
+    if (tab.files.some((file) => file.of > tab.fileAt)) {
+      // An older copy was put in its place: what all share is a change of the later file.
+      tab.files = [];
+      tab.share?.moved();
+      this.shareTab(tab);
+    } else tab.share?.fresh();
+  }
+
+  /** The file holds `text` since `at`. Another device may come back with changes of what it was before. */
+  private holds(tab: Tab, text: string, at: number): void {
+    if (tab.fileAt > 0 && at !== tab.fileAt) {
+      tab.files.push({ of: tab.fileAt, text: tab.saved });
+      let size = tab.files.reduce((sum, file) => sum + file.text.length, 0);
+      while (tab.files.length > MAX_FILES || size > MAX_FILES_TEXT) size -= tab.files.shift()?.text.length ?? 0;
+    }
+    tab.saved = text;
+    tab.fileAt = at;
+  }
+
+  /** What the file holds is known anew: is there still something to save? */
+  private settle(tab: Tab): void {
+    tab.doubted = false;
+    tab.dirty = this.differs(tab);
+    tab.share?.settled();
+    if (!tab.dirty) {
+      tab.origin = null;
+      this.dropDraft(tab);
+    } else this.writeDraft(tab);
+    this.drawTab(tab);
+    if (tab !== this.active) return;
+    this.drawNotice();
+    this.drawStatus();
+    this.find.refresh();
   }
 
   private addFileTab(path: string, line: number | null): Tab {
@@ -465,6 +786,11 @@ class Notepad {
       }
       const answer = await this.ctx.api.get<TextAnswer>("/api/files/text", { path, maxBytes: MAX_READ_BYTES });
       if (!this.tabs.includes(tab) || tab.path !== path) return;
+      if (quiet && tab.phase === "ready" && tab.dirty) {
+        // Somebody typed meanwhile: the file changed under these words.
+        this.lookAgain(tab);
+        return;
+      }
       tab.size = entry.size;
       tab.writable = entry.writable;
       tab.modifiedAt = entry.modifiedAt;
@@ -480,17 +806,20 @@ class Notepad {
       const wasReady = tab.phase === "ready";
       tab.truncated = answer.truncated;
       tab.lossy = loaded.lossy;
-      tab.saved = loaded.text;
+      this.holds(tab, loaded.text, entry.modifiedAt);
       tab.savedEol = loaded.eol;
       tab.savedBom = loaded.bom;
       if (!tab.dirty || !wasReady) {
         tab.eol = loaded.eol;
         tab.bom = loaded.bom;
-        this.setText(tab, loaded.text, wasReady);
+        if (wasReady) this.renew(tab);
+        else this.setText(tab, loaded.text, false);
         tab.indent = detectIndent(loaded.text, baseName(path));
         tab.dirty = false;
       }
       tab.phase = "ready";
+      // (It may be read-only now, or no longer.)
+      if (wasReady && Boolean(tab.share) === this.readOnly(tab)) this.shareTab(tab);
       this.afterRead(tab);
       if (tab.line) {
         const line = tab.line;
@@ -500,8 +829,8 @@ class Notepad {
         tab.area.setSelectionRange(tab.caret, tab.caret);
         tab.caret = null;
       }
-      // The text shows at once; changes kept from before follow.
-      if (!wasReady) void this.offerDraft(tab);
+      // The text shows at once; changes kept from before follow, and those others make now.
+      if (!wasReady) void this.offerDraft(tab).then(() => this.shareTab(tab));
     } catch (error) {
       if (!this.tabs.includes(tab) || tab.path !== path) return;
       if (quiet && tab.phase === "ready") {
@@ -529,17 +858,20 @@ class Notepad {
   /** Put `text` in the tab, keeping the caret and the scroll (and the end of a log in view). */
   private setText(tab: Tab, text: string, keepPlace: boolean): void {
     const area = tab.area;
-    if (area.value === text) return;
+    if (area.value === text) {
+      tab.before = text;
+      return;
+    }
     if (!keepPlace) {
       // A file opens at its start, as in Windows Notepad.
-      area.value = text;
+      this.fill(tab, text);
       area.setSelectionRange(0, 0);
       area.scrollTop = 0;
       return;
     }
     const atEnd = area.scrollTop + area.clientHeight >= area.scrollHeight - 4;
     const { selectionStart, selectionEnd, scrollTop, scrollLeft } = area;
-    area.value = text;
+    this.fill(tab, text);
     area.setSelectionRange(Math.min(selectionStart, text.length), Math.min(selectionEnd, text.length));
     area.scrollTop = atEnd ? area.scrollHeight : scrollTop;
     area.scrollLeft = scrollLeft;
@@ -550,7 +882,9 @@ class Notepad {
     const key = tab.key;
     const draft = await this.drafts.get(key);
     if (!draft || !this.tabs.includes(tab) || tab.key !== key || tab.phase !== "ready") return;
-    if (draft.text === tab.saved && draft.eol === tab.savedEol && draft.bom === tab.savedBom) {
+    // (Or another screen had these words too, and saved them.)
+    const theirs = draft.origin?.all && draft.base !== tab.modifiedAt && hasAll(tab.saved, draft.text);
+    if (theirs || (draft.text === tab.saved && draft.eol === tab.savedEol && draft.bom === tab.savedBom)) {
       if (!tab.dirty) void this.drafts.drop(key);
       return;
     }
@@ -560,6 +894,7 @@ class Notepad {
       tab.eol = draft.eol;
       tab.bom = draft.bom;
       tab.unlocked = tab.lossy;
+      tab.origin = draft.origin ? { text: draft.text, ...draft.origin } : null;
       this.setText(tab, draft.text, true);
       tab.dirty = this.differs(tab);
       tab.notice = this.infoNotice(tab);
@@ -635,6 +970,7 @@ class Notepad {
       actions: [],
     };
     this.applyArea(tab);
+    this.shareTab(tab);
     this.drawNotice();
     this.drawStatus();
     this.find.refresh();
@@ -873,7 +1209,14 @@ class Notepad {
 
   private wireArea(tab: Tab): void {
     const area = tab.area;
+    area.addEventListener("beforeinput", (event) => {
+      // Undo from the browser's own menu.
+      if (!tab.mixed || !/^history(Undo|Redo)$/.test(event.inputType)) return;
+      event.preventDefault();
+      this.step(tab, event.inputType === "historyUndo" ? "undo" : "redo");
+    });
     area.addEventListener("input", () => {
+      this.keepStep(tab);
       tab.dirty = this.differs(tab);
       this.drawTab(tab);
       this.keepDraft(tab);
@@ -882,6 +1225,36 @@ class Notepad {
     });
     for (const kind of ["keyup", "mouseup", "focus"]) area.addEventListener(kind, () => this.drawStatus());
     area.addEventListener("keydown", (event) => this.onAreaKey(tab, event));
+  }
+
+  /** What was typed here can be taken back, also once others typed. */
+  private keepStep(tab: Tab): void {
+    const now = tab.area.value;
+    if (tab.theirs) tab.theirs = false;
+    else {
+      tab.typedAt = Date.now();
+      tab.givenUp = null;
+      if (tab.origin) tab.origin = { ...tab.origin, all: false };
+      if (now.length > MAX_STEPS_TEXT) tab.steps.clear();
+      else tab.steps.mine(tab.before, spliceBetween(tab.before, now));
+    }
+    tab.before = now;
+  }
+
+  /** Undo or redo among others: one's own words. */
+  private step(tab: Tab, action: "undo" | "redo"): void {
+    const area = tab.area;
+    const splices = area.readOnly ? null : tab.steps[action](area.value);
+    if (!splices) return;
+    for (const { at, del, ins } of splices) {
+      area.setRangeText(ins, at, at + del, "preserve");
+      area.setSelectionRange(at + ins.length, at + ins.length);
+    }
+    tab.before = area.value;
+    tab.typedAt = Date.now();
+    tab.givenUp = null;
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+    tab.share?.typed();
   }
 
   private differs(tab: Tab): boolean {
@@ -910,6 +1283,12 @@ class Notepad {
       return;
     }
     this.escaped = false;
+    const undo = /^[zy]$/i.test(event.key) && (event.ctrlKey || event.metaKey) && !event.altKey;
+    if (undo && tab.mixed) {
+      event.preventDefault();
+      this.step(tab, event.key.toLowerCase() === "y" || event.shiftKey ? "redo" : "undo");
+      return;
+    }
     if (event.key === "F5" && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
       event.preventDefault();
       if (!tab.area.readOnly) this.edit(tab.area.selectionStart, tab.area.selectionEnd, timeAndDate(new Date()), tab);
@@ -935,6 +1314,7 @@ class Notepad {
     if (!done) {
       area.setRangeText(text, start, end, "end");
       area.dispatchEvent(new Event("input", { bubbles: true }));
+      tab.share?.typed();
     }
     if (had && had !== area && had.isConnected && this.ctx.root.contains(had)) had.focus({ preventScroll: true });
   }
@@ -949,9 +1329,10 @@ class Notepad {
     tab.draftTimer = undefined;
     if (tab.phase !== "ready") return;
     if (!tab.dirty) {
-      void this.drafts.drop(tab.key);
+      this.dropDraft(tab);
       return;
     }
+    const origin = tab.share ? tab.share.origin() : tab.origin;
     void this.drafts.put({
       id: tab.key,
       text: tab.area.value,
@@ -960,7 +1341,15 @@ class Notepad {
       base: tab.modifiedAt,
       at: Date.now(),
       untitled: tab.untitled || undefined,
+      ...(origin ? { origin } : {}),
     });
+  }
+
+  /** Nothing is kept of the tab's words, also not what was typed a moment ago. */
+  private dropDraft(tab: Tab): void {
+    window.clearTimeout(tab.draftTimer);
+    tab.draftTimer = undefined;
+    void this.drafts.drop(tab.key);
   }
 
   private goToLine(tab: Tab, line: number): void {
@@ -1027,14 +1416,29 @@ class Notepad {
   /** Save the tab where it is; new documents and read-only files ask where. */
   async save(tab: Tab | null = this.active): Promise<boolean> {
     if (!tab || tab.phase !== "ready") return false;
-    if (tab.path === null || this.readOnly(tab)) return this.saveAs(tab);
-    const path = tab.path;
+    const { path } = tab;
+    if (path === null || this.readOnly(tab)) return this.saveAs(tab);
+    return this.keeping(tab, () => this.saveTo(tab, path));
+  }
+
+  private async saveTo(tab: Tab, path: string): Promise<boolean> {
     if (!tab.dirty && tab.server === "current") {
       this.say("Saved");
       return true;
     }
     try {
+      // The others have every word of it before they hear that it is saved.
+      await tab.share?.sent();
       const now = await this.ctx.api.get<FileEntry>("/api/files/stat", { path }).catch(() => null);
+      if (now && tab.modifiedAt < now.modifiedAt && tab.share?.live) {
+        // Saved on another screen a moment ago: that one says so.
+        for (let i = 0; i < SAID_MS / 50 && tab.modifiedAt < now.modifiedAt; i += 1) await new Promise((resolve) => window.setTimeout(resolve, 50));
+        if (!this.tabs.includes(tab) || tab.path !== path) return false;
+        if (!tab.dirty && tab.modifiedAt === now.modifiedAt) {
+          this.say("Saved");
+          return true;
+        }
+      }
       if (now && tab.modifiedAt && now.modifiedAt !== tab.modifiedAt) {
         const mine = await confirmDialog({
           within: this.ctx.root,
@@ -1050,8 +1454,12 @@ class Notepad {
         }
       }
       const text = tab.area.value;
-      const entry = await this.writeFile(path, fileText(text, tab.eol, tab.bom));
-      this.afterSave(tab, text, entry);
+      const over = tab.share?.saving();
+      try {
+        this.afterSave(tab, text, await this.writeFile(path, fileText(text, tab.eol, tab.bom)));
+      } finally {
+        over?.();
+      }
       this.say("Saved");
       return true;
     } catch (error) {
@@ -1062,6 +1470,10 @@ class Notepad {
 
   async saveAs(tab: Tab | null = this.active): Promise<boolean> {
     if (!tab || tab.phase !== "ready") return false;
+    return this.keeping(tab, () => this.saveSomewhere(tab));
+  }
+
+  private async saveSomewhere(tab: Tab): Promise<boolean> {
     const name = tab.path ? baseName(tab.path) : tab.area.dataset.name || `${untitledName(tab.untitled)}.txt`;
     const startPath = tab.path ? parentOf(tab.path) : (this.lastFolder() ?? undefined);
     const path = await pickSave(this.ctx, { title: "Save as", name, startPath });
@@ -1073,20 +1485,24 @@ class Notepad {
       // Another tab on that file shows what is there now: this one.
       const other = this.tabs.find((t) => t !== tab && t.path === path);
       if (other && !other.dirty) this.dropTab(other);
+      // The others show the file from now on.
+      if (tab.key !== `f:${path}`) tab.share?.moved();
       this.noteOpened(path);
       tab.path = path;
       tab.key = `f:${path}`;
       tab.untitled = 0;
       tab.draftId = "";
       delete tab.area.dataset.name;
+      tab.fileAt = 0;
+      tab.files = [];
       tab.writable = true;
       tab.truncated = false;
       tab.lossy = false;
       tab.unlocked = false;
       void this.drafts.drop(oldKey);
       this.afterSave(tab, text, entry);
+      this.shareTab(tab);
       this.say("Saved");
-      this.remember();
       return true;
     } catch (error) {
       this.ctx.toast.error(`${baseName(path)}: ${errorMessage(error)}`);
@@ -1095,25 +1511,19 @@ class Notepad {
   }
 
   private afterSave(tab: Tab, text: string, entry: FileEntry): void {
-    tab.saved = text;
+    this.holds(tab, text, entry.modifiedAt);
     tab.savedEol = tab.eol;
     tab.savedBom = tab.bom;
     tab.modifiedAt = entry.modifiedAt;
     tab.size = entry.size;
     tab.lastRead = Date.now();
     tab.server = "current";
-    tab.dirty = this.differs(tab);
-    window.clearTimeout(tab.draftTimer);
-    if (!tab.dirty) void this.drafts.drop(tab.key);
-    else this.writeDraft(tab);
+    tab.savedAt = entry.modifiedAt;
     tab.notice = this.infoNotice(tab);
     this.applyArea(tab);
-    this.drawTab(tab);
-    if (tab === this.active) {
-      this.drawNotice();
-      this.drawStatus();
-      this.find.refresh();
-    }
+    this.settle(tab);
+    // The other pages know by it that it was this window.
+    this.remember();
   }
 
   private async saveAll(): Promise<void> {
@@ -1171,9 +1581,19 @@ class Notepad {
   }
 
   private async takeTheirs(tab: Tab): Promise<void> {
+    const back = this.backToFile(tab);
+    tab.share?.dropped();
+    await back;
+  }
+
+  /** The tab shows the file as it is, without the changes made here: at once as it was read last, then as it is now. */
+  private async backToFile(tab: Tab): Promise<void> {
     tab.dirty = false;
     tab.notice = null;
-    void this.drafts.drop(tab.key);
+    this.dropDraft(tab);
+    tab.eol = tab.savedEol;
+    tab.bom = tab.savedBom;
+    this.setText(tab, tab.saved, true);
     await this.read(tab, true);
     this.drawTab(tab);
     this.pulse(tab);
@@ -1229,9 +1649,20 @@ class Notepad {
     }
     if (entry.modifiedAt === tab.modifiedAt && entry.writable === tab.writable) return;
     if (tab.dirty) {
-      if (entry.modifiedAt !== tab.modifiedAt && tab.server !== "changed") this.markChanged(tab, entry.modifiedAt);
+      if (entry.modifiedAt === tab.modifiedAt || tab.server === "changed") return;
+      if (tab.share?.live && !tab.doubted) {
+        // Another page of this window may have saved it: that one says so.
+        tab.doubted = true;
+        window.setTimeout(() => {
+          if (!this.disposed && this.tabs.includes(tab)) this.lookAgain(tab);
+        }, SAID_MS);
+        return;
+      }
+      tab.doubted = false;
+      this.markChanged(tab, entry.modifiedAt);
       return;
     }
+    tab.doubted = false;
     // Nothing unsaved here: show what is there now, at most every REREAD_MS.
     const wait = tab.lastRead + REREAD_MS - Date.now();
     if (wait > 0) {
@@ -1264,12 +1695,9 @@ class Notepad {
   private async closeTab(tab: Tab): Promise<boolean> {
     if (tab.dirty && tab.phase === "ready") {
       this.show(tab);
-      const answer = await this.askSave(tab);
-      if (answer === "cancel") return false;
-      if (answer === "save" && !(await this.save(tab))) return false;
-      if (answer === "discard") void this.drafts.drop(tab.key);
+      if (!(await this.keeping(tab, () => this.mayClose(tab)))) return false;
     } else if (tab.path === null) {
-      void this.drafts.drop(tab.key);
+      this.dropDraft(tab);
     }
     if (!this.tabs.includes(tab)) return true;
     const last = this.tabs.length === 1;
@@ -1279,12 +1707,24 @@ class Notepad {
     return true;
   }
 
+  /** What becomes of the words of a tab that is closed (false: it stays open). */
+  private async mayClose(tab: Tab): Promise<boolean> {
+    const answer = await this.askSave(tab);
+    if (answer === "save") return this.save(tab);
+    if (answer === "discard") {
+      this.dropDraft(tab);
+      tab.share?.dropped();
+    }
+    return answer === "discard";
+  }
+
   /** Take a tab away (its words are saved or kept as a draft already). */
   private dropTab(tab: Tab): void {
     const at = this.tabs.indexOf(tab);
     if (at < 0) return;
     window.clearTimeout(tab.readTimer);
     if (tab.draftTimer !== undefined) this.writeDraft(tab);
+    tab.share?.end();
     this.tabs.splice(at, 1);
     tab.button.remove();
     tab.area.remove();
@@ -1410,7 +1850,8 @@ class Notepad {
     const tab = this.active;
     if (!tab || tab.phase !== "ready") return;
     tab.area.focus({ preventScroll: true });
-    document.execCommand(action);
+    if (tab.mixed) this.step(tab, action);
+    else document.execCommand(action);
   }
 
   private openFind(mode: "find" | "replace"): void {
@@ -1757,6 +2198,12 @@ class Notepad {
     // Where the window is, kept and followed across the account's pages.
     ctx.onReopen((params) => void this.reopen(params));
     ctx.onPlace((params) => void this.applyPlace(readPlace(params)));
+    const stopLive = ctx.onLive?.((live) => {
+      this.live = live;
+      // Somebody is here who may have the documents this browser lacks.
+      if (live) for (const entry of this.unknown.splice(0)) this.addOther(entry);
+    });
+    if (stopLive) this.cleanups.push(stopLive);
     const flush = () => {
       for (const tab of this.tabs) if (tab.draftTimer !== undefined) this.writeDraft(tab);
     };
@@ -1824,7 +2271,8 @@ class Notepad {
 
   private async reopen(params: unknown): Promise<void> {
     const place = readPlace(params);
-    if (place.path) await this.openPath(place.path, place.line ?? null);
+    if (place.back) await this.bringBack(place.back);
+    else if (place.path) await this.openPath(place.path, place.line ?? null);
     else if (place.tabs?.length) await this.applyPlace(place);
     else if (this.tabs.length === 0) this.newTab();
   }
@@ -1837,53 +2285,79 @@ class Notepad {
     }
     if (!place.tabs) return;
     this.applyingPlace = true;
+    this.unknown = [];
+    let kept = false;
     try {
-      const wanted = new Set<string>();
+      this.others = marksOf(place);
+      for (const tab of [...this.tabs]) {
+        if (placeHas(place, tab.key) !== false) continue;
+        const used = this.inUse(tab);
+        if (used || (tab.dirty && !tab.share?.live)) {
+          kept ||= used;
+          continue;
+        }
+        this.closedElsewhere(tab);
+        this.dropTab(tab);
+      }
       let show: Tab | null = null;
       for (const [index, entry] of place.tabs.entries()) {
         let tab: Tab | null = null;
         if (entry.path) {
-          wanted.add(`f:${entry.path}`);
           tab = this.tabs.find((t) => t.path === entry.path) ?? this.addFileTab(entry.path, null);
-        } else if (entry.draft) {
-          wanted.add(`n:${entry.draft}`);
-          tab = this.tabs.find((t) => t.key === `n:${entry.draft}`) ?? null;
-          if (!tab) {
-            const draft = await this.drafts.get(`n:${entry.draft}`);
-            if (draft) tab = this.addDraftTab(draft);
+          const at = entry.at ?? 0;
+          if (at > tab.savedAt) {
+            // Saved on another page.
+            tab.savedAt = at;
+            if (tab.phase === "ready" && tab.modifiedAt < at) void this.rebase(tab, at);
           }
+        } else if (entry.draft) {
+          tab = this.tabs.find((t) => t.key === `n:${entry.draft}`) ?? (await this.addNew(entry));
         }
         if (tab && index === (place.active ?? 0)) show = tab;
       }
-      for (const tab of [...this.tabs]) {
-        if (!wanted.has(tab.key) && !tab.dirty) this.dropTab(tab);
-      }
       if (this.tabs.length === 0) this.newTab();
-      else if (show && show !== this.active) this.show(show);
+      else if (show && show !== this.active && !(this.active && Date.now() - this.active.typedAt < IN_USE_MS)) this.show(show);
     } finally {
       this.applyingPlace = false;
+      this.forgetOwnMarks();
     }
+    // Somebody types here in a tab that was closed there: it stays, for all.
+    // (Said once the desktop is done with what it shows now.)
+    if (kept) window.setTimeout(() => this.remember(), 0);
+  }
+
+  /** What this page has by name it says itself: closed here, it is closed for all. */
+  private forgetOwnMarks(): void {
+    const own = new Set(this.tabs.map((tab) => tabMark(tab.key)));
+    this.others = this.others?.filter((mark) => !own.has(mark)) ?? null;
   }
 
   /** Keep which tabs are open with the window (under the desktop's 4 KiB). */
   private remember(): void {
     if (this.disposed || this.applyingPlace) return;
-    const saved: SavedTab[] = this.tabs.map((tab) => (tab.path ? { path: tab.path } : { draft: tab.draftId }));
+    this.forgetOwnMarks();
+    const saved = this.tabs.map((tab): SavedTab => {
+      if (tab.path) return { path: tab.path, ...(tab.savedAt ? { at: tab.savedAt } : {}) };
+      const name = tab.area.dataset.name;
+      return { draft: tab.draftId, n: tab.untitled, ...(name ? { name: name.slice(0, 120) } : {}) };
+    });
     const active = this.active ? this.tabs.indexOf(this.active) : 0;
-    this.ctx.saveState(placeWithin(saved, active));
+    this.ctx.saveState(placeWithin([...saved, ...this.unknown], active, this.others));
   }
 
   destroy(): void {
     if (this.disposed) return;
     for (const tab of this.tabs) {
       window.clearTimeout(tab.readTimer);
-      if (tab.draftTimer !== undefined) this.writeDraft(tab);
+      if (tab.givenUp) this.closedElsewhere(tab);
+      else if (tab.draftTimer !== undefined) this.writeDraft(tab);
     }
     this.disposed = true;
     window.clearInterval(this.lookTimer);
     window.clearTimeout(this.sayTimer);
     window.clearTimeout(this.countTimer);
     window.clearTimeout(this.statusFrame);
+    window.clearTimeout(this.unknownTimer);
     this.closeMenu?.();
     this.closeSettings?.();
     this.find.dispose();
