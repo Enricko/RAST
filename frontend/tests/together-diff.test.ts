@@ -68,6 +68,7 @@ test("two texts of which nobody knows what they had in common become one", () =>
   assert.equal(joined("a\nthe long line here!\nb", "a\n> the long line here\nb"), "a\n> the long line here!\nb");
   // Lines that are not alike follow each other.
   assert.equal(joined("top\nmine\nend, as it was\n", "top\nhers\nend, as it was\n"), "top\nmine\nhers\nend, as it was\n");
+  assert.equal(joined("title of both\nfoo", "title of both\nbar"), "title of both\nfoo\nbar", "also the last ones, without a line break");
   assert.equal(joined("same", "same"), "same");
   // Quite another text: nobody can say what of it belongs together.
   assert.equal(joined("a letter to my landlord", "0123456789 0123456789"), null);

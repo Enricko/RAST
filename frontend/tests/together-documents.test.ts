@@ -281,7 +281,7 @@ class Server {
     doc.version += 1;
     this.versions = doc.version;
     doc.log.push({ version: doc.version, by: page, edits });
-    doc.has = union(union(doc.has, [...(brought ?? []), ...(file ? [[FILE, file] as const] : [])]), [[page.id, n]]);
+    doc.has = union(doc.has, [...(brought ?? []), ...(file ? [[FILE, file] as const] : []), [page.id, n]]);
     const has = fresh ? doc.has : brought;
     const news = { k: "w/+f", n, v: doc.version, ...(has ? { has } : {}) };
     const text = { ...news, page: page.id, edits, ...fresh };

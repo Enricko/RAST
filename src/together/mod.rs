@@ -47,6 +47,9 @@ pub const MAX_PEOPLE: usize = 24;
 /// Pages whose words are known in a text; each time a page loads it is
 /// another one.
 const MAX_SEEN: usize = 48;
+/// Names a page may say with its words: the first and the last number of each
+/// page whose words it brings.
+pub const MAX_BROUGHT: usize = 4 * MAX_SEEN;
 /// Colors people are told apart by (`frontend/src/styles/together.css`).
 pub const COLORS: u8 = 8;
 /// How long changes of connected pages wait to be written.
@@ -662,7 +665,7 @@ impl Room {
         match shared.text.edit(p, base, edits) {
             Ok((version, made)) => {
                 shared.saved = false;
-                for (other, n) in brought.iter().take(MAX_SEEN) {
+                for (other, n) in &brought {
                     add(&mut shared.has, other, *n);
                 }
                 if file > 0 {
@@ -1643,6 +1646,30 @@ mod tests {
         assert_eq!(
             (kinds(&got), &got[0]["text"]),
             (vec!["whole"], &json!("yxfile"))
+        );
+    }
+
+    /// A page brings a long stretch of somebody else's words, each with its
+    /// number: the last one is known, however many there are.
+    #[tokio::test]
+    async fn the_last_number_of_a_long_stretch_is_kept() {
+        let room = Room::new();
+        let (a, out_a) = room.enter(arrival("p-a")).unwrap();
+        let k = "w-1/+f:/notes.txt";
+        let one = |at| Splice {
+            at,
+            del: 0,
+            ins: "x".into(),
+        };
+        room.edit(a, k, words(None, one(0), Some(""), 5));
+        let mut long = words(Some(1), one(1), None, 0);
+        long.has = (1..=100).map(|n| ("p-old".into(), n)).collect();
+        room.edit(a, k, long);
+        room.read(a, k, 1);
+        let got = heard(&out_a).await;
+        assert_eq!(
+            got.last().unwrap()["has"],
+            json!([["p-old", 100], ["p-a", 1]])
         );
     }
 

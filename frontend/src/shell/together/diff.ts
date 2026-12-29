@@ -140,7 +140,8 @@ export function joined(one: string, other: string): string | null {
   const all = placesBetween(one, other);
   if (!isAlike(all, one.length, other.length)) return null;
   let text = one;
-  for (const piece of (one + other).includes("\n") ? (pieces(one, other, lines, MAX_LINES) ?? all) : all) {
+  const inLines = (one + other).includes("\n");
+  for (const piece of inLines ? (pieces(one, other, lines, MAX_LINES) ?? all) : all) {
     const old = one.slice(piece.at, piece.at + piece.del);
     const inside = placesBetween(old, piece.ins);
     if (isAlike(inside, old.length, piece.ins.length)) {
@@ -148,7 +149,7 @@ export function joined(one: string, other: string): string | null {
       continue;
     }
     // Lines that are not alike follow each other.
-    const gap = old.includes("\n") || piece.ins.includes("\n") ? (old.endsWith("\n") ? "" : "\n") : "";
+    const gap = inLines && old !== "" && !old.endsWith("\n") ? "\n" : "";
     text = applySplice(text, { at: piece.at + piece.del, del: 0, ins: gap + piece.ins });
   }
   return text;

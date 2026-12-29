@@ -59,7 +59,8 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
     together::{
-        changes::SessionChanges, Arrival, Frame, Pointer, Seat, Update, Words, PAGES_EVENT,
+        changes::SessionChanges, Arrival, Frame, Pointer, Seat, Update, Words, MAX_BROUGHT,
+        PAGES_EVENT,
     },
 };
 
@@ -351,6 +352,7 @@ async fn take(state: &AppState, seat: &Seat, word: Word) {
         Word::Set { id, changes } => seat.change(state, id, &changes).await,
         Word::Text { k, mut words } if key(&k) => {
             words.has.retain(|(page, _)| page_id(page));
+            words.has.truncate(MAX_BROUGHT);
             room.edit(p, &k, words);
         }
         Word::Whole { k, n } if key(&k) => room.read(p, &k, n),

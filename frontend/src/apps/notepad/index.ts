@@ -172,8 +172,8 @@ interface Tab {
   saving: number;
   /** When somebody typed in it here. */
   typedAt: number;
-  /** Closed without saving on another screen, and nobody typed in it here since. */
-  givenUp: boolean;
+  /** A new document closed without saving on another screen: the words it had here, until somebody types in it again. */
+  givenUp: Draft | null;
   /** What was typed here, to take it back while others type too. */
   steps: UndoSteps;
   /** The text before the last key. */
@@ -476,7 +476,7 @@ class Notepad {
       origin: null,
       saving: 0,
       typedAt: 0,
-      givenUp: false,
+      givenUp: null,
       steps: new UndoSteps(),
       before: "",
       theirs: false,
@@ -549,6 +549,7 @@ class Notepad {
         theirs: (splice) => {
           tab.theirs = true;
           tab.mixed = true;
+          tab.givenUp = null;
           tab.steps.theirs(splice);
         },
         taken: (of, instead) => this.taken(tab, of, instead),
@@ -556,19 +557,32 @@ class Notepad {
       }) ?? null;
   }
 
-  /** Somebody gave up the unsaved changes on another screen, for everybody. */
+  /**
+   * Somebody gave up the unsaved changes on another screen, for everybody.
+   * (The field is without them at once: what stands in it counts as typed.)
+   */
   private givenUp(tab: Tab): boolean {
     if (!tab.dirty) return true;
     // Somebody types in it here, or saves it: it stays, for all.
     if (this.inUse(tab)) return false;
+    const words = this.wordsOf(tab);
     if (tab.path) {
-      this.offerBack(tab, "Its unsaved changes were discarded on another screen.");
+      this.offerBack(tab, "Its unsaved changes were discarded on another screen.", words);
       void this.backToFile(tab);
     } else {
       // A new document: it was closed there, and is in a moment here.
-      tab.givenUp = true;
+      tab.givenUp = words;
+      tab.dirty = false;
+      this.dropDraft(tab);
+      this.setText(tab, "", true);
+      this.drawTab(tab);
     }
     return true;
+  }
+
+  /** The words of the tab as they stand here, for later. */
+  private wordsOf(tab: Tab, text = tab.area.value): Draft {
+    return { id: tab.key, text, eol: tab.eol, bom: tab.bom, base: tab.modifiedAt, at: Date.now() };
   }
 
   /** Somebody works with the words of the tab here: others do not take them away. */
@@ -588,13 +602,12 @@ class Notepad {
 
   /** The tab was closed on another screen: its words, which both had, are saved or given up there. */
   private closedElsewhere(tab: Tab): void {
-    if (tab.dirty && tab.givenUp) this.offerBack(tab, "It was closed without saving on another screen.");
+    if (tab.givenUp) this.offerBack(tab, "It was closed without saving on another screen.", tab.givenUp);
     this.dropDraft(tab);
   }
 
   /** Words that somebody else's choice took away here can come back, also when the window went with them. */
-  private offerBack(tab: Tab, what: string): void {
-    const words: Draft = { id: tab.key, text: tab.area.value, eol: tab.eol, bom: tab.bom, base: tab.modifiedAt, at: Date.now() };
+  private offerBack(tab: Tab, what: string, words: Draft): void {
     const name = tab.area.dataset.name;
     const entry: SavedTab = tab.path ? { path: tab.path } : { draft: tab.draftId, n: tab.untitled, ...(name ? { name } : {}) };
     const back = async (): Promise<void> => {
@@ -627,7 +640,7 @@ class Notepad {
     // (Of the file read here: unless it changed since, and the changes here stay.)
     if (tab.path && at > 0 && (at !== tab.fileAt || tab.modifiedAt < at)) void this.rebase(tab, at, true);
     if (instead === null) return;
-    const mine: Draft = { id: tab.key, text: instead, eol: tab.eol, bom: tab.bom, base: tab.modifiedAt, at: Date.now() };
+    const mine = this.wordsOf(tab, instead);
     tab.notice = {
       kind: "draft",
       text: "This text is being changed on another screen, and you see it as it is there. Your own unsaved changes are kept.",
@@ -687,7 +700,12 @@ class Notepad {
   /** The file has another text than the one here, which nobody changed. */
   private renew(tab: Tab): void {
     this.setText(tab, tab.saved, true);
-    tab.share?.fresh();
+    if (tab.files.some((file) => file.of > tab.fileAt)) {
+      // An older copy was put in its place: what all share is a change of the later file.
+      tab.files = [];
+      tab.share?.moved();
+      this.shareTab(tab);
+    } else tab.share?.fresh();
   }
 
   /** The file holds `text` since `at`. Another device may come back with changes of what it was before. */
@@ -1215,7 +1233,7 @@ class Notepad {
     if (tab.theirs) tab.theirs = false;
     else {
       tab.typedAt = Date.now();
-      tab.givenUp = false;
+      tab.givenUp = null;
       if (tab.origin) tab.origin = { ...tab.origin, all: false };
       if (now.length > MAX_STEPS_TEXT) tab.steps.clear();
       else tab.steps.mine(tab.before, spliceBetween(tab.before, now));
@@ -1234,7 +1252,7 @@ class Notepad {
     }
     tab.before = area.value;
     tab.typedAt = Date.now();
-    tab.givenUp = false;
+    tab.givenUp = null;
     area.dispatchEvent(new Event("input", { bubbles: true }));
     tab.share?.typed();
   }
@@ -1563,15 +1581,19 @@ class Notepad {
   }
 
   private async takeTheirs(tab: Tab): Promise<void> {
+    const back = this.backToFile(tab);
     tab.share?.dropped();
-    await this.backToFile(tab);
+    await back;
   }
 
-  /** The tab shows the file as it is, without the changes made here. */
+  /** The tab shows the file as it is, without the changes made here: at once as it was read last, then as it is now. */
   private async backToFile(tab: Tab): Promise<void> {
     tab.dirty = false;
     tab.notice = null;
     this.dropDraft(tab);
+    tab.eol = tab.savedEol;
+    tab.bom = tab.savedBom;
+    this.setText(tab, tab.saved, true);
     await this.read(tab, true);
     this.drawTab(tab);
     this.pulse(tab);
@@ -2270,7 +2292,7 @@ class Notepad {
       for (const tab of [...this.tabs]) {
         if (placeHas(place, tab.key) !== false) continue;
         const used = this.inUse(tab);
-        if (used || (tab.dirty && !(tab.share?.live || tab.givenUp))) {
+        if (used || (tab.dirty && !tab.share?.live)) {
           kept ||= used;
           continue;
         }

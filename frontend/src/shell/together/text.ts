@@ -10,7 +10,7 @@
 
 import type { TextOrigin } from "../../core/app";
 import { joined, placesBetween, splicesBetween } from "./diff";
-import { covers, FILE, lastOf, missing, union, type Seen } from "./seen";
+import { allOf, covers, ends, FILE, lastOf, missing, union, type Seen } from "./seen";
 
 /** `del` UTF-16 units at `at` give way to `ins`. */
 export interface Splice {
@@ -133,7 +133,6 @@ export interface TextFile {
 
 const apply = (text: string, edits: Splice[]): string => edits.reduce(applySplice, text);
 const flat = (layers: Layer[]): Splice[] => layers.flatMap(({ edits }) => edits);
-const letters = (edits: Splice[]): number => edits.reduce((sum, { del, ins }) => sum + del + ins.length, 0);
 
 /** What takes the splices back, the first of which was made for `text`. */
 function backFrom(text: string, splices: Splice[]): Splice[] {
@@ -166,10 +165,10 @@ interface Parted {
 
 /**
  * Parts what came into `start` one after the other by whether somebody else
- * `has` it as well, who is asked for each, with what it changes in the text
- * that both have so far. (Null: one of them is not all of one kind.)
+ * `has` it as well, who is asked for each. (Null: one of them is not all of
+ * one kind.)
  */
-function apart(start: string, layers: Layer[], has: (layer: Layer, common: string, edits: Splice[]) => boolean | null): Parted | null {
+function apart(start: string, layers: Layer[], has: (layer: Layer) => boolean | null): Parted | null {
   let [text, common] = [start, start];
   const both: Layer[] = [];
   // Leads from the text to the one that both have, the newest first.
@@ -181,7 +180,7 @@ function apart(start: string, layers: Layer[], has: (layer: Layer, common: strin
       edits = moved;
       return { ...one, edits: back };
     });
-    const isTheirs = has(layer, common, edits);
+    const isTheirs = has(layer);
     if (isTheirs === null) return null;
     if (isTheirs) {
       undo = after;
@@ -198,66 +197,123 @@ function apart(start: string, layers: Layer[], has: (layer: Layer, common: strin
   return { both, common, own };
 }
 
-/** One change of somebody's words, or a part of it. `isIn`: whether theirs has it (null: a change that takes letters out). */
-interface Piece extends Layer {
-  isIn: boolean | null;
+/** Letters that a change put into a text, or that stood there before (`by` null), side by side. */
+interface Run {
+  by: Splice | null;
+  /** The first of them in what the change typed, or in the text before. */
+  at: number;
+  length: number;
 }
 
-/** More places where letters were taken out are not looked at one by one. */
-const MAX_PIECES = 60;
+/** The parts of `runs` in `from`..`to`. */
+function partsOf(runs: Run[], from: number, to: number): Run[] {
+  const parts: Run[] = [];
+  let start = 0;
+  for (const { by, at, length } of runs) {
+    const [first, end] = [Math.max(from, start), Math.min(to, start + length)];
+    if (first < end) parts.push({ by, at: at + first - start, length: end - first });
+    start += length;
+  }
+  return parts;
+}
+
+/** `from`..`to`, cut where one of `places` (from the end to the front) begins or ends: which parts are outside of them. */
+function outside(places: Splice[], from: number, to: number): Array<{ length: number; isOut: boolean }> {
+  const parts: Array<{ length: number; isOut: boolean }> = [];
+  const add = (length: number, isOut: boolean): void => void (length > 0 && parts.push({ length, isOut }));
+  let at = from;
+  for (const { at: start, del } of [...places].reverse()) {
+    const [first, end] = [Math.min(Math.max(start, at), to), Math.min(Math.max(start + del, at), to)];
+    add(first - at, true);
+    add(end - first, false);
+    at = end;
+  }
+  add(to - at, true);
+  return parts;
+}
+
+/** A part of a change, and whether another text has it, too. */
+interface Piece extends Layer {
+  isIn: boolean;
+}
 
 /**
- * The changes of `layers` one by one, for the text `common`, and which of the
- * letters that they put into it stand in `theirs`, too.
+ * The changes of `layers`, which were made for the text `common`, cut where
+ * `theirs` has only a part of them: the letters that they put in stand there,
+ * or the ones they took out do not.
  */
 function piecesOf(common: string, layers: Layer[], theirs: string): Piece[] {
-  // Which change each letter of the text is from (0: none of them), and where in it.
-  let owners: Array<readonly [change: number, at: number]> = [{ length: common.length }].flatMap(({ length }) => Array.from({ length }, () => [0, 0] as const));
-  let [here, changes] = [common, 0];
-  for (const { at, del, ins } of flat(layers)) {
-    changes += 1;
-    const change = changes;
-    owners = [...owners.slice(0, at), ...Array.from({ length: ins.length }, (_, k) => [change, k] as const), ...owners.slice(at + del)];
-    here = applySplice(here, { at, del, ins });
+  let runs: Run[] = [{ by: null, at: 0, length: common.length }];
+  const gone = new Map<Splice, Run[]>();
+  const edits = flat(layers);
+  for (const edit of edits) {
+    const end = edit.at + edit.del;
+    gone.set(edit, partsOf(runs, edit.at, end));
+    runs = [...partsOf(runs, 0, edit.at), { by: edit, at: 0, length: edit.ins.length }, ...partsOf(runs, end, Infinity)].filter(({ length }) => length > 0);
   }
-  const isIn = Array.from({ length: changes + 1 }, () => new Set<number>());
-  const lacks = placesBetween(here, theirs);
-  for (const [i, [change, at]] of owners.entries()) if (!lacks.some((place) => place.at <= i && i < place.at + place.del)) isIn[change]?.add(at);
-  const pieces: Piece[] = [];
-  changes = 0;
-  for (const { seen, edits } of layers) {
-    for (const { at, del, ins } of edits) {
-      changes += 1;
-      if (del) pieces.push({ seen, edits: [{ at, del, ins: "" }], isIn: null });
-      for (let from = 0, to = 0; from < ins.length; from = to) {
-        const same = isIn[changes]?.has(from) ?? false;
-        while (to < ins.length && (isIn[changes]?.has(to) ?? false) === same) to += 1;
-        pieces.push({ seen, edits: [{ at: at + from, del: 0, ins: ins.slice(from, to) }], isIn: same });
+  // Of what was typed: which letters stand in theirs.
+  const typed = new Map<Splice, Run[]>();
+  const lacks = placesBetween(apply(common, edits), theirs);
+  let start = 0;
+  for (const { by, at, length } of runs) {
+    let from = at;
+    if (by) {
+      for (const part of outside(lacks, start, start + length)) {
+        if (part.isOut) typed.set(by, [...(typed.get(by) ?? []), { by, at: from, length: part.length }]);
+        from += part.length;
       }
     }
+    start += length;
   }
-  return pieces;
+  const less = placesBetween(common, theirs);
+  return layers.flatMap(({ seen, edits: own }) =>
+    own.flatMap((edit) => {
+      const pieces: Piece[] = [];
+      const piece = (isIn: boolean, at: number, del: number, ins: string): void => void pieces.push({ seen, edits: [{ at, del, ins }], isIn });
+      // What it took out, one stretch after the other.
+      for (const { by, at, length } of gone.get(edit) ?? []) {
+        // (What was typed here before stands in no text now: that much is this page's own.)
+        const parts = by ? [{ length, isOut: true }] : outside(less, at, at + length);
+        for (const part of parts) piece(!part.isOut, edit.at, part.length, "");
+      }
+      // Then what it typed there, the letters that theirs has by themselves.
+      let from = 0;
+      for (const { at, length } of [...(typed.get(edit) ?? []), { at: edit.ins.length, length: 0 }]) {
+        if (at > from) piece(false, edit.at + from, 0, edit.ins.slice(from, at));
+        if (length) piece(true, edit.at + at, 0, edit.ins.slice(at, at + length));
+        from = at + length;
+      }
+      return pieces;
+    }),
+  );
+}
+
+/** More changes than this are taken as what they come to. */
+const MAX_CHANGES = 600;
+
+/** What makes `after` of `before`, in at most `most` pieces. */
+function fewBetween(before: string, after: string, most: number): Splice[] {
+  const splices = splicesBetween(before, after);
+  return splices.length > most ? [spliceBetween(before, after)] : splices;
 }
 
 /** Words of `own` may be in `text` by other names, which came with a file. */
 function inFile(parted: Parted, text: string): Parted {
-  if (!parted.own.length) return parted;
-  const pieces = piecesOf(parted.common, parted.own, text);
-  if (pieces.filter((piece) => piece.isIn === null).length > MAX_PIECES) return parted;
-  const way = (from: string): number => letters(splicesBetween(from, text));
-  const nearer = apart(parted.common, pieces, (piece, common, edits) => {
-    // (Letters that somebody took out there as well: it is so much nearer without them.)
-    return (piece as Piece).isIn ?? way(apply(common, edits)) === way(common) - letters(edits);
-  });
+  const { common } = parted;
+  let { own } = parted;
+  if (flat(own).length > MAX_CHANGES) own = [{ seen: own.flatMap(({ seen }) => seen), edits: fewBetween(common, apply(common, flat(own)), MAX_CHANGES) }];
+  const pieces = piecesOf(common, own, text);
+  if (!pieces.some(({ isIn }) => isIn)) return parted;
+  const nearer = apart(common, pieces, (piece) => (piece as Piece).isIn);
   if (!nearer) return parted;
   // (What came at once goes there at once.)
-  const own: Layer[] = [];
+  const left: Layer[] = [];
   for (const { seen, edits } of nearer.own) {
-    const last = own.at(-1);
+    const last = left.at(-1);
     if (last?.seen === seen) last.edits.push(...edits);
-    else own.push({ seen, edits: [...edits] });
+    else left.push({ seen, edits: [...edits] });
   }
-  return { ...nearer, own };
+  return { ...nearer, own: left };
 }
 
 const sizeOf = ({ back }: Step): number => back.reduce((sum, { ins }) => sum + ins.length, 0);
@@ -390,9 +446,7 @@ export class SharedText {
 
   /** What was typed here and is not on its way yet, one after the other. */
   private unsent(): Splice[] {
-    const [before, now] = [apply(this.server, this.sent ?? []), this.host.read()];
-    const splices = splicesBetween(before, now);
-    return splices.length > MAX_EDITS ? [spliceBetween(before, now)] : splices;
+    return fewBetween(apply(this.server, this.sent ?? []), this.host.read(), MAX_EDITS);
   }
 
   /** What to tell the server now, if anything (it is on its way then). */
@@ -414,10 +468,10 @@ export class SharedText {
     const unsure = this.unsure.flatMap(({ seen }) => seen);
     const { n, server: start } = this;
     if (this.version === null) return { n, base: null, edits, start, ...(this.seen.length || unsure.length ? { has: union(this.seen, unsure) } : {}) };
-    // (Each layer by itself, and the file: the server sees whether another
-    // page brought one of them, by whatever names.)
+    // (The first of each page's too, and the file: the server sees whether
+    // another page brought some of them, by whatever names.)
     const file = this.files.reduce((last, { of }) => Math.max(last, of), 0);
-    return { n, base: this.version, edits, ...(unsure.length ? { has: unsure, ...(file > this.time ? { file } : {}) } : {}) };
+    return { n, base: this.version, edits, ...(unsure.length ? { has: ends(unsure), ...(file > this.time ? { file } : {}) } : {}) };
   }
 
   /**
@@ -558,20 +612,22 @@ export class SharedText {
   whole(version: number, text: string, has: Seen, of = 0): boolean {
     const doubts = this.doubts();
     const names = doubts.reduce((all: Seen, { seen }) => union(all, seen), this.seen);
-    if (text === this.host.read()) {
-      // Just what stands here: the same words, by whatever names.
-      this.arrived();
-      this.step(text, union(this.seen, has));
-      this.version = version;
-      this.away = false;
-      return true;
-    }
     // Later files have what was in the earlier ones.
     const time = Math.max(of, lastOf(has, FILE));
     this.time = time;
     const file = this.files.reduce((last: TextFile | null, one) => (one.of <= time && one.of >= (last?.of ?? 0) ? one : last), null);
     const seen = union(file?.seen ?? [], has);
-    const known = time ? union(seen, [[FILE, time]]) : seen;
+    const known = allOf(has, [...(file?.seen ?? []), [FILE, time]], names);
+    if (text === this.host.read()) {
+      // Just what stands here: the same words, by whatever names. (The server hears those with the next one.)
+      const lacks = missing(names, known);
+      this.arrived();
+      this.step(text, union(this.seen, seen));
+      this.unsure = lacks.length ? [{ seen: lacks, edits: [] }] : [];
+      this.version = version;
+      this.away = false;
+      return true;
+    }
     const parted = this.parted(known, doubts);
     this.sent = null;
     this.version = version;

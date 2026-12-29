@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { covers, missing, union, type Seen } from "../src/shell/together/seen";
+import { allOf, covers, ends, missing, union, type Seen } from "../src/shell/together/seen";
 import { SharedText, applySplice, changesNothing, cross, over, spliceBetween, type Splice, type TextWord } from "../src/shell/together/text";
 
 interface Vector {
@@ -229,6 +229,70 @@ test("whose words a text has, and which of them another one lacks", () => {
   assert.ok(!covers(all, [["a", 4]]) && !covers(all, [["d", 1]]));
   const many = Array.from({ length: 100 }, (_, n) => [`p-${n}`, n + 1] as const);
   assert.deepEqual([union(many, []).length, union([], many)[0]], [48, ["p-52", 53]]);
+  // The first and the last of each page's, who typed last at the end.
+  assert.deepEqual(ends([["a", 4], ["b", 2], ["a", 7], ["a", 5], ["c", 1]]), [["b", 2], ["a", 4], ["a", 7], ["c", 1]]);
+  // A full list leaves out those who typed before all in it: their words are there all the same.
+  const full = many.slice(-48);
+  const mine: Seen = [["p-3", 4], ["p-9", 10], ["p-60", 61], ["p-new", 5]];
+  assert.deepEqual(missing(mine, allOf(full, [], mine)), [["p-new", 5]]);
+  assert.deepEqual(missing(mine, allOf(full.slice(1), [], mine)), [["p-3", 4], ["p-9", 10], ["p-new", 5]], "one that is not full says all");
+  assert.deepEqual(missing(mine, allOf(full, [["p-new", 6]], mine)), [], "nor what was in its file");
+  assert.equal(allOf(full, [["p-file", 7]], mine).length, 51, "and nothing of either is cut");
+});
+
+/** Somebody types `count` words here one after the other, and takes letters out again (`p-a` by name). */
+function typedOn(text: SharedText, start: string, count: number, from = 1): string {
+  let now = start;
+  for (let i = 0; i < count; i += 1) {
+    const word = `word${i} `;
+    const edits = [{ at: now.length, del: 0, ins: `${word}wrng ` }, { at: now.length + word.length, del: 5, ins: "" }, { at: i, del: 1, ins: "" }];
+    now = edits.reduce(applySplice, now);
+    assert.ok(text.heard(i + 1, edits, i ? undefined : start, ["p-a", from + i], []));
+  }
+  return now;
+}
+
+test("a passage with many letters taken out that came with a file is there once", () => {
+  const start = "x".repeat(400);
+  const page = new Page(start);
+  const text = page.open(start);
+  text.saved(5);
+  const passage = typedOn(text, start, 90);
+  assert.equal(page.field, passage);
+  page.field += "mine";
+  text.lost();
+  // Meanwhile the file was saved with all of that, and somebody who only knows the file types in it.
+  assert.ok(text.whole(3, `new ${passage}`, [["p-c", 2]], 9));
+  assert.equal(page.field, `new ${passage}mine`);
+  const word = text.next();
+  assert.deepEqual(word?.edits, [{ at: passage.length + 4, del: 0, ins: "mine" }]);
+  assert.deepEqual(word?.has, [["p-a", 1], ["p-a", 90]], "and the server hears whose words it has");
+});
+
+test("a device comes back to a large document in little time", () => {
+  const start = Array.from({ length: 30_000 }, (_, i) => `line ${i} of a long document\n`).join("");
+  const page = new Page(start);
+  const text = page.open(start);
+  text.saved(5);
+  const passage = typedOn(text, start, 300);
+  text.lost();
+  const began = performance.now();
+  assert.ok(text.whole(3, `new ${passage}`, [["p-c", 2]], 9));
+  assert.ok(performance.now() - began < 2_500, `${performance.now() - began} ms`);
+  assert.equal(page.field, `new ${passage}`);
+});
+
+test("after many pages a returning one asks once, and brings back nothing that was taken out", () => {
+  const page = new Page("start");
+  const text = page.open("start", 1);
+  const has: Seen = Array.from({ length: 49 }, (_, i) => [`p-${i}`, i + 1] as const);
+  for (const [i, by] of has.entries()) assert.ok(text.heard(i + 2, [{ at: 0, del: i ? 1 : 0, ins: "abc"[i % 3] as string }], undefined, by, []));
+  text.lost();
+  // The first of them is not in the server's list any more; somebody took a letter out since.
+  assert.ok(text.whole(60, "start", has.slice(1)));
+  assert.equal(page.field, "start");
+  page.field = "start!";
+  assert.deepEqual(text.next(), { n: 1, base: 60, edits: [{ at: 5, del: 0, ins: "!" }] });
 });
 
 test("a text that began again on a page that had heard less takes nothing away", () => {
@@ -243,7 +307,7 @@ test("a text that began again on a page that had heard less takes nothing away",
   assert.ok(text.whole(2, "> abc", [["b", 2], ["c", 7]]));
   assert.equal(page.field, "> abcdef, more");
   // What the server's text lacks goes there, and says whose it is.
-  assert.deepEqual(text.next(), { n: 1, base: 2, edits: [{ at: 5, del: 0, ins: "def, more" }], has: [["b", 3], ["b", 4], ["b", 5]] });
+  assert.deepEqual(text.next(), { n: 1, base: 2, edits: [{ at: 5, del: 0, ins: "def, more" }], has: [["b", 3], ["b", 5]] });
   assert.ok(text.taken(3, []));
   assert.deepEqual([text.origin?.all, text.origin?.seen], [true, [["c", 7], ["b", 5], ["me", 1]]]);
   assert.equal(text.next(), null);

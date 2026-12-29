@@ -260,7 +260,8 @@ impl SharedText {
         self.version += 1;
         self.logged += spans.len();
         self.log.push_back((self.version, by, spans));
-        while self.logged > MAX_LOG {
+        // (Also many that change nothing.)
+        while self.logged.max(self.log.len()) > MAX_LOG {
             let Some((_, _, gone)) = self.log.pop_front() else {
                 break;
             };
@@ -364,6 +365,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn words_that_change_nothing_do_not_pile_up() {
+        let mut shared = SharedText::new("abc").unwrap();
+        for version in 0..MAX_LOG as u64 * 3 {
+            shared.edit(1, version, Vec::new()).unwrap();
+        }
+        assert_eq!((shared.log.len(), shared.logged), (MAX_LOG, 0));
     }
 
     /// Many splices over many, as nobody types them: in no time all the same.
