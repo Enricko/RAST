@@ -911,6 +911,83 @@ async fn tls_reverse_proxy_client_ip_is_trusted_only_from_proxy() {
     );
 }
 
+/// The log's kinds, problems, the next piece of the list, searches with
+/// letters `LIKE` knows, and an export a spreadsheet runs nothing from.
+#[tokio::test]
+async fn activity_log_filters_and_export() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let entry = |action: &str, result: &str, path: &str, detail: &str| {
+        let mut log = rast::audit::AuditLog::new(action).path(path).detail(detail);
+        log.result = result.into();
+        log
+    };
+    for log in [
+        entry("file.upload", "success", "/a_b.txt", "first"),
+        entry("file.upload", "success", "/axb.txt", "second"),
+        entry("share.create", "denied", "/shared/x", "100% sure"),
+        entry("filet.cut", "success", "", "not a file"),
+        entry("db.backup", "done", "", ""),
+        entry("file.delete", "failure", "/c.txt", "=1+1"),
+    ] {
+        rast::audit::record(&server.state.db, log).await;
+    }
+    let get = |query: &str| {
+        let path = format!("/api/logs?{query}");
+        let (server, headers) = (&server, admin.headers());
+        async move {
+            let (status, _, body) = server.request("GET", &path, None, headers).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            body
+        }
+    };
+    let actions = |body: &Value| -> Vec<String> {
+        let items = body["items"].as_array().expect("items");
+        let action = |item: &Value| item["action"].as_str().unwrap_or_default().to_string();
+        items.iter().map(action).collect()
+    };
+    let files = get("prefix=file.,share.").await;
+    assert_eq!(
+        actions(&files),
+        ["file.delete", "share.create", "file.upload", "file.upload"]
+    );
+    assert_eq!(files["total"], 4);
+    // What cannot begin an action asks for nothing, not for everything.
+    assert_eq!(get("prefix=%25").await["total"], 0);
+    assert_eq!(
+        actions(&get("prefix=file.,share.,db.&result=problem").await),
+        ["file.delete", "share.create"]
+    );
+    let seen = &files["items"][1];
+    let after = format!("{}:{}", seen["createdAt"], seen["id"]);
+    let next = get(&format!("prefix=file.,share.&before={after}")).await;
+    assert_eq!(actions(&next), ["file.upload", "file.upload"]);
+    let (status, _, _) = server
+        .request("GET", "/api/logs?before=yesterday", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // `_` and `%` are letters like any other.
+    assert_eq!(get("q=a_b").await["total"], 1);
+    assert_eq!(get("q=100%25").await["total"], 1);
+
+    let (status, _, csv) = server
+        .request("GET", "/api/logs/export?prefix=file.", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let csv = csv.as_str().expect("text");
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next(),
+        Some("time,timestamp,user,action,object_type,object_path,result,detail,ip")
+    );
+    let first = lines.next().expect("a row");
+    assert!(first.starts_with("20") && first.contains("T"), "{first}");
+    assert!(first.contains(",file.delete,") && first.contains(",'=1+1,"), "{first}");
+}
+
 #[allow(dead_code)]
 fn assert_send_sync<T: Send + Sync>() {}
 

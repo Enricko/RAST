@@ -928,9 +928,9 @@ installable). Manifest format: [`rast-package.schema.json`](rast-package.schema.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/logs?page&perPage&actor&action&result&from&to&q` | admin sees all, users see their own |
+| GET | `/api/logs?page&perPage&actor&action&prefix&result&from&to&q&before` | admin sees all, users see their own. `prefix`: beginnings of actions, comma-separated (`file.,share.`); `result=problem`: everything that did not work out; `before=<createdAt>:<id>`: only entries older than that one (the next piece of a list that grows at the top) |
 | GET | `/api/logs/actions` | filter options |
-| GET | `/api/logs/export` | CSV download |
+| GET | `/api/logs/export` | CSV download, with the same filters |
 
 ## Jobs
 

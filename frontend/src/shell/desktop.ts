@@ -2273,6 +2273,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     wm,
     visibleApps,
     openApp: (appId, params) => openApp(appId, params),
+    isAdmin: () => store.isAdmin(),
     actions: {
       showDesktop: () => toggleShowDesktop(),
       openTaskView: () => switcher.toggleTaskView(true),

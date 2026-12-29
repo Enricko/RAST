@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::query::Query as SqlQuery;
 use sqlx::{sqlite::SqliteArguments, Row, Sqlite};
 
-use crate::{auth::AuthUser, error::AppResult, state::AppState};
+use crate::{
+    auth::AuthUser,
+    error::{AppError, AppResult},
+    state::AppState,
+};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -27,7 +31,14 @@ pub struct LogQuery {
     pub per_page: Option<i64>,
     pub actor: Option<String>,
     pub action: Option<String>,
+    /// `success`, `failure`, `denied`, or `problem`: everything that did not
+    /// work out.
     pub result: Option<String>,
+    /// Beginnings of actions, comma-separated: `file.,share.`.
+    pub prefix: Option<String>,
+    /// Only entries older than this one (`<createdAt>:<id>`): the next piece
+    /// of a list that grows at the top while someone reads it.
+    pub before: Option<String>,
     #[serde(rename = "from")]
     pub from_ts: Option<i64>,
     #[serde(rename = "to")]
@@ -62,6 +73,66 @@ pub struct LogPage {
     pub total: i64,
 }
 
+/// Most beginnings of actions in one request.
+const MAX_PREFIXES: usize = 24;
+
+/// What packages and RAST call an entry that went well.
+const WENT_WELL: &str = "'success', 'ok', 'done', ''";
+
+/// The entry a piece of the list goes on after.
+fn before(q: &LogQuery) -> AppResult<Option<(i64, i64)>> {
+    let Some(text) = q.before.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    text.split_once(':')
+        .and_then(|(at, id)| Some((at.parse().ok()?, id.parse().ok()?)))
+        .map(Some)
+        .ok_or_else(|| AppError::BadRequest("before must be <createdAt>:<id>".into()))
+}
+
+/// The asked-for beginnings of actions; anything an action cannot begin with
+/// is left out.
+fn prefixes(q: &LogQuery) -> Vec<&str> {
+    q.prefix
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|prefix| {
+            !prefix.is_empty()
+                && prefix.len() <= 64
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        })
+        .take(MAX_PREFIXES)
+        .collect()
+}
+
+/// The first text after everything that begins with `prefix` (its last
+/// letter, one further: prefixes are ASCII).
+fn after(prefix: &str) -> String {
+    let mut bytes = prefix.as_bytes().to_vec();
+    if let Some(last) = bytes.last_mut() {
+        *last += 1;
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// `text` as it stands anywhere in a column, for `LIKE ? ESCAPE '\'`.
+fn containing(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
 /// Build the dynamic WHERE clause. Only static fragments are interpolated;
 /// every user value is bound as a parameter.
 fn where_clause(user: &AuthUser, q: &LogQuery) -> String {
@@ -70,16 +141,31 @@ fn where_clause(user: &AuthUser, q: &LogQuery) -> String {
         clauses.push("user_id = ?".to_string());
     }
     if q.actor.as_deref().is_some_and(|a| !a.trim().is_empty()) {
-        clauses.push("username LIKE ?".to_string());
+        clauses.push("username LIKE ? ESCAPE '\\'".to_string());
     }
     if q.action.as_deref().is_some_and(|a| !a.trim().is_empty()) {
         clauses.push("action = ?".to_string());
     }
-    if q.result.as_deref().is_some_and(|r| !r.trim().is_empty()) {
-        clauses.push("result = ?".to_string());
+    let prefixes = prefixes(q).len();
+    if prefixes > 0 {
+        // A range, so that the index on `action` serves it.
+        let one = "(action >= ? AND action < ?)";
+        clauses.push(format!("({})", vec![one; prefixes].join(" OR ")));
+    } else if q.prefix.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        clauses.push("0".to_string());
+    }
+    match q.result.as_deref().map(str::trim) {
+        Some("problem") => clauses.push(format!("result NOT IN ({WENT_WELL})")),
+        Some(result) if !result.is_empty() => clauses.push("result = ?".to_string()),
+        _ => {}
     }
     if q.q.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        clauses.push("(object_path LIKE ? OR detail LIKE ?)".to_string());
+        clauses.push(
+            "(object_path LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')".to_string(),
+        );
+    }
+    if matches!(before(q), Ok(Some(_))) {
+        clauses.push("(created_at < ? OR (created_at = ? AND id < ?))".to_string());
     }
     if q.from_ts.is_some() {
         clauses.push("created_at >= ?".to_string());
@@ -105,17 +191,25 @@ fn bind_filters<'q>(
         query = query.bind(uid);
     }
     if let Some(actor) = q.actor.as_deref().filter(|a| !a.trim().is_empty()) {
-        query = query.bind(format!("%{}%", actor.trim()));
+        query = query.bind(containing(actor.trim()));
     }
     if let Some(action) = q.action.as_deref().filter(|a| !a.trim().is_empty()) {
         query = query.bind(action.trim().to_string());
     }
-    if let Some(result) = q.result.as_deref().filter(|r| !r.trim().is_empty()) {
-        query = query.bind(result.trim().to_string());
+    for prefix in prefixes(q) {
+        query = query.bind(prefix.to_string()).bind(after(prefix));
+    }
+    if let Some(result) = q.result.as_deref().map(str::trim) {
+        if !result.is_empty() && result != "problem" {
+            query = query.bind(result.to_string());
+        }
     }
     if let Some(search) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
-        let like = format!("%{}%", search.trim());
+        let like = containing(search.trim());
         query = query.bind(like.clone()).bind(like);
+    }
+    if let Ok(Some((at, id))) = before(q) {
+        query = query.bind(at).bind(at).bind(id);
     }
     if let Some(from) = q.from_ts {
         query = query.bind(from);
@@ -132,6 +226,7 @@ pub async fn list_logs(
     user: AuthUser,
     Query(q): Query<LogQuery>,
 ) -> AppResult<Json<LogPage>> {
+    before(&q)?;
     let page = q.page.unwrap_or(1).max(1);
     let per_page = q.per_page.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1) * per_page;
@@ -211,10 +306,12 @@ pub async fn export_logs(
     let rows = bind_filters(sqlx::query(sqlx::AssertSqlSafe(sql)), &user, &q)
         .fetch_all(&state.db)
         .await?;
-    let mut out = String::from("timestamp,user,action,object_type,object_path,result,detail,ip\n");
+    let mut out =
+        String::from("time,timestamp,user,action,object_type,object_path,result,detail,ip\n");
     for r in rows {
         let ts: i64 = r.get("created_at");
         let fields = [
+            readable_time(ts),
             ts.to_string(),
             r.get::<String, _>("username"),
             r.get::<String, _>("action"),
@@ -248,10 +345,26 @@ pub async fn export_logs(
     Ok(response)
 }
 
+/// `2026-12-29T04:14:07Z`, for people and spreadsheets.
+fn readable_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
+/// One CSV field. Names in the log come from anybody (a sign-in with any user
+/// name is written down), and a spreadsheet runs a field that begins like a
+/// formula: those get an apostrophe, which spreadsheets do not show.
 fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    let formula = field.starts_with(['=', '+', '-', '@', '\t', '\r']) && field.len() > 1;
+    let field = if formula {
+        format!("'{field}")
     } else {
         field.to_string()
+    };
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field
     }
 }

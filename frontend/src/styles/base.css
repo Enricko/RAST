@@ -1811,10 +1811,6 @@ pre.code {
   background: var(--ok);
 }
 
-.input-date {
-  width: 142px;
-}
-
 .select-sm {
   height: 28px;
   font-size: 12px;
@@ -2246,10 +2242,6 @@ pre.code {
   width: 100%;
 }
 
-.empty-state.logs-empty {
-  padding: 40px 16px;
-}
-
 .saved-note {
   color: var(--ok);
   min-height: 18px;
@@ -2309,20 +2301,8 @@ pre.code {
 /* ------------------------------------------------------------ misc widgets */
 
 .search-wrap,
-.logs-search {
-  position: relative;
-  display: flex;
-  align-items: center;
-  flex: 1;
-  min-width: 180px;
-  max-width: 360px;
-}
 
 .search-wrap .input,
-.logs-search .input {
-  padding-left: 32px;
-  width: 100%;
-}
 
 .search-icon {
   position: absolute;
@@ -3465,99 +3445,6 @@ button.cp-crumb:focus-visible {
   min-height: 0;
 }
 
-.logs-filters {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-  background: rgba(255, 255, 255, 0.015);
-  flex: 0 0 auto;
-}
-
-.logs-filters .select {
-  width: auto;
-  min-width: 120px;
-}
-
-.date-range {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.date-label {
-  white-space: nowrap;
-}
-
-.logs-actions-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-  flex: 0 0 auto;
-}
-
-.logs-count {
-  white-space: nowrap;
-}
-
-.logs-refreshed {
-  white-space: nowrap;
-}
-
-.logs-table-wrap {
-  flex: 1;
-  min-height: 0;
-}
-
-.logs-table .log-row {
-  cursor: pointer;
-}
-
-.logs-table .log-row:hover {
-  background: rgba(120, 160, 230, 0.07);
-}
-
-.logs-table .log-row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-  background: var(--accent-soft);
-}
-
-.logs-table th.col-time {
-  width: 138px;
-}
-
-.logs-table td.col-time {
-  white-space: nowrap;
-}
-
-.log-action {
-  font-size: 12.5px;
-}
-
-.log-object {
-  display: inline-block;
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  vertical-align: bottom;
-}
-
-.log-object-type {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--surface-3);
-}
-
 .col-object {
   max-width: 300px;
 }
@@ -3567,30 +3454,6 @@ button.cp-crumb:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.logs-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 12px;
-  border-top: 1px solid var(--border);
-  flex: 0 0 auto;
-}
-
-.logs-error {
-  padding: 10px 12px 0;
-}
-
-.log-detail dd {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.log-detail-actions {
-  margin-top: 12px;
 }
 
 /* --------------------------------------------------- responsive admin apps */
@@ -3620,29 +3483,6 @@ button.cp-crumb:focus-visible {
 
   .form-grid-2 {
     grid-template-columns: 1fr;
-  }
-
-  .logs-filters {
-    padding: 8px;
-  }
-
-  .logs-filters .select,
-  .logs-filters .search-wrap,
-  .logs-search {
-    max-width: none;
-    flex: 1 1 100%;
-  }
-
-  .logs-filters .input-date {
-    flex: 1;
-  }
-
-  .date-range {
-    width: 100%;
-  }
-
-  .date-range .input-date {
-    flex: 1;
   }
 
   .session-row {
@@ -3681,13 +3521,6 @@ button.cp-crumb:focus-visible {
     font-size: 20px;
   }
 
-  .logs-actions-bar {
-    gap: 8px;
-  }
-
-  .logs-refreshed {
-    display: none;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3833,57 +3666,6 @@ button.cp-crumb:focus-visible {
 }
 
 /* Activity Logs live indicator */
-.logs-live-row {
-  display: flex;
-  justify-content: center;
-  padding: 6px 12px 0;
-  flex: 0 0 auto;
-}
-
-.logs-live-row[hidden] {
-  display: none;
-}
-
-.logs-new-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 28px;
-  padding: 0 14px;
-  border-radius: 999px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  font-size: var(--font-size-xs, 11.5px);
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: var(--shadow-sm);
-}
-
-.logs-new-indicator:hover {
-  background: var(--selection-strong, var(--accent-soft));
-}
-
-.logs-new-indicator:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-.logs-new-indicator[hidden] {
-  display: none;
-}
-
-.logs-new-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.logs-refreshed {
-  font-variant-numeric: tabular-nums;
-}
 
 @container win (max-width: 700px) {
   /* Stays sticky: Save/Apply must remain reachable in short dialogs too. */
@@ -3891,15 +3673,9 @@ button.cp-crumb:focus-visible {
     padding: 8px 10px;
   }
 
-  .logs-live-row {
-    padding: 4px 8px 0;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .logs-new-dot {
-    box-shadow: none;
-  }
 }
 
 /* ==========================================================================
