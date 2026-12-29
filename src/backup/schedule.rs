@@ -210,8 +210,8 @@ async fn tick(
     let schedules = list(pool).await?;
     let now = db::now_ms();
 
-    // Always enforce age-based retention (e.g. 3 days, max 7 days) so old
-    // backups are purged automatically even when scheduled runs are disabled.
+    // The schedule's own backups go when they are old (3 days, say, 7 at
+    // most), even when it is switched off by now.
     if let Some(primary) = schedules.first() {
         let removed = backup::prune_retention_policy(
             cfg,
@@ -272,7 +272,7 @@ async fn tick(
         let retention = schedule.retention_count;
         let retention_days = schedule.retention_days;
         let events = events.clone();
-        let note = format!("scheduled {} backup", schedule.frequency);
+        let note = backup::scheduled_note(&schedule.frequency);
         let spec = JobSpec::new("backup.scheduled", move |ctx| async move {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, u64, String)>(64);
             let progress_ctx = ctx.clone();

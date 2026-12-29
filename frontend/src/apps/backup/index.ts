@@ -10,12 +10,11 @@ import {
   formatBytes,
   formatDate,
   formatDateTime,
-  formatDuration,
-  relativeTime,
 } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import type { Backup, BackupRemoteConfig, BackupSchedule, Permissions } from "../../core/types";
-import { confirmDialog, errorMessage, modal } from "../../core/ui";
+import { confirmDialog, contextMenu, errorMessage, modal, type ContextMenuEntry } from "../../core/ui";
+import { health, madeText, remoteText, scheduleText, scopeNames, type BackupSummary } from "./model";
 import { AppLifecycle, isAbortError } from "../../components/lifecycle";
 import { watchJob, jobProgressFraction, jobProgressLabel } from "../../components/jobs";
 import { Pager } from "../../components/pager";
@@ -35,11 +34,14 @@ interface BackupListResponse {
   total?: number;
   page?: number;
   perPage?: number;
+  summary?: BackupSummary;
 }
 
 /** Read-only viewers receive metadata only (docs/AUDIT-NOTES.md F1). */
 interface BackupRow extends Backup {
   downloadable?: boolean;
+  /** Made by the schedule, which removes it again in time. */
+  scheduled?: boolean;
 }
 
 interface CreateBackupResponse {
@@ -165,9 +167,7 @@ class BackupCenterApp {
   private readonly scheduleHost: HTMLElement;
   private readonly listHost: HTMLElement;
   private readonly createButton: HTMLButtonElement;
-  private readonly scheduleButton: HTMLButtonElement;
   private readonly testRestoreButton: HTMLButtonElement;
-  private readonly remoteButton: HTMLButtonElement;
   private readonly pager: Pager;
   private readonly contentEl: HTMLElement;
   private readonly jobStatusHost: HTMLElement;
@@ -179,6 +179,7 @@ class BackupCenterApp {
 
   private backups: BackupRow[] = [];
   private total = 0;
+  private summary: BackupSummary = { totalBytes: 0, newest: null, failure: null };
   private page = 1;
   private perPage = 25;
   private loading = true;
@@ -214,8 +215,6 @@ class BackupCenterApp {
 
     this.createButton = h("button", { class: "btn btn-primary btn-sm", type: "button" }, iconSvg("plus", 14), document.createTextNode("Create backup"));
     this.createButton.addEventListener("click", () => void this.openCreateDialog());
-    this.scheduleButton = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, iconSvg("clock", 14), document.createTextNode("Schedule"));
-    this.scheduleButton.addEventListener("click", () => void this.openScheduleEditor());
     this.testRestoreButton = h(
       "button",
       { class: "btn btn-ghost btn-sm", type: "button", title: "Simulate restoring a backup into an isolated sandbox without touching live data" },
@@ -223,19 +222,10 @@ class BackupCenterApp {
       document.createTextNode("Test restore"),
     );
     this.testRestoreButton.addEventListener("click", () => void this.openTestRestorePicker());
-    this.remoteButton = h(
-      "button",
-      { class: "btn btn-ghost btn-sm", type: "button", title: "Configure off-site backup storage (Cloudflare R2, AWS S3, Backblaze B2, MinIO)" },
-      iconSvg("upload", 14),
-      document.createTextNode("Off-site S3 / R2"),
-    );
-    this.remoteButton.addEventListener("click", () => void this.openRemoteEditor());
     const toolbar = h(
       "div",
       { class: "app-toolbar", role: "toolbar", ariaLabel: "Backup actions" },
       this.createButton,
-      this.scheduleButton,
-      this.remoteButton,
       this.testRestoreButton,
       h("div", { class: "app-toolbar-spacer" }),
       this.liveIndicator.el,
@@ -359,9 +349,7 @@ class BackupCenterApp {
       ),
     );
     this.createButton.classList.add("hidden");
-    this.scheduleButton.classList.add("hidden");
     this.testRestoreButton.classList.add("hidden");
-    this.remoteButton.classList.add("hidden");
     this.notice.show("Your access to Backup Center was changed.", { kind: "warning" });
     this.ctx.toast.warning("Your access to Backup Center was changed.");
   }
@@ -382,7 +370,6 @@ class BackupCenterApp {
     this.lc.add(
       this.realtime.on("backup.done", () => {
         if (this.disposed) return;
-        this.ctx.toast.success("A backup finished");
         this.jobStatus = null;
         this.renderJobStatus();
         this.syncList.run();
@@ -422,11 +409,7 @@ class BackupCenterApp {
     }
     this.jobStatus = null;
     this.renderJobStatus();
-    if (kind === "job.failed") {
-      this.ctx.toast.error(`Backup failed: ${data.error ?? "unknown error"}`);
-    } else if (kind === "job.done") {
-      this.ctx.toast.success("Backup finished");
-    }
+    // The Notification Center says how it went; the list shows it here.
     this.syncList.run();
     this.syncSchedule.run();
   }
@@ -508,6 +491,7 @@ class BackupCenterApp {
       const items = Array.isArray(payload?.items) ? payload.items : [];
       this.backups = items as BackupRow[];
       this.total = typeof payload?.total === "number" ? payload.total : items.length;
+      if (payload?.summary) this.summary = payload.summary;
       this.page = typeof payload?.page === "number" ? payload.page : this.page;
       this.listError = null;
       this.unavailable = null;
@@ -554,13 +538,9 @@ class BackupCenterApp {
     this.renderSchedule();
     this.renderList();
     this.createButton.classList.toggle("hidden", this.readOnly);
-    this.scheduleButton.classList.toggle("hidden", this.readOnly);
     this.testRestoreButton.classList.toggle("hidden", this.readOnly);
-    this.remoteButton.classList.toggle("hidden", this.readOnly);
     this.createButton.disabled = this.unavailable !== null;
     this.createButton.title = this.unavailable !== null ? "Backup creation is not available on this server yet" : "";
-    this.scheduleButton.disabled = this.unavailable !== null;
-    this.remoteButton.disabled = this.unavailable !== null;
     this.testRestoreButton.disabled = this.unavailable !== null || !this.backups.some((b) => b.status === "done");
     if (this.contentEl) this.contentEl.scrollTop = scrollTop;
   }
@@ -601,114 +581,72 @@ class BackupCenterApp {
     }
   }
 
+  /** Whether the server is backed up, how it goes on by itself, and where the copies are. */
   private renderSchedule(): void {
     clear(this.scheduleHost);
-    const card = h("div", { class: "backup-schedule-card" });
-    const head = h(
-      "div",
-      { class: "backup-schedule-head" },
-      h("h3", { class: "backup-section-title" }, "Backup schedule"),
-      this.schedule
-        ? h("span", { class: `badge ${this.schedule.enabled ? "ok" : ""}` }, this.schedule.enabled ? "enabled" : "disabled")
-        : null,
-    );
-    card.appendChild(head);
-
-    if (this.scheduleError) {
-      card.appendChild(
+    if (this.scheduleError || !this.schedule) {
+      if (this.scheduleError && !isUnavailableError(this.scheduleError)) {
+        this.scheduleHost.appendChild(banner("error", "The schedule could not be loaded", errorMessage(this.scheduleError)));
+      }
+      return;
+    }
+    const schedule = this.schedule;
+    if (!this.loading && !this.listError) {
+      const state = health(schedule, this.summary);
+      const action = h("button", { class: "btn btn-primary btn-sm", type: "button" }, state.action === "enable" ? "Turn on" : "Back up now");
+      action.addEventListener("click", () => (state.action === "enable" ? void this.enableSchedule(action) : void this.openCreateDialog()));
+      this.scheduleHost.appendChild(
         h(
           "div",
-          { class: "small muted" },
-          isUnavailableError(this.scheduleError)
-            ? `Schedule unavailable: ${unavailableReason(this.scheduleError)}`
-            : `Could not load the schedule: ${errorMessage(this.scheduleError)}`,
-        ),
-      );
-    } else if (!this.schedule) {
-      card.appendChild(h("div", { class: "small muted" }, "Loading schedule…"));
-    } else {
-      const schedule = this.schedule;
-      const kv = h("dl", { class: "kv backup-schedule-kv" });
-      kv.append(
-        h("dt", {}, "Frequency"),
-        h("dd", {}, frequencyLabel(schedule.frequency)),
-        h("dt", {}, "Time"),
-        h("dd", {}, schedule.frequency === "hourly" ? "Every hour" : timeLabel(schedule.timeOfDay)),
-      );
-      if (schedule.frequency === "weekly") {
-        kv.append(h("dt", {}, "Weekday"), h("dd", {}, weekDayLabel(schedule.weekday)));
-      }
-      const days = Math.min(MAX_FREE_RETENTION_DAYS, Math.max(1, schedule.retentionDays ?? MAX_FREE_RETENTION_DAYS));
-      kv.append(
-        h("dt", {}, "Auto-delete after"),
-        h(
-          "dd",
-          {},
-          h("span", {}, `${days} day${days === 1 ? "" : "s"} `),
-          h("span", { class: "small muted" }, `(max ${schedule.retentionCount} archive${schedule.retentionCount === 1 ? "" : "s"})`),
-        ),
-        h("dt", {}, "Scopes"),
-        h("dd", { class: "backup-scope-list" }, ...scopeBadges(schedule.scopes)),
-      );
-      if (!this.readOnly) {
-        const r = this.remote;
-        let remoteSummary: HTMLElement;
-        if (r && r.enabled && r.bucket) {
-          const flags = [r.autoUpload ? "auto-upload" : "manual upload", r.pruneRemote ? "auto-prune" : "keep remote"].join(" · ");
-          const last = r.lastError
-            ? ` · last error: ${r.lastError}`
-            : r.lastUploadAt
-              ? ` · last upload ${relativeTime(r.lastUploadAt)}`
-              : "";
-          remoteSummary = h(
-            "dd",
-            {},
-            h("span", { class: `badge ${r.lastError ? "warn" : "ok"}` }, `${r.provider.toUpperCase()} active`),
-            document.createTextNode(` s3://${r.bucket}${r.prefix ? `/${r.prefix}` : ""} `),
-            h("span", { class: "small muted" }, `(${flags}${last})`),
-          );
-        } else {
-          remoteSummary = h(
-            "dd",
-            { class: "small muted" },
-            "Not configured (local disk only — configure S3 / Cloudflare R2 for anti-wipe protection)",
-          );
-        }
-        kv.append(h("dt", {}, "Off-site S3 / R2"), remoteSummary);
-      }
-      kv.append(
-        h("dt", {}, "Last run"),
-        h("dd", {}, schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)} (${relativeTime(schedule.lastRunAt)})` : "never"),
-        h("dt", {}, "Next run"),
-        h(
-          "dd",
-          {},
-          schedule.enabled
-            ? schedule.nextRunAt > 0
-              ? `${formatDateTime(schedule.nextRunAt)} (${relativeFuture(schedule.nextRunAt)})`
-              : "not scheduled yet"
-            : "schedule disabled",
-        ),
-      );
-      card.appendChild(kv);
-      card.appendChild(
-        h(
-          "div",
-          { class: "backup-retention-note small muted" },
-          `Retention keeps the ${schedule.retentionCount} newest scheduled archives and prunes older ones automatically. Manual backups created with “Create backup” are not removed by retention.`,
+          { class: `backup-health is-${state.tone}`, role: "status" },
+          h("span", { class: "backup-health-icon" }, iconSvg(state.tone === "ok" ? "check" : "warning", 20)),
+          h("div", { class: "backup-health-text" }, h("strong", {}, state.title), h("span", {}, state.text)),
+          state.action && !this.readOnly ? action : null,
         ),
       );
     }
+    const row = (icon: string, title: string, text: string, tone: string, label: string, onClick: () => void): HTMLElement => {
+      const button = h("button", { class: "btn btn-ghost btn-sm", type: "button", ariaLabel: `${label}: ${title}` }, label);
+      button.addEventListener("click", onClick);
+      return h(
+        "div",
+        { class: "backup-fact" },
+        h("span", { class: "backup-fact-icon" }, iconSvg(icon, 17)),
+        h("div", { class: "backup-fact-text" }, h("strong", {}, title), h("span", { class: tone ? `is-${tone}` : "" }, text)),
+        this.readOnly ? null : button,
+      );
+    };
+    const rows = [
+      row("clock", "Automatic backups", schedule.enabled ? `${scheduleText(schedule)}: ${scopeNames(schedule.scopes)}` : "Off", "", schedule.enabled ? "Change" : "Set up", () => void this.openScheduleEditor()),
+    ];
+    if (!this.readOnly) {
+      const copies = remoteText(this.remote);
+      rows.push(row("upload", "Copies elsewhere", copies.text, copies.tone, this.remote?.enabled ? "Change" : "Set up", () => void this.openRemoteEditor()));
+    }
+    this.scheduleHost.appendChild(h("div", { class: "backup-facts" }, ...rows));
+  }
 
-    const actions = h("div", { class: "backup-schedule-actions" });
-    const edit = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Edit schedule");
-    edit.addEventListener("click", () => void this.openScheduleEditor());
-    const explain = h("button", { class: "btn btn-subtle btn-sm", type: "button" }, "How retention works");
-    explain.addEventListener("click", () => this.openRetentionHelp());
-    if (!this.readOnly) actions.append(edit);
-    actions.append(explain);
-    card.appendChild(actions);
-    this.scheduleHost.appendChild(card);
+  /** The schedule as it is set (every day at 03:00 at first), switched on. */
+  private async enableSchedule(button: HTMLButtonElement): Promise<void> {
+    const schedule = this.schedule;
+    if (!schedule) return;
+    button.disabled = true;
+    try {
+      await this.ctx.api.put("/api/backups/schedule", {
+        enabled: true,
+        frequency: schedule.frequency,
+        timeOfDay: normalizeTime(schedule.timeOfDay),
+        weekday: schedule.weekday,
+        retentionDays: schedule.retentionDays ?? MAX_FREE_RETENTION_DAYS,
+        retentionCount: schedule.retentionCount,
+        scopes: schedule.scopes,
+      });
+      await this.loadSchedule();
+      if (this.schedule) this.ctx.toast.success(scheduleText(this.schedule), { title: "Automatic backups are on" });
+    } catch (error) {
+      button.disabled = false;
+      this.ctx.toast.error(`Automatic backups could not be turned on: ${errorMessage(error)}`);
+    }
   }
 
   private renderList(): void {
@@ -717,8 +655,8 @@ class BackupCenterApp {
     const head = h(
       "div",
       { class: "backup-list-head" },
-      h("h3", { class: "backup-section-title" }, "Archives"),
-      h("span", { class: "small muted" }, `${this.total.toLocaleString()} archive(s)`),
+      h("h3", { class: "backup-section-title" }, "Backups"),
+      h("span", { class: "small muted" }, this.total ? `${this.total.toLocaleString()} · ${formatBytes(this.summary.totalBytes)}` : ""),
     );
     this.listHost.appendChild(head);
 
@@ -748,111 +686,68 @@ class BackupCenterApp {
       this.listHost.appendChild(
         emptyBlock(
           "No backups yet",
-          "Create a manual archive now, or configure the schedule to protect the database and configuration automatically.",
+          "Make one now, or turn on automatic backups above.",
           create,
         ),
       );
       return;
     }
 
-    const tableHead = h(
-      "tr",
-      {},
-      h("th", {}, "Archive"),
-      h("th", { class: "backup-col-created" }, "Created"),
-      h("th", { class: "num backup-col-size" }, "Size"),
-      h("th", { class: "backup-col-scope" }, "Scope"),
-      h("th", {}, "Status"),
-      h("th", { class: "backup-col-actions" }, "Actions"),
-    );
-    const body = h("tbody");
-    for (const backup of this.backups) body.appendChild(this.renderRow(backup));
-    this.listHost.appendChild(
-      h("div", { class: "table-wrap backup-table-wrap" }, h("table", { class: "table backup-table" }, h("thead", {}, tableHead), body)),
-    );
-    this.listHost.appendChild(h("div", { class: "backup-footer" }, h("div", { class: "small muted" }), this.pager.el));
+    this.listHost.appendChild(h("ul", { class: "backup-rows" }, ...this.backups.map((backup) => this.renderRow(backup))));
+    if (this.total > this.perPage || this.page > 1) this.listHost.appendChild(h("div", { class: "backup-footer" }, this.pager.el));
   }
 
-  private renderRow(backup: BackupRow): HTMLTableRowElement {
+  private renderRow(backup: BackupRow): HTMLElement {
     const restricted = this.readOnly || backup.downloadable === false;
-    const displayName = restricted ? `Backup ${backup.id.slice(0, 8)}` : backup.fileName || backup.id;
-    const name = h("div", { class: "backup-file-cell" }, h("div", { class: "backup-file-name" }, displayName));
-    if (restricted) {
-      name.appendChild(
-        h("div", { class: "small muted" }, "Archive details are available to administrators only."),
-      );
-    }
-    const checksum = h(
-      "div",
-      { class: "backup-checksum mono small muted", title: backup.sha256 || "no checksum" },
-      backup.sha256 ? `sha256 ${backup.sha256.slice(0, 16)}…` : "no checksum",
-    );
-    if (!restricted) {
-      if (backup.sha256) {
-        const copy = h("button", { class: "backup-copy", type: "button", ariaLabel: "Copy checksum", title: "Copy checksum" });
-        copy.appendChild(iconSvg("copy", 12));
-        copy.addEventListener("click", () => void this.copyChecksum(backup.sha256));
-        checksum.appendChild(copy);
-      }
-      name.appendChild(checksum);
-      if (backup.note) name.appendChild(h("div", { class: "small muted backup-note" }, backup.note));
-    }
-    if (backup.error) name.appendChild(h("div", { class: "small backup-row-error" }, backup.error));
-
-    const actions = h("div", { class: "backup-row-actions" });
-    const iconAction = (icon: string, label: string, onClick: () => void, disabled = false, danger = false) => {
-      const btn = h(
-        "button",
-        {
-          class: `appmgmt-icon-btn${danger ? " is-danger" : ""}`,
-          type: "button",
-          ariaLabel: label,
-          title: label,
-          disabled,
-        },
-      );
-      btn.appendChild(iconSvg(icon, 15));
-      btn.addEventListener("click", onClick);
-      return btn;
-    };
     const done = backup.status === "done";
-    if (!restricted) {
-      actions.append(iconAction("download", "Download archive", () => this.download(backup), !done));
-      if (!this.readOnly) {
-        actions.append(iconAction("shield", "Verify integrity", () => void this.verify(backup), !done));
-        const drillBtn = h(
-          "button",
-          {
-            class: "btn btn-ghost btn-xs backup-drill-btn",
-            type: "button",
-            title: "Run isolated test restore without modifying live data",
-            disabled: !done,
-          },
-          iconSvg("restore", 13),
-          document.createTextNode("Test restore"),
-        );
-        drillBtn.addEventListener("click", () => void this.testRestore(backup));
-        actions.append(drillBtn);
-        if (this.remote?.enabled) {
-          actions.append(iconAction("upload", "Upload to off-site S3 / R2", () => void this.uploadRemote(backup), !done));
-        }
-      }
-      actions.append(iconAction("info", "Restore guide", () => this.openRestoreGuide(backup)));
-    }
-    if (!this.readOnly && !restricted) {
-      actions.append(iconAction("trash", "Delete archive", () => this.deleteBackup(backup), false, true));
-    }
-
-    return h(
-      "tr",
-      {},
-      h("td", {}, name),
-      h("td", { class: "backup-col-created", title: formatDateTime(backup.createdAt) }, relativeTime(backup.createdAt)),
-      h("td", { class: "num backup-col-size" }, formatBytes(backup.sizeBytes)),
-      h("td", { class: "backup-col-scope" }, h("div", { class: "backup-scope-list" }, ...scopeBadges(backup.scope))),
-      h("td", {}, h("span", { class: `badge ${backupStatusClass(backup.status)}` }, backup.status || "unknown")),
-      h("td", { class: "backup-col-actions" }, actions),
+    const about = [backup.scheduled ? "" : backup.note, scopeNames(backup.scope)].filter(Boolean).join(" · ");
+    const more = h("button", { class: "appmgmt-icon-btn", type: "button", ariaLabel: "More", title: "More", dataset: { more: backup.id } }, iconSvg("more", 16));
+    more.addEventListener("click", () => {
+      const rect = more.getBoundingClientRect();
+      this.rowMenu(backup, rect.right, rect.bottom + 2, more);
+    });
+    const download = h("button", { class: "appmgmt-icon-btn", type: "button", ariaLabel: `Download the backup of ${madeText(backup.createdAt)}`, title: `Download ${backup.fileName}`, disabled: !done }, iconSvg("download", 16));
+    download.addEventListener("click", () => this.download(backup));
+    const row = h(
+      "li",
+      { class: `backup-row${done ? "" : ` is-${backup.status}`}` },
+      h("span", { class: "backup-row-icon" }, iconSvg(backup.status === "failed" ? "warning" : backup.scheduled ? "clock" : "archive", 17)),
+      h(
+        "div",
+        { class: "backup-row-text" },
+        h(
+          "div",
+          { class: "backup-row-title" },
+          h("strong", { title: formatDateTime(backup.createdAt) }, madeText(backup.createdAt)),
+          done ? null : h("span", { class: `badge ${backupStatusClass(backup.status)}` }, backup.status === "running" ? "Running" : backup.status === "failed" ? "Failed" : backup.status),
+        ),
+        h("div", { class: "backup-row-about", title: about }, about),
+        backup.error ? h("div", { class: "backup-row-error" }, backup.error) : null,
+      ),
+      h("span", { class: "backup-row-size" }, done ? formatBytes(backup.sizeBytes) : ""),
+      restricted ? null : h("div", { class: "backup-row-actions" }, download, more),
     );
+    if (!restricted) {
+      row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        this.rowMenu(backup, event.clientX, event.clientY);
+      });
+    }
+    return row;
+  }
+
+  private rowMenu(backup: BackupRow, x: number, y: number, anchor?: HTMLElement): void {
+    const done = backup.status === "done";
+    const items: ContextMenuEntry[] = [
+      { label: "Download", icon: "download", disabled: !done, onClick: () => this.download(backup) },
+      { label: "Try a restore", icon: "restore", disabled: !done, onClick: () => void this.testRestore(backup) },
+      { label: "Check the file", icon: "shield", disabled: !done, onClick: () => void this.verify(backup) },
+      { label: "How to restore it", icon: "info", onClick: () => void this.openRestoreGuide(backup) },
+    ];
+    if (this.remote?.enabled) items.push({ label: "Copy elsewhere now", icon: "upload", disabled: !done, onClick: () => void this.uploadRemote(backup) });
+    if (backup.sha256) items.push({ label: "Copy its checksum", icon: "copy", onClick: () => void this.copyChecksum(backup.sha256) });
+    items.push("separator", { label: "Delete…", icon: "trash", danger: true, onClick: () => void this.deleteBackup(backup) });
+    contextMenu(x, y, items, { ariaLabel: `Backup of ${madeText(backup.createdAt)}`, ...(anchor ? { anchor } : {}) });
   }
 
   // --------------------------------------------------------------- actions
@@ -1400,7 +1295,6 @@ class BackupCenterApp {
                 });
                 if (outcome.status === "done") {
                   progress.update(1);
-                  this.ctx.toast.success("Backup created");
                   closeDialog();
                   await this.loadBackups();
                   return;
@@ -1536,7 +1430,7 @@ class BackupCenterApp {
           h(
             "span",
             { class: "field-hint" },
-            "Backups older than this are deleted automatically to protect disk space (up to 7 days).",
+            "Older automatic backups are deleted by themselves (up to 7 days).",
           ),
         ),
         h(
@@ -1544,7 +1438,7 @@ class BackupCenterApp {
           { class: "field" },
           h("span", { class: "field-label" }, "Max archives kept"),
           retention,
-          h("span", { class: "field-hint" }, `1–${MAX_FREE_RETENTION_COUNT} archives cap (prevents hourly/manual runs from filling storage).`),
+          h("span", { class: "field-hint" }, `Automatic backups kept at most: 1 to ${MAX_FREE_RETENTION_COUNT}.`),
         ),
       ),
       h(
@@ -1581,7 +1475,7 @@ class BackupCenterApp {
       h(
         "div",
         { class: "backup-retention-note small muted" },
-        "Scheduled backups and automatic expiry run server-side. Saving a shorter retention window (e.g. 3 days) immediately purges older archives to free disk space.",
+        "Only backups the schedule made are deleted by themselves. The ones you make stay until you delete them.",
       ),
       conflict,
       validation,
@@ -1647,25 +1541,6 @@ class BackupCenterApp {
       ],
     });
     this.activeModalClose = closeSchedule;
-  }
-
-  private openRetentionHelp(): void {
-    const body = h(
-      "div",
-      { class: "col" },
-      h("p", {}, "Retention limits how many automatically created archives are kept on disk."),
-      h(
-        "ul",
-        { class: "backup-help-list" },
-        h("li", {}, "Choose how many days to keep snapshots (1–7 days, e.g. 3 days to save disk space)."),
-        h("li", {}, "Archives older than your retention window—or exceeding the max archive cap—are deleted automatically."),
-        h("li", {}, "Enable the “Full server (OS rollback)” scope to capture /etc, /var/www, /opt, /usr/local, /srv, /root, /home and crontabs so the entire server can be rolled back if compromised."),
-        h("li", {}, "Download, Verify, Test restore and Restore guide are strictly non-destructive and never modify live data."),
-      ),
-      h("p", { class: "small muted" }, "Keep at least two archives and copy important ones off the server."),
-    );
-    const close = modal({ within: this.ctx.root, title: "How retention works", body, actions: [{ label: "Close", variant: "ghost", onClick: () => {} }] });
-    this.lc.add(close);
   }
 
   // --------------------------------------------------------- restore guide
@@ -1736,36 +1611,6 @@ class BackupCenterApp {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function scopeBadges(scopes: string[] | undefined): HTMLElement[] {
-  const list = Array.isArray(scopes) ? scopes : [];
-  if (list.length === 0) return [h("span", { class: "small muted" }, "—")];
-  return list.slice(0, 6).map((scope) => h("span", { class: "badge" }, scopeLabel(scope)));
-}
-
-function scopeLabel(scope: string): string {
-  const known = SCOPES.find((entry) => entry.id === scope);
-  return known ? known.label : scope;
-}
-
-function frequencyLabel(frequency: string): string {
-  return FREQUENCIES.find((entry) => entry.value === frequency)?.label ?? frequency;
-}
-
-function weekDayLabel(weekday: number): string {
-  if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) return `day ${weekday}`;
-  return WEEKDAYS[weekday] ?? `day ${weekday}`;
-}
-
-function timeLabel(value: string): string {
-  return /^\d{2}:\d{2}/.test(value) ? value : value || "—";
-}
-
-function relativeFuture(ts: number): string {
-  const diff = ts - Date.now();
-  if (diff <= 0) return "due now";
-  return `in ${formatDuration(Math.floor(diff / 1000))}`;
-}
 
 function normalizeTime(value: string | undefined): string {
   if (!value) return "03:00";
