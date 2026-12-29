@@ -72,8 +72,40 @@ this file by `scripts/changelog-section.sh`.
   after the update waits while RAST builds the new image (about 1.4 GB); an
   open VS Code or RAST Code gets it when it next starts.
 
+- **Resource Monitor shows what each program uses**: the page Programs lists
+  services, containers, web apps and accounts with their processor, memory, disk
+  and number of processes, busiest first, and marks what overload protection
+  holds. It replaces a list of processes that only knew RAST's own.
+- **Terminal finds text** (Ctrl+Shift+F, or Command+F on a Mac), names its tabs
+  (double-click), marks a tab with new output or a bell, and brings Esc, Tab,
+  Ctrl and the arrow keys to touch screens.
+- **Undo in Mail**: archiving, deleting and marking as spam say so with an Undo
+  beside it. Ctrl+Enter sends a message.
+- **Larger previews in File Station**: pictures, videos, PDFs and text get the
+  room of the window, and a click shows a picture in its real size where it was
+  clicked; dragging moves it.
+- **Quick search opens a page by its first letters** and what was typed, not
+  what the mouse happened to lie on.
+
 ### Changed
 
+- **Activity Logs in plain words**: "Budi signed in" in place of
+  `auth.login`, repeated actions in one line, filters for people, apps and
+  problems, and older pages while you scroll. New actions appear without moving
+  the line you read.
+- **Backup Center starts with the answer**: whether your server is backed up,
+  how old the last backup is and when the next one comes, with one button to
+  turn automatic backups on.
+- **Terminal reconnects for as long as it takes.** It says so after a few tries,
+  with **Try now**, and comes back at once when the network does.
+- **Docker tells a container that failed from one that was stopped**, and shows
+  health checks.
+- **App Center says when the catalog cannot be reached** in place of a warning
+  about its signature, and tries again by itself.
+- **On a phone** Control Panel lists its pages by name with a way back, Mail
+  shows sender and subject on two lines, and Docker, Resource Monitor and App
+  Center have their pages in one row.
+- One notice for a finished background job instead of two.
 - **RAST is lighter for the browser.** The first visit loads the desktop alone,
   413 KB of script instead of 1.4 MB; the apps follow in the background. RAST
   sends its files compressed: a first visit is 315 KB with its wallpaper,
@@ -98,6 +130,17 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Backups you made stay until you delete them.** The clean-up of automatic
+  backups also removed those made by hand, after 7 days or when there were more
+  than 7, even with automatic backups turned off. It now removes only what the
+  schedule made.
+- **RAST warns about every disk that fills up.** Its own protection made all but
+  its own folders look read-only, and RAST left read-only disks out of its
+  warnings. Disks that are mounted in several places are listed once.
+- Containers show their number of processes, which was always 0.
+- Mail keeps its place in the list when a message arrives or gets a star.
+- Activity Logs' export has the same filters as the page, and all of its
+  columns.
 - **One program that runs out of memory no longer closes every terminal.** When
   the kernel had to end a program in Terminal, systemd stopped the whole service
   with everybody's shells. Now that one program ends alone, also in RAST itself

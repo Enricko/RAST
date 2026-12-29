@@ -67,6 +67,39 @@
   }
 }
 
+/* Phones: "All settings" lists the pages, and each page leads back to it. */
+.cp-back {
+  display: none;
+}
+
+@container win (max-width: 560px) {
+  .app-controlpanel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-controlpanel .cp-nav {
+    display: none;
+  }
+
+  .cp-back:not([hidden]) {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    margin-left: -8px;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--accent-text, var(--accent));
+    cursor: pointer;
+  }
+
+  .cp-back:active {
+    background: var(--surface-hover);
+  }
+}
+
 /* All settings: one tile per row in a narrow window. */
 @container cp (max-width: 520px) {
   .cp-overview-grid {

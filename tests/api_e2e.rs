@@ -869,12 +869,26 @@ async fn metrics_is_not_public() {
         "/api/monitor/snapshot",
         "/api/monitor/history",
         "/api/monitor/containers",
+        "/api/monitor/programs",
         "/api/events",
         "/api/system/components",
     ] {
         let (status, _, _) = server.request("GET", path, None, HeaderMap::new()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} leaked data");
     }
+    // What the whole server runs is for administrators.
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let path = "/api/monitor/programs";
+    let (status, _, _) = server.request("GET", path, None, alice.headers()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = server.request("GET", path, None, admin.headers()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["available"].is_boolean() && body["items"].is_array(),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -974,7 +988,12 @@ async fn activity_log_filters_and_export() {
     assert_eq!(get("q=100%25").await["total"], 1);
 
     let (status, _, csv) = server
-        .request("GET", "/api/logs/export?prefix=file.", None, admin.headers())
+        .request(
+            "GET",
+            "/api/logs/export?prefix=file.",
+            None,
+            admin.headers(),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     let csv = csv.as_str().expect("text");
@@ -985,7 +1004,10 @@ async fn activity_log_filters_and_export() {
     );
     let first = lines.next().expect("a row");
     assert!(first.starts_with("20") && first.contains("T"), "{first}");
-    assert!(first.contains(",file.delete,") && first.contains(",'=1+1,"), "{first}");
+    assert!(
+        first.contains(",file.delete,") && first.contains(",'=1+1,"),
+        "{first}"
+    );
 }
 
 #[allow(dead_code)]
@@ -5433,6 +5455,13 @@ JVBERi0xLjQK\r\n\
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Where they were: what the window's Undo puts back.
+    assert!(
+        body["before"]["inbox"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty()),
+        "{body}"
+    );
     let (_, _, body) = server
         .request(
             "GET",

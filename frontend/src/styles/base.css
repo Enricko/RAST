@@ -1972,6 +1972,17 @@ pre.code {
   flex: 0 0 auto;
 }
 
+/* Narrow windows: the button goes under the words. */
+@container win (max-width: 520px) {
+  .banner {
+    flex-wrap: wrap;
+  }
+
+  .banner-body {
+    flex: 1 1 200px;
+  }
+}
+
 .banner-info {
   background: var(--accent-soft);
   border-color: transparent;

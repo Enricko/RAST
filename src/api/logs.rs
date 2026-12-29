@@ -160,9 +160,7 @@ fn where_clause(user: &AuthUser, q: &LogQuery) -> String {
         _ => {}
     }
     if q.q.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        clauses.push(
-            "(object_path LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')".to_string(),
-        );
+        clauses.push("(object_path LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')".to_string());
     }
     if matches!(before(q), Ok(Some(_))) {
         clauses.push("(created_at < ? OR (created_at = ? AND id < ?))".to_string());

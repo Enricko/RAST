@@ -193,7 +193,7 @@ Watch these growth factors:
 | --- | --- | --- |
 | `/srv/rast/homes`, `shared` | user uploads | quotas (`RAST_DEFAULT_QUOTA_BYTES`, per-user quotas), trash cleanup |
 | `/srv/rast/.trash` | deleted files not yet purged | empty trash in the UI |
-| `/var/lib/rast/backups` | backups | schedule retention (UI), manual deletion via Backup Center/API |
+| `/var/lib/rast/backups` | backups | schedule retention (UI) for scheduled backups; those a person made are deleted by hand via Backup Center/API |
 | `rast.db` | users, sessions, jobs, audit logs | automatic retention: audit 90 days, finished jobs 30 days, login attempts 7 days |
 | journald | service logs | journald limits |
 
@@ -234,7 +234,9 @@ The Backup Center exposes one schedule row (created disabled by default:
 daily at **03:00 server-local time**, retention 7 archives, scopes `db,config`).
 Enable it in the UI or via the API (`GET/PUT /api/backups/schedule`). Frequency
 is `hourly`, `daily` or `weekly`; `retention_count` keeps the newest N archives
-and deletes older ones (rows and files).
+the schedule made and deletes older ones (rows and files). Backups a person
+made, in the UI, through the API or with `rast backup`, stay until somebody
+deletes them.
 
 Schedules use the **server's local timezone** (`chrono::Local`). A container
 with `TZ=UTC` will run "03:00" in UTC — set the host timezone deliberately.

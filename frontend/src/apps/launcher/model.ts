@@ -34,6 +34,7 @@ const GROUP_OF: Record<string, LauncherGroupId> = {
   wordcraft: "everyday",
   pdfcraft: "everyday",
   browser: "everyday",
+  "web-browser": "everyday",
   "google-chrome": "everyday",
   agent: "everyday",
   // Developer tools.
@@ -42,7 +43,12 @@ const GROUP_OF: Record<string, LauncherGroupId> = {
   deploy: "developer",
   vscode: "developer",
   code: "developer",
+  "rast-code": "developer",
+  "circuit-studio": "developer",
   android: "developer",
+  db: "developer",
+  mysql: "developer",
+  phpmyadmin: "developer",
   // Running the server.
   controlpanel: "system",
   monitor: "system",
@@ -50,6 +56,7 @@ const GROUP_OF: Record<string, LauncherGroupId> = {
   backup: "system",
   applications: "system",
   packages: "system",
+  pro: "system",
 };
 
 export function groupOf(app: Pick<LauncherApp, "id">): LauncherGroupId {
