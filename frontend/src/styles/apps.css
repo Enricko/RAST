@@ -2448,6 +2448,7 @@ button.pkg-pill {
 /* RAST's own apps keep their app icon on a plain tile. */
 .pkg-icon.is-app {
   background: var(--surface);
+  color: var(--text-dim);
   border: 1px solid var(--border);
   box-shadow: 0 2px 8px rgba(12, 18, 26, 0.12);
   text-shadow: none;

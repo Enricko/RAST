@@ -985,8 +985,8 @@ class PackageCenterApp {
       "div",
       { class: "ac-row is-plain", dataset: { oldVersions: "" } },
       h("div", { class: "pkg-icon pkg-icon-tile is-component", ariaHidden: true }, iconSvg("archive", 26)),
-      h("div", { class: "ac-row-main" }, h("div", { class: "ac-row-title" }, "Old versions"), h("div", { class: "ac-row-sub", title: old.apps.join(", ") }, `Left behind by updates of ${someOf(old.apps)}`), progress),
-      h("div", { class: "ac-row-meta" }, formatBytes(old.bytes)),
+      h("div", { class: "ac-row-main" }, h("div", { class: "ac-row-title" }, "Old versions"), h("div", { class: "ac-row-sub", title: old.apps.join(", ") }, `${formatBytes(old.bytes)} left behind by updates of ${someOf(old.apps)}`), progress),
+      h("div", { class: "ac-row-meta" }, old.versions === 1 ? "1 version" : `${old.versions} versions`),
       h("div", { class: "ac-row-actions" }, remove),
     );
   }

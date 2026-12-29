@@ -24,6 +24,7 @@ use super::{
     version,
 };
 use crate::{
+    alerts::rules::human_bytes,
     audit::{self, AuditLog},
     auth::AuthUser,
     db,
@@ -157,16 +158,9 @@ impl PackageManager {
             db::set_setting(&me.db, SETTING, "1").await?;
             me.events
                 .publish("package.changed", json!({"reason": "tidied"}));
-            ctx.set_message(&if kept.is_empty() {
-                format!("Removed {removed} old versions")
-            } else {
-                format!(
-                    "Removed {removed} old versions; those of {} are in use",
-                    kept.join(", ")
-                )
-            })
-            .await;
-            Ok(json!({"removed": removed, "bytes": bytes, "inUse": kept}))
+            let message = summary(removed, bytes, &kept);
+            ctx.set_message(&message).await;
+            Ok(json!({"removed": removed, "bytes": bytes, "inUse": kept, "message": message}))
         })
         .actor(user)
         .message("Remove old versions of apps");
@@ -286,6 +280,20 @@ impl PackageManager {
             }
         }
     }
+}
+
+/// How it went, for the job's notification.
+fn summary(removed: usize, bytes: i64, in_use: &[String]) -> String {
+    let freed = human_bytes(bytes.max(0) as u64);
+    let mut text = match removed {
+        0 => "Nothing was removed".to_string(),
+        1 => format!("Removed 1 old version: {freed}"),
+        _ => format!("Removed {removed} old versions: {freed}"),
+    };
+    if !in_use.is_empty() {
+        text += &format!(". Still in use: {}", in_use.join(", "));
+    }
+    text
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -508,17 +516,22 @@ mod tests {
         // Docker does not answer: any version may be in use.
         *rig.mounted.lock().unwrap() = None;
         let done = rig.remove_all().await;
-        assert_eq!(done, json!({"removed": 0, "bytes": 0, "inUse": ["CODE"]}));
+        assert_eq!(done["inUse"], json!(["CODE"]));
+        assert_eq!(done["message"], "Nothing was removed. Still in use: CODE");
         assert_eq!(rig.left("code").await.len(), 4);
 
         *rig.mounted.lock().unwrap() = Some(vec![rig.folder("code", "2.0.0")]);
         let done = rig.remove_all().await;
-        assert_eq!(done, json!({"removed": 0, "bytes": 0, "inUse": ["CODE"]}));
+        assert_eq!(
+            (&done["removed"], &done["inUse"]),
+            (&json!(0), &json!(["CODE"]))
+        );
 
         // The program ended: only the pinned one is left of the old ones.
         *rig.mounted.lock().unwrap() = Some(Vec::new());
         let done = rig.remove_all().await;
-        assert_eq!(done, json!({"removed": 1, "bytes": 100, "inUse": []}));
+        assert_eq!(done["inUse"], json!([]));
+        assert_eq!(done["message"], "Removed 1 old version: 100 B");
         assert_eq!(rig.left("code").await, ["1.0.0", "3.0.0", "4.0.0"]);
     }
 
