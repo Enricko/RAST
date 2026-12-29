@@ -413,8 +413,9 @@ terminal and an app with 450 MB of mapped files five times a second:
   (7 days) and expired sessions; the backup scheduler evaluates due backup
   schedules using the server's local timezone.
 * **Backup scheduler** (`src/backup/schedule.rs`): schedules stored in
-  `backup_schedules`, retention count configurable in the UI; runs as
-  background jobs so large archives do not block HTTP.
+  `backup_schedules`, retention count configurable in the UI (it applies to
+  the backups the schedule made); runs as background jobs so large archives do
+  not block HTTP.
 
 ## Data flow: upload and download
 

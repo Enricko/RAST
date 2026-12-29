@@ -1,740 +1,544 @@
-// Activity Logs: the server's audit trail with server-side filters, pagination,
-// row details and CSV export — updated live from `audit.created` events.
-//
-// Live behaviour:
-//   * page 1 + matching filters + scrolled to the top  -> prepend the new row
-//   * page 1 + matching filters + scrolled down        -> "new activity" pill
-//   * other page / filters exclude the entry           -> one-click jump pill
-// The routine Refresh button and auto-refresh toggle are gone; `resync` after a
-// reconnect refetches the current page.
+// Activity Logs: who did what on the server, in plain words, newest first and
+// live. Kinds and "Problems" narrow the list; more filters (a person, one
+// action, dates) open under the search. The same thing done over and over is
+// one row that opens. A click on a row shows everything the log knows.
+
+import "./logs.css";
 
 import type { AppContext } from "../../core/app";
 import { apiErrorMessage } from "../../core/api";
-import { badge, pager, type Pager } from "../../core/components";
-import { clear, debounce, h } from "../../core/dom";
-import { endOfDay, formatDateTime, formatDateTimeSec, formatNumberCompact, formatTime, relativeTime, startOfDay } from "../../core/format";
+import { banner } from "../../core/components";
+import { debounce, h } from "../../core/dom";
+import { formatClock, formatDateTimeSec } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { getRealtime } from "../../core/realtime";
 import type { LogEntry, Page } from "../../core/types";
 import { askAi, canAskAi } from "../../core/ask-ai";
-import { copyText, modal } from "../../core/ui";
+import { contextMenu, copyText, modal } from "../../core/ui";
+import {
+  actionLabel,
+  actorOf,
+  dayLabel,
+  dayStart,
+  isLogKind,
+  KINDS,
+  kindOf,
+  nameOf,
+  runActor,
+  runDetail,
+  runsOf,
+  runTitle,
+  sentence,
+  shownDetail,
+  toneOf,
+  type LogKind,
+  type Run,
+} from "./words";
 
-const PER_PAGE_OPTIONS = [25, 50, 100];
-const DEFAULT_PER_PAGE = 50;
-const MAX_ACTIONS = 200;
-const MAX_PENDING = 100;
+/** Entries asked for at once. */
+const PIECE = 100;
+/** Runs fold many entries into few rows: ask on until this many rows show. */
+const ROWS_WANTED = 25;
+/** Most pieces fetched by themselves for that. */
+const PIECES_ALONE = 4;
+/** Most entries kept in the window. */
+const MAX_ENTRIES = 2000;
 
 interface Filters {
+  kind: LogKind;
+  problems: boolean;
+  q: string;
   actor: string;
   action: string;
-  result: string;
-  q: string;
   from: string;
   to: string;
 }
 
-const EMPTY_FILTERS: Filters = { actor: "", action: "", result: "", q: "", from: "", to: "" };
+const NO_FILTERS: Filters = { kind: "all", problems: false, q: "", actor: "", action: "", from: "", to: "" };
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
-type NewActivityReason = "scroll" | "page" | "filters";
-
-function humanizeAction(action: string): string {
-  const known: Record<string, string> = {
-    "auth.login": "Sign in",
-    "auth.logout": "Sign out",
-    "auth.password_change": "Password change",
-    "auth.session_revoke": "Session revoked",
-    "auth.session_revoke_all": "All sessions revoked",
-    "user.create": "User created",
-    "user.update": "User updated",
-    "user.deactivate": "User disabled",
-    "user.password_reset": "Password reset",
-    "user.sessions_revoke": "User sessions revoked",
-    "settings.update": "Settings updated",
-    setup: "First-run setup",
-    "file.upload": "File uploaded",
-    "file.download": "File downloaded",
-    "file.delete": "File deleted",
-    "file.rename": "File renamed",
-    "file.move": "File moved",
-    "file.copy": "File copied",
-    "file.mkdir": "Folder created",
-    "file.restore": "File restored",
-    "file.purge": "Recycle bin emptied",
-    "file.extract": "Archive extracted",
-    "share_link.create": "Share link created",
-    "share_link.delete": "Share link deleted",
-    "share_link.download": "Share link opened",
-    "share_link.unlock": "Share link password tried",
-    "backup.create": "Backup started",
-    "backup.delete": "Backup deleted",
-    "app.deploy": "App deployed",
-    "app.start": "App started",
-    "app.stop": "App stopped",
-    "app.delete": "App deleted",
-    "docker.container.start": "Container started",
-    "docker.container.stop": "Container stopped",
-    "docker.container.restart": "Container restarted",
-    "docker.container.remove": "Container deleted",
-    "docker.container.exec": "Container terminal opened",
-    "terminal.open": "Terminal shell opened",
-    "terminal.close": "Terminal shell closed",
-    "code.start": "VS Code started",
-    "code.keep": "VS Code keep running changed",
-    "docker.image.pull": "Image pulled",
-    "docker.image.remove": "Image deleted",
-    "docker.image.prune": "Unused images removed",
-    "docker.volume.remove": "Volume deleted",
-    "share.create": "Shared folder created",
-    "share.update": "Shared folder updated",
-    "share.delete": "Shared folder deleted",
-    "appearance.update": "Appearance updated",
-    "appearance.wallpaper_upload": "Wallpaper uploaded",
-    "appearance.wallpaper_delete": "Wallpaper deleted",
+function parseFilters(params: unknown): Filters {
+  const p = (params && typeof params === "object" ? params : {}) as Record<string, unknown>;
+  const text = (key: string): string => (typeof p[key] === "string" ? (p[key] as string).slice(0, 200) : "");
+  const day = (key: string): string => (DAY.test(text(key)) ? text(key) : "");
+  return {
+    kind: isLogKind(p.kind) ? p.kind : "all",
+    problems: p.problems === true,
+    q: text("q"),
+    actor: text("actor"),
+    action: text("action"),
+    from: day("from"),
+    to: day("to"),
   };
-  if (known[action]) return known[action];
-  return action
-    .split(".")
-    .map((part) => (part ? part.charAt(0).toUpperCase() + part.slice(1) : part))
-    .join(" · ");
 }
 
-function resultBadge(result: string): HTMLElement {
-  if (result === "success") return badge("success", "ok");
-  if (result === "denied") return badge("denied", "warn");
-  if (result === "failure") return badge("failure", "error");
-  return badge(result || "—", "neutral");
+/** Local midnight of a date field, or the last moment of that day. */
+function dayEdge(value: string, end: boolean): number | undefined {
+  if (!DAY.test(value)) return undefined;
+  const date = new Date(`${value}T${end ? "23:59:59.999" : "00:00:00"}`);
+  return Number.isFinite(date.getTime()) ? date.getTime() : undefined;
 }
 
-/** Show the logs in the window; they load while it is already there. */
 export function openLogs(ctx: AppContext): void {
-  void mountLogs(ctx).catch((error) => {
-    console.error("Activity Logs failed to start", error);
-  });
-}
-
-async function mountLogs(ctx: AppContext): Promise<() => void> {
   const isAdmin = ctx.store.isAdmin();
   const viewerId = ctx.store.get().user?.id ?? null;
-  const filters: Filters = { ...EMPTY_FILTERS };
-  let page = 1;
-  let perPage = DEFAULT_PER_PAGE;
-  let total = 0;
-  let loading = false;
-  let loadToken = 0;
-  let disposed = false;
+  let filters = parseFilters(ctx.params);
   let entries: LogEntry[] = [];
-  let pending: LogEntry[] = [];
-  const seenIds = new Set<number>();
-  let actionOptions: string[] = [];
+  let more = false;
+  let loading = false;
+  let failure: unknown = null;
+  let request: AbortController | null = null;
+  /** Entries that came while the reader is further down the list. */
+  let waiting = 0;
+  const opened = new Set<number>();
+  let disposed = false;
+
   ctx.setTitle("Activity Logs");
   ctx.root.classList.add("app-logs");
 
-  // ------------------------------------------------------------------ filter UI
-  const searchInput = h("input", {
-    class: "input",
-    type: "search",
-    placeholder: "Search path or detail…",
-    ariaLabel: "Search activity",
-  });
-  const actorInput = h("input", {
-    class: "input",
-    type: "search",
-    placeholder: "User…",
-    ariaLabel: "Filter by user",
-  });
-  const actionSelect = h(
-    "select",
-    { class: "select", ariaLabel: "Filter by action" },
-    h("option", { value: "" }, "All actions"),
-  );
-  const resultSelect = h(
-    "select",
-    { class: "select", ariaLabel: "Filter by result" },
-    h("option", { value: "" }, "Any result"),
-    h("option", { value: "success" }, "Success"),
-    h("option", { value: "failure" }, "Failure"),
-    h("option", { value: "denied" }, "Denied"),
-  );
-  const fromInput = h("input", { class: "input input-date", type: "date", ariaLabel: "From date" });
-  const toInput = h("input", { class: "input input-date", type: "date", ariaLabel: "To date" });
-  const resetButton = h("button", { class: "btn btn-subtle btn-sm", type: "button" }, "Reset filters");
-  const filtersRow = h(
+  // -------------------------------------------------------------- filters
+  const search = h("input", { class: "lg-search-input", type: "search", placeholder: "Search names, files and details", ariaLabel: "Search the log", autocomplete: "off", spellcheck: false });
+  const problems = h("button", { class: "lg-tool", type: "button", title: "Only what failed or was denied" }, iconSvg("warning", 15), h("span", {}, "Problems"));
+  const filterCount = h("span", { class: "lg-count", hidden: true });
+  const filterButton = h("button", { class: "lg-tool", type: "button", title: "Person, action and dates" }, iconSvg("filter", 15), h("span", {}, "Filters"), filterCount);
+  const moreButton = h("button", { class: "lg-tool is-icon", type: "button", title: "More", ariaLabel: "More" }, iconSvg("more", 16));
+  const kinds = h("div", { class: "lg-kinds", role: "group", ariaLabel: "Kinds of activity" });
+  const actor = h("input", { class: "input", type: "search", placeholder: "Anyone", autocomplete: "off", spellcheck: false });
+  const action = h("select", { class: "select" }, h("option", { value: "" }, "Any action"));
+  const from = h("input", { class: "input", type: "date" });
+  const to = h("input", { class: "input", type: "date" });
+  const reset = h("button", { class: "btn btn-subtle btn-sm", type: "button" }, "Clear filters");
+  const labelled = (label: string, input: HTMLElement): HTMLElement => h("label", { class: "lg-field" }, h("span", {}, label), input);
+  const filterRow = h(
     "div",
-    { class: "logs-filters" },
-    h("div", { class: "logs-search" }, h("span", { class: "search-icon" }, iconSvg("search", 16)), searchInput),
-    isAdmin ? actorInput : null,
-    actionSelect,
-    resultSelect,
-    h(
-      "label",
-      { class: "date-range" },
-      h("span", { class: "date-label small muted" }, "From"),
-      fromInput,
-      h("span", { class: "date-label small muted" }, "To"),
-      toInput,
-    ),
-    resetButton,
+    { class: "lg-filters", hidden: true },
+    isAdmin ? labelled("Person", actor) : null,
+    labelled("Action", action),
+    labelled("From", from),
+    labelled("To", to),
+    reset,
+  );
+  const list = h("div", { class: "lg-list" });
+  const older = h("div", { class: "lg-older" });
+  const fresh = h("button", { class: "lg-fresh", type: "button", hidden: true });
+  const scroller = h("div", { class: "lg-scroll", tabIndex: -1 }, list, older);
+  ctx.root.replaceChildren(
+    h("div", { class: "lg-bar" }, h("label", { class: "lg-search" }, iconSvg("search", 16), search), problems, filterButton, moreButton),
+    kinds,
+    filterRow,
+    h("div", { class: "lg-body" }, fresh, scroller),
   );
 
-  const countLabel = h("div", { class: "small muted logs-count" });
-  const liveLabel = h("div", { class: "small faint logs-refreshed" });
-  const exportButton = h("button", { class: "btn btn-sm", type: "button" }, iconSvg("download", 15), "Export CSV");
-  const perPageSelect = h(
-    "select",
-    { class: "select select-sm", ariaLabel: "Entries per page" },
-    ...PER_PAGE_OPTIONS.map((value) => h("option", { value: String(value), selected: value === perPage }, `${value} per page`)),
-  );
-  const actionsRow = h(
-    "div",
-    { class: "logs-actions-bar" },
-    h("div", { class: "row" }, isAdmin ? null : h("span", { class: "badge info" }, "Your activity only")),
-    countLabel,
-    h("div", { class: "cp-toolbar-spacer" }),
-    liveLabel,
-    perPageSelect,
-    exportButton,
-  );
+  const narrowed = (): number => [filters.actor, filters.action, filters.from, filters.to].filter(Boolean).length;
+  const anyFilter = (): boolean => narrowed() > 0 || filters.kind !== "all" || filters.problems || filters.q !== "";
 
-  // ---------------------------------------------------------- new activity pill
-  const newActivityButton = h("button", { class: "logs-new-indicator", type: "button", hidden: true });
-  let newActivityReason: NewActivityReason = "scroll";
-  newActivityButton.addEventListener("click", () => {
-    hideNewActivity();
-    if (newActivityReason === "page") {
-      page = 1;
-      void load();
-      return;
+  function showFilters(): void {
+    if (document.activeElement !== search) search.value = filters.q;
+    if (document.activeElement !== actor) actor.value = filters.actor;
+    action.value = filters.action;
+    if (action.value !== filters.action) {
+      action.append(h("option", { value: filters.action }, actionLabel(filters.action)));
+      action.value = filters.action;
     }
-    if (newActivityReason === "filters") {
-      applyFilterInputs(EMPTY_FILTERS);
-      page = 1;
-      void load();
-      return;
-    }
-    flushPending();
-  });
+    from.value = filters.from;
+    to.value = filters.to;
+    problems.classList.toggle("is-on", filters.problems);
+    problems.setAttribute("aria-pressed", String(filters.problems));
+    const count = narrowed();
+    filterCount.hidden = count === 0;
+    filterCount.textContent = String(count);
+    filterButton.classList.toggle("is-on", count > 0);
+    filterButton.setAttribute("aria-expanded", String(!filterRow.hidden));
+    reset.disabled = !anyFilter();
+    kinds.replaceChildren(
+      ...KINDS.filter((kind) => isAdmin || kind.id !== "server").map((kind) => {
+        const on = filters.kind === kind.id;
+        const button = h("button", { class: `lg-kind${on ? " is-on" : ""}`, type: "button", ariaPressed: on }, iconSvg(kind.icon, 14), h("span", {}, kind.label));
+        button.addEventListener("click", () => setFilters({ kind: kind.id }));
+        return button;
+      }),
+    );
+  }
 
-  // ------------------------------------------------------------------ table
-  const tableBody = h("tbody");
-  const table = h(
-    "table",
-    { class: "table logs-table" },
-    h(
-      "thead",
-      {},
-      h(
-        "tr",
-        {},
-        h("th", { class: "col-time" }, "Time"),
-        h("th", {}, "User"),
-        h("th", {}, "Action"),
-        h("th", { class: "col-object" }, "Object"),
-        h("th", {}, "Result"),
-        h("th", { class: "col-detail hide-md" }, "Detail"),
-        h("th", { class: "col-ip hide-lg" }, "IP"),
-      ),
-    ),
-    tableBody,
-  );
-  const tableWrap = h("div", { class: "table-wrap logs-table-wrap" }, table);
-  const pagerControl: Pager = pager((nextPage) => {
-    page = nextPage;
-    hideNewActivity();
+  function setFilters(next: Partial<Filters>): void {
+    const before = JSON.stringify(filters);
+    filters = { ...filters, ...next };
+    if (JSON.stringify(filters) === before) return;
+    ctx.saveState({ ...filters });
+    showFilters();
     void load();
-  });
-  const footer = h("div", { class: "logs-footer" }, pagerControl.el);
-  const errorHost = h("div", { class: "logs-error", hidden: true });
-
-  const indicatorRow = h("div", { class: "logs-live-row" }, newActivityButton);
-  ctx.root.append(filtersRow, actionsRow, errorHost, indicatorRow, tableWrap, footer);
-
-  // ------------------------------------------------------------------ data
-  async function loadActions(): Promise<void> {
-    try {
-      const response = await ctx.api.get<{ items: string[] }>("/api/logs/actions");
-      actionOptions = response.items.slice(0, MAX_ACTIONS);
-      const current = actionSelect.value;
-      clear(actionSelect);
-      actionSelect.appendChild(h("option", { value: "" }, `All actions (${actionOptions.length})`));
-      for (const action of actionOptions) {
-        actionSelect.appendChild(h("option", { value: action }, `${humanizeAction(action)} — ${action}`));
-      }
-      actionSelect.value = current;
-    } catch {
-      actionSelect.appendChild(h("option", { value: "", disabled: true }, "Action list unavailable"));
-    }
   }
 
-  function activeFilterCount(): number {
-    return [filters.actor, filters.action, filters.result, filters.q, filters.from, filters.to].filter(Boolean).length;
-  }
-
-  function buildQuery(): Record<string, unknown> {
-    const query: Record<string, unknown> = {
-      page,
-      perPage,
+  function query(): Record<string, unknown> {
+    const prefixes = KINDS.find((kind) => kind.id === filters.kind)?.prefixes ?? [];
+    return {
+      q: filters.q || undefined,
       actor: filters.actor || undefined,
       action: filters.action || undefined,
-      result: filters.result || undefined,
-      q: filters.q || undefined,
+      prefix: prefixes.length ? prefixes.join(",") : undefined,
+      result: filters.problems ? "problem" : undefined,
+      from: dayEdge(filters.from, false),
+      to: dayEdge(filters.to, true),
     };
-    if (filters.from) {
-      const fromTs = startOfDay(new Date(`${filters.from}T00:00:00`).getTime());
-      if (Number.isFinite(fromTs)) query.from = fromTs;
-    }
-    if (filters.to) {
-      const toTs = endOfDay(new Date(`${filters.to}T00:00:00`).getTime());
-      if (Number.isFinite(toTs)) query.to = toTs;
-    }
-    return query;
   }
 
-  function validateDateRange(): string | null {
-    if (!filters.from || !filters.to) return null;
-    const fromTs = new Date(`${filters.from}T00:00:00`).getTime();
-    const toTs = new Date(`${filters.to}T00:00:00`).getTime();
-    if (Number.isFinite(fromTs) && Number.isFinite(toTs) && fromTs > toTs) {
-      return "The start date must be before the end date.";
-    }
-    return null;
-  }
-
-  async function load(silent = false): Promise<void> {
-    if (disposed || loading) return;
-    const dateError = validateDateRange();
-    errorHost.hidden = true;
-    hideNewActivity();
-    if (dateError) {
-      errorHost.hidden = false;
-      errorHost.replaceChildren(
-        h("div", { class: "banner banner-warn" }, h("span", { class: "banner-icon" }, iconSvg("warning", 16)), h("div", { class: "banner-message" }, dateError)),
-      );
-      return;
-    }
-    loading = true;
-    const token = ++loadToken;
-    if (!silent) renderLoading();
-    try {
-      const response = await ctx.api.get<Page<LogEntry>>("/api/logs", buildQuery());
-      if (token !== loadToken || disposed) return;
-      const pageCount = Math.max(1, Math.ceil(response.total / perPage));
-      if (page > pageCount && response.total > 0) {
-        page = pageCount;
-        loading = false;
-        void load(silent);
-        return;
-      }
-      total = response.total;
-      entries = response.items.slice(0, perPage);
-      seenIds.clear();
-      let newestId = 0;
-      for (const entry of entries) {
-        seenIds.add(entry.id);
-        if (entry.id > newestId) newestId = entry.id;
-      }
-      pending = pending.filter((entry) => entry.id > newestId && !seenIds.has(entry.id));
-      renderRows(entries);
-      if (pending.length > 0) showNewActivity(tableWrap.scrollTop > 6 ? "scroll" : "scroll", pending.length);
-      else hideNewActivity();
-      pagerControl.update({ page: response.page, totalPages: pageCount, totalItems: response.total });
-      countLabel.textContent =
-        response.total === 0
-          ? "No matching entries"
-          : `${formatNumberCompact(response.total)} ${response.total === 1 ? "entry" : "entries"}${activeFilterCount() > 0 ? " matching filters" : ""}`;
-    } catch (error) {
-      if (token !== loadToken || disposed) return;
-      renderError(error);
-    } finally {
-      loading = false;
-    }
-  }
-
-  function renderLoading(): void {
-    tableBody.replaceChildren(
-      ...Array.from({ length: 8 }, () =>
-        h(
-          "tr",
-          { class: "is-loading" },
-          ...Array.from({ length: 7 }, () => h("td", {}, h("div", { class: "skeleton-line", ariaHidden: true }))),
-        ),
-      ),
-    );
-    pagerControl.update({ page, totalPages: 1, totalItems: 0, label: "Loading…" });
-  }
-
-  function renderError(error: unknown): void {
-    tableBody.replaceChildren();
-    errorHost.hidden = false;
-    errorHost.replaceChildren(
-      h(
-        "div",
-        { class: "banner banner-error" },
-        h("span", { class: "banner-icon" }, iconSvg("warning", 16)),
-        h(
-          "div",
-          { class: "banner-body" },
-          h("div", { class: "banner-title" }, "Could not load activity"),
-          h("div", { class: "banner-message" }, apiErrorMessage(error)),
-        ),
-        h("button", { class: "btn btn-sm", type: "button", onClick: () => void load() }, "Retry"),
-      ),
-    );
-    countLabel.textContent = "";
-    pagerControl.update({ page: 1, totalPages: 1, totalItems: 0, label: "—" });
-  }
-
-  function buildLogRow(entry: LogEntry): HTMLTableRowElement {
-    const objectLabel = entry.objectPath || entry.objectId || entry.objectType || "—";
-    const row = h(
-      "tr",
-      {
-        class: "log-row",
-        tabIndex: 0,
-        role: "button",
-        ariaLabel: `${humanizeAction(entry.action)} by ${entry.username || "anonymous"} — ${entry.result} — open details`,
-      },
-      h("td", { class: "col-time mono small", title: formatDateTimeSec(entry.createdAt) }, formatDateTime(entry.createdAt)),
-      h("td", { class: "col-user" }, entry.username || h("span", { class: "muted" }, "anonymous")),
-      h("td", { title: entry.action }, h("span", { class: "log-action" }, humanizeAction(entry.action))),
-      h(
-        "td",
-        { class: "col-object" },
-        h("span", { class: "log-object mono small", title: objectLabel }, objectLabel),
-        entry.objectType ? h("span", { class: "log-object-type small faint" }, entry.objectType) : null,
-      ),
-      h("td", {}, resultBadge(entry.result)),
-      h("td", { class: "col-detail hide-md small muted", title: entry.detail }, entry.detail || "—"),
-      h("td", { class: "col-ip hide-lg mono small" }, entry.ip || "—"),
-    );
-    row.addEventListener("click", () => showDetails(entry));
-    row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        showDetails(entry);
-      }
-    });
-    return row;
-  }
-
-  function renderRows(list: LogEntry[]): void {
-    tableBody.replaceChildren();
-    if (list.length === 0) {
-      tableBody.appendChild(
-        h(
-          "tr",
-          {},
-          h(
-            "td",
-            { colspan: 7 },
-            h(
-              "div",
-              { class: "empty-state logs-empty" },
-              h("div", { class: "empty-title" }, activeFilterCount() > 0 ? "No activity matches these filters" : "No activity recorded yet"),
-              h(
-                "div",
-                { class: "empty-detail" },
-                activeFilterCount() > 0
-                  ? "Try clearing the filters or widening the date range. New matching activity appears here automatically."
-                  : "Actions such as sign-ins, file operations and settings changes will appear here.",
-              ),
-              activeFilterCount() > 0
-                ? h("button", { class: "btn btn-sm", type: "button", onClick: () => resetFilters() }, "Reset filters")
-                : null,
-            ),
-          ),
-        ),
-      );
-      return;
-    }
-    const fragment = document.createDocumentFragment();
-    for (const entry of list) fragment.appendChild(buildLogRow(entry));
-    tableBody.appendChild(fragment);
-  }
-
-  // -------------------------------------------------------------- live updates
-  function matchesFilters(entry: LogEntry): boolean {
-    if (!isAdmin && viewerId !== null && entry.userId !== null && entry.userId !== viewerId) return false;
+  function fits(entry: LogEntry): boolean {
+    if (!isAdmin && entry.userId !== viewerId) return false;
+    if (filters.kind !== "all" && !(KINDS.find((kind) => kind.id === filters.kind)?.prefixes ?? []).some((prefix) => entry.action.startsWith(prefix))) return false;
+    if (filters.problems && toneOf(entry) === "ok") return false;
     if (filters.action && entry.action !== filters.action) return false;
-    if (filters.result && entry.result !== filters.result) return false;
     if (filters.actor && !entry.username.toLowerCase().includes(filters.actor.toLowerCase())) return false;
-    if (filters.q) {
-      const q = filters.q.toLowerCase();
-      if (!`${entry.objectPath} ${entry.detail}`.toLowerCase().includes(q)) return false;
-    }
-    if (filters.from) {
-      const fromTs = startOfDay(new Date(`${filters.from}T00:00:00`).getTime());
-      if (Number.isFinite(fromTs) && entry.createdAt < fromTs) return false;
-    }
-    if (filters.to) {
-      const toTs = endOfDay(new Date(`${filters.to}T00:00:00`).getTime());
-      if (Number.isFinite(toTs) && entry.createdAt > toTs) return false;
-    }
-    return true;
+    if (filters.q && !`${entry.objectPath}\n${entry.detail}`.toLowerCase().includes(filters.q.toLowerCase())) return false;
+    const after = dayEdge(filters.from, false);
+    const before = dayEdge(filters.to, true);
+    return (after === undefined || entry.createdAt >= after) && (before === undefined || entry.createdAt <= before);
   }
 
-  function showNewActivity(reason: NewActivityReason, count: number): void {
-    newActivityReason = reason;
-    newActivityButton.hidden = false;
-    const label =
-      reason === "page"
-        ? "New activity — jump to page 1"
-        : reason === "filters"
-          ? "New activity outside these filters — show latest"
-          : `New activity${count > 1 ? ` (${count})` : ""} — show`;
-    newActivityButton.replaceChildren(
-      h("span", { class: "logs-new-dot", ariaHidden: true }),
-      h("span", {}, label),
+  // ----------------------------------------------------------------- data
+  /** The newest entries for the filters; what was asked for before is dropped. */
+  async function load(quiet = false): Promise<void> {
+    if (disposed) return;
+    request?.abort();
+    const mine = new AbortController();
+    request = mine;
+    loading = true;
+    failure = null;
+    if (!quiet) {
+      entries = [];
+      more = false;
+      waiting = 0;
+      opened.clear();
+      scroller.scrollTop = 0;
+    }
+    render();
+    try {
+      const first = await ctx.api.get<Page<LogEntry>>("/api/logs", { ...query(), perPage: PIECE }, { signal: mine.signal });
+      let got = first.items;
+      more = first.total > got.length;
+      if (quiet && entries.length) {
+        // After a lost connection: what is new goes on top of what is read.
+        const known = new Set(entries.map((entry) => entry.id));
+        const news = got.filter((entry) => !known.has(entry.id));
+        if (news.length < got.length) {
+          got = [...news, ...entries];
+          more = first.total > got.length;
+        }
+      }
+      entries = got;
+      for (let piece = 1; more && !quiet && piece < PIECES_ALONE && runsOf(entries).length < ROWS_WANTED; piece += 1) await loadPiece(mine.signal);
+    } catch (error) {
+      if (mine.signal.aborted) return;
+      failure = error;
+    } finally {
+      if (request === mine) {
+        request = null;
+        loading = false;
+        render();
+      }
+    }
+  }
+
+  async function loadPiece(signal: AbortSignal): Promise<void> {
+    const last = entries[entries.length - 1];
+    if (!last) return;
+    const before = `${last.createdAt}:${last.id}`;
+    const next = await ctx.api.get<Page<LogEntry>>("/api/logs", { ...query(), before, perPage: PIECE }, { signal });
+    entries = [...entries, ...next.items];
+    more = next.total > next.items.length && next.items.length > 0 && entries.length < MAX_ENTRIES;
+  }
+
+  async function loadOlder(): Promise<void> {
+    if (loading || !more || disposed) return;
+    const mine = new AbortController();
+    request = mine;
+    loading = true;
+    renderOlder();
+    try {
+      await loadPiece(mine.signal);
+    } catch (error) {
+      if (mine.signal.aborted) return;
+      ctx.toast.error(`Could not load older activity: ${apiErrorMessage(error)}`);
+    } finally {
+      if (request === mine) {
+        request = null;
+        loading = false;
+        render();
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- list
+  function words(entry: LogEntry): HTMLElement {
+    const { before, name, after } = sentence(entry);
+    const detail = shownDetail(entry);
+    return h(
+      "span",
+      { class: "lg-what" },
+      h("span", { class: "lg-words" }, before, name ? " " : null, name ? h("strong", {}, name) : null, after ? ` ${after}` : null),
+      detail ? h("span", { class: "lg-detail" }, detail) : null,
     );
   }
 
-  function hideNewActivity(): void {
-    newActivityButton.hidden = true;
-    newActivityButton.replaceChildren();
+  function tag(tone: "failed" | "denied", count = 0): HTMLElement {
+    const text = tone === "denied" ? "Denied" : "Failed";
+    return h("span", { class: `lg-tag is-${tone}` }, count ? `${count} ${text.toLowerCase()}` : text);
   }
 
-  function flushPending(): void {
-    if (pending.length === 0) return;
-    const buffered = pending.splice(0);
-    for (const entry of buffered) {
-      entries.unshift(entry);
-      seenIds.add(entry.id);
-      total += 1;
-      tableBody.insertBefore(buildLogRow(entry), tableBody.firstChild);
-    }
-    while (entries.length > perPage) {
-      entries.pop();
-      tableBody.lastElementChild?.remove();
-    }
-    tableWrap.scrollTop = 0;
-    const pageCount = Math.max(1, Math.ceil(total / perPage));
-    pagerControl.update({ page: 1, totalPages: pageCount, totalItems: total });
-    countLabel.textContent = `${formatNumberCompact(total)} ${total === 1 ? "entry" : "entries"}${activeFilterCount() > 0 ? " matching filters" : ""}`;
+  function row(entry: LogEntry, inRun = false): HTMLElement {
+    const tone = toneOf(entry);
+    const el = h(
+      "button",
+      { class: `lg-row${tone === "ok" ? "" : ` is-${tone}`}${inRun ? " is-inner" : ""}`, type: "button", dataset: { id: String(entry.id) } },
+      h("time", { class: "lg-time", title: formatDateTimeSec(entry.createdAt) }, formatClock(entry.createdAt)),
+      h("span", { class: "lg-icon" }, iconSvg(tone === "ok" ? kindOf(entry.action).icon : "warning", 15)),
+      h("span", { class: "lg-who" }, actorOf(entry)),
+      words(entry),
+      tone === "ok" ? null : tag(tone),
+      h("span", { class: "lg-ip" }, entry.ip),
+    );
+    el.addEventListener("click", () => showDetails(entry));
+    return el;
   }
 
-  function onAuditEntry(entry: LogEntry | null | undefined): void {
-    if (disposed || !entry || typeof entry.id !== "number") return;
-    if (seenIds.has(entry.id) || pending.some((candidate) => candidate.id === entry.id)) return;
-    if (!matchesFilters(entry)) {
-      showNewActivity("filters", 1);
-      return;
-    }
-    if (page !== 1) {
-      showNewActivity("page", 1);
-      return;
-    }
-    if (loading) {
-      // A refetch is in flight; keep the entry and reconcile after it settles
-      // so we never show a stale "new activity" pill for data already loaded.
-      pending.push(entry);
-      if (pending.length > MAX_PENDING) pending.shift();
-      return;
-    }
-    if (tableWrap.scrollTop > 6) {
-      pending.push(entry);
-      if (pending.length > MAX_PENDING) pending.shift();
-      showNewActivity("scroll", pending.length);
-      return;
-    }
-    // At the top: prepend immediately without a refetch and keep focus/scroll.
-    entries.unshift(entry);
-    seenIds.add(entry.id);
-    total += 1;
-    tableBody.insertBefore(buildLogRow(entry), tableBody.firstChild);
-    while (entries.length > perPage) {
-      entries.pop();
-      tableBody.lastElementChild?.remove();
-    }
-    const pageCount = Math.max(1, Math.ceil(total / perPage));
-    pagerControl.update({ page: 1, totalPages: pageCount, totalItems: total });
-    countLabel.textContent = `${formatNumberCompact(total)} ${total === 1 ? "entry" : "entries"}${activeFilterCount() > 0 ? " matching filters" : ""}`;
+  function runRow(run: Run): HTMLElement {
+    const newest = run[0]!;
+    const oldest = run[run.length - 1]!;
+    const isOpen = opened.has(oldest.id);
+    const failed = run.filter((entry) => toneOf(entry) === "failed").length;
+    const denied = run.filter((entry) => toneOf(entry) === "denied").length;
+    const bad = failed + denied === run.length;
+    const detail = runDetail(run);
+    const times = formatClock(oldest.createdAt) === formatClock(newest.createdAt) ? "" : `since ${formatClock(oldest.createdAt)}`;
+    const el = h(
+      "button",
+      { class: `lg-row is-run${bad ? " is-failed" : ""}`, type: "button", ariaExpanded: isOpen, dataset: { id: `run-${oldest.id}` } },
+      h("time", { class: "lg-time", title: `${formatDateTimeSec(oldest.createdAt)} – ${formatDateTimeSec(newest.createdAt)}` }, formatClock(newest.createdAt)),
+      h("span", { class: "lg-icon" }, iconSvg(bad ? "warning" : kindOf(newest.action).icon, 15)),
+      h("span", { class: "lg-who", title: [...new Set(run.map(actorOf))].slice(0, 12).join(", ") }, runActor(run)),
+      h("span", { class: "lg-what" }, h("span", { class: "lg-words" }, runTitle(run)), h("span", { class: "lg-detail" }, [times, detail].filter(Boolean).join(" · "))),
+      failed ? tag("failed", failed) : denied ? tag("denied", denied) : null,
+      h("span", { class: "lg-fold" }, iconSvg(isOpen ? "chevronUp" : "chevronDown", 15)),
+    );
+    el.addEventListener("click", () => {
+      if (isOpen) opened.delete(oldest.id);
+      else opened.add(oldest.id);
+      render();
+    });
+    return el;
   }
 
-  function showDetails(entry: LogEntry): void {
-    const copyTargets: Array<{ label: string; value: string }> = [];
-    const rows: HTMLElement[] = [];
-    const addRow = (term: string, value: string | Node | null, copyValue?: string): void => {
-      const dd = h("dd", {});
-      if (value === null) dd.textContent = "—";
-      else if (typeof value === "string") dd.textContent = value;
-      else dd.appendChild(value);
-      if (copyValue) {
-        const copy = h(
-          "button",
-          { class: "btn btn-subtle btn-sm copy-inline", type: "button", ariaLabel: `Copy ${term}`, title: "Copy" },
-          iconSvg("copy", 13),
-        );
-        copy.addEventListener("click", () => {
-          void copyText(copyValue).then((ok) => {
-            copy.replaceChildren(iconSvg(ok ? "check" : "warning", 13));
-            window.setTimeout(() => copy.replaceChildren(iconSvg("copy", 13)), 1400);
-          });
-        });
-        dd.appendChild(copy);
-        copyTargets.push({ label: term, value: copyValue });
+  function render(): void {
+    if (disposed) return;
+    const focused = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>(".lg-row")?.dataset.id;
+    const nodes: Node[] = [];
+    if (failure) {
+      const retry = h("button", { class: "btn btn-sm", type: "button" }, "Try again");
+      retry.addEventListener("click", () => void load());
+      nodes.push(banner({ kind: "error", title: "The log could not be loaded", message: apiErrorMessage(failure), action: retry }));
+    } else if (!entries.length) {
+      nodes.push(loading ? skeleton() : nothing());
+    }
+    let day = 0;
+    let section: HTMLElement | null = null;
+    for (const run of runsOf(entries)) {
+      const start = dayStart(run[0]!.createdAt);
+      if (start !== day || !section) {
+        day = start;
+        section = h("section", { class: "lg-day" }, h("h3", { class: "lg-day-title" }, dayLabel(start)));
+        nodes.push(section);
       }
-      rows.push(h("dt", {}, term), dd);
-    };
-    addRow("Timestamp", formatDateTimeSec(entry.createdAt));
-    addRow("User", `${entry.username || "anonymous"}${entry.userId ? ` (#${entry.userId})` : ""}`);
-    addRow("Action", humanizeAction(entry.action), entry.action);
-    addRow("Raw action", entry.action, entry.action);
-    addRow("Object type", entry.objectType || null);
-    addRow("Object ID", entry.objectId || null);
-    addRow("Object path", entry.objectPath || null, entry.objectPath || undefined);
-    addRow("Result", resultBadge(entry.result));
-    addRow("Detail", entry.detail || null, entry.detail || undefined);
-    addRow("Client IP", entry.ip || null);
-    addRow("Activity ID", String(entry.id));
+      if (run.length === 1) section.append(row(run[0]!));
+      else {
+        section.append(runRow(run));
+        if (opened.has(run[run.length - 1]!.id)) section.append(h("div", { class: "lg-inner" }, ...run.map((entry) => row(entry, true))));
+      }
+    }
+    list.replaceChildren(...nodes);
+    list.setAttribute("aria-busy", String(loading));
+    if (focused) [...list.querySelectorAll<HTMLElement>(".lg-row")].find((el) => el.dataset.id === focused)?.focus({ preventScroll: true });
+    renderOlder();
+    fresh.hidden = waiting === 0;
+    fresh.replaceChildren(iconSvg("arrowUp", 14), h("span", {}, waiting === 1 ? "1 new entry" : `${waiting} new entries`));
+  }
+
+  function renderOlder(): void {
+    if (!entries.length) older.replaceChildren();
+    else if (loading) older.replaceChildren(h("span", { class: "spinner spinner-sm" }), h("span", {}, "Loading…"));
+    else if (more) {
+      const button = h("button", { class: "btn btn-sm", type: "button" }, "Show older");
+      button.addEventListener("click", () => void loadOlder());
+      older.replaceChildren(button);
+    } else older.replaceChildren(h("span", {}, entries.length >= MAX_ENTRIES ? "Narrow the list with the filters to see older activity." : "That is everything."));
+  }
+
+  function skeleton(): HTMLElement {
+    return h("div", { class: "lg-day", ariaHidden: true }, ...Array.from({ length: 9 }, () => h("div", { class: "lg-row is-loading" }, h("div", { class: "skeleton-line" }))));
+  }
+
+  function nothing(): HTMLElement {
+    const clearAll = h("button", { class: "btn btn-sm", type: "button" }, "Clear filters");
+    clearAll.addEventListener("click", () => setFilters(NO_FILTERS));
+    const plain = !anyFilter();
+    return h(
+      "div",
+      { class: "lg-empty" },
+      iconSvg(filters.problems ? "check" : "logs", 30),
+      h("strong", {}, plain ? "Nothing here yet" : filters.problems && !narrowed() && !filters.q ? "No problems" : "Nothing matches"),
+      h("span", { class: "muted" }, plain ? "Sign-ins, file changes and settings show up here as they happen." : filters.problems && !narrowed() && !filters.q ? "Everything in this list worked out." : "New activity that matches appears by itself."),
+      plain ? null : clearAll,
+    );
+  }
+
+  // -------------------------------------------------------------- details
+  function showDetails(entry: LogEntry): void {
+    const facts: Array<[string, string]> = [
+      ["When", formatDateTimeSec(entry.createdAt)],
+      ["Who", `${actorOf(entry)}${entry.userId ? ` (account ${entry.userId})` : ""}`],
+      ["About", entry.objectPath || nameOf(entry)],
+      ["Result", { ok: "Worked", failed: "Failed", denied: "Denied" }[toneOf(entry)]],
+      ["Details", entry.detail],
+      ["Address", entry.ip],
+      ["Entry", [String(entry.id), entry.action, [entry.objectType, entry.objectId].filter(Boolean).join(" ")].filter(Boolean).join(" · ")],
+    ];
+    const known = facts.filter(([, value]) => value);
+    const text = known.map(([label, value]) => `${label}: ${value}`).join("\n");
+    const { before, name, after } = sentence(entry);
     const body = h(
       "div",
       { class: "col" },
-      h("dl", { class: "kv log-detail" }, ...rows),
-      h(
-        "div",
-        { class: "row log-detail-actions" },
-        h(
-          "button",
-          {
-            class: "btn btn-sm",
-            type: "button",
-            onClick: () => {
-              const text = copyTargets.map((target) => `${target.label}: ${target.value}`).join("\n");
-              void copyText(`${text}\nTimestamp: ${formatDateTimeSec(entry.createdAt)}`).then((ok) => {
-                if (ok) ctx.toast.success("Activity details copied");
-                else ctx.toast.error("Could not copy to the clipboard");
-              });
-            },
-          },
-          iconSvg("copy", 14),
-          "Copy details",
-        ),
-      ),
+      h("dl", { class: "kv lg-facts" }, ...known.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)])),
     );
-    let closeDetails: (() => void) | null = null;
-    if (canAskAi(ctx)) {
-      const ask = h("button", { class: "btn btn-sm", type: "button" }, iconSvg("sparkle", 14), "Ask AI");
-      ask.addEventListener("click", () => {
-        const lines = copyTargets.map((target) => `${target.label}: ${target.value}`);
-        lines.unshift(`Timestamp: ${formatDateTimeSec(entry.createdAt)}`, `User: ${entry.username || "anonymous"}`, `Result: ${entry.result}`);
-        closeDetails?.();
-        askAi(ctx, `About this entry of my RAST server's activity log:\n${lines.join("\n")}\n\n`);
-      });
-      body.querySelector(".log-detail-actions")?.appendChild(ask);
-    }
-    closeDetails = modal({ within: ctx.root, title: `Activity #${entry.id}`, body, wide: true });
+    const actions = [
+      {
+        label: "Copy",
+        variant: "ghost" as const,
+        keepOpen: true,
+        onClick: () => void copyText(text).then((ok) => (ok ? ctx.toast.success("Copied") : ctx.toast.error("The browser kept the clipboard closed"))),
+      },
+      ...(canAskAi(ctx) ? [{ label: "Ask AI", variant: "ghost" as const, onClick: () => askAi(ctx, `About this entry of my RAST server's activity log:\n${text}\n\n`) }] : []),
+      { label: "Close", variant: "primary" as const, onClick: () => {} },
+    ];
+    modal({ within: ctx.root, title: [before, name, after].filter(Boolean).join(" "), body, wide: true, actions });
   }
 
-  function applyFilterInputs(next: Filters): void {
-    filters.actor = next.actor;
-    filters.action = next.action;
-    filters.result = next.result;
-    filters.q = next.q;
-    filters.from = next.from;
-    filters.to = next.to;
-    actorInput.value = next.actor;
-    actionSelect.value = next.action;
-    resultSelect.value = next.result;
-    searchInput.value = next.q;
-    fromInput.value = next.from;
-    toInput.value = next.to;
-  }
-
-  function resetFilters(): void {
-    applyFilterInputs(EMPTY_FILTERS);
-    page = 1;
-    void load();
-  }
-
-  const reloadFromInputs = () => {
-    filters.actor = actorInput.value.trim();
-    filters.action = actionSelect.value;
-    filters.result = resultSelect.value;
-    filters.q = searchInput.value.trim();
-    filters.from = fromInput.value;
-    filters.to = toInput.value;
-    page = 1;
-    void load();
+  // --------------------------------------------------------------- events
+  const typed = debounce(() => setFilters({ q: search.value.trim(), actor: actor.value.trim() }), 280);
+  search.addEventListener("input", typed);
+  actor.addEventListener("input", typed);
+  action.addEventListener("change", () => setFilters({ action: action.value }));
+  const dates = (): void => {
+    // Dates the other way round mean the same days.
+    const [a, b] = from.value && to.value && from.value > to.value ? [to.value, from.value] : [from.value, to.value];
+    setFilters({ from: a, to: b });
   };
-  const debouncedReload = debounce(reloadFromInputs, 280);
-  searchInput.addEventListener("input", debouncedReload);
-  actorInput.addEventListener("input", debouncedReload);
-  actionSelect.addEventListener("change", reloadFromInputs);
-  resultSelect.addEventListener("change", reloadFromInputs);
-  fromInput.addEventListener("change", reloadFromInputs);
-  toInput.addEventListener("change", reloadFromInputs);
-  resetButton.addEventListener("click", resetFilters);
-  perPageSelect.addEventListener("change", () => {
-    perPage = Number(perPageSelect.value) || DEFAULT_PER_PAGE;
-    page = 1;
-    void load();
+  from.addEventListener("change", dates);
+  to.addEventListener("change", dates);
+  problems.addEventListener("click", () => setFilters({ problems: !filters.problems }));
+  reset.addEventListener("click", () => setFilters(NO_FILTERS));
+  filterButton.addEventListener("click", () => {
+    filterRow.hidden = !filterRow.hidden;
+    showFilters();
+    if (!filterRow.hidden) filterRow.querySelector<HTMLElement>("input, select")?.focus();
   });
-  exportButton.addEventListener("click", () => {
-    const dateError = validateDateRange();
-    if (dateError) {
-      ctx.toast.warning(dateError);
+  moreButton.addEventListener("click", () => {
+    const rect = moreButton.getBoundingClientRect();
+    contextMenu(rect.right, rect.bottom + 2, [{ label: anyFilter() ? "Download this list (CSV)" : "Download as CSV", icon: "download", onClick: download }], { ariaLabel: "Activity Logs" });
+  });
+
+  function download(): void {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query())) if (value !== undefined) params.set(key, String(value));
+    const link = h("a", { href: `/api/logs/export?${params.toString()}`, download: "rast-activity-logs.csv", rel: "noopener" });
+    link.click();
+    ctx.toast.info("Download started: the newest 10,000 entries of this list");
+  }
+
+  fresh.addEventListener("click", () => {
+    waiting = 0;
+    scroller.scrollTop = 0;
+    render();
+  });
+  scroller.addEventListener("scroll", () => {
+    if (scroller.scrollTop <= 6 && waiting) {
+      waiting = 0;
+      fresh.hidden = true;
+    }
+    if (scroller.scrollTop + scroller.clientHeight > scroller.scrollHeight - 240) void loadOlder();
+  });
+
+  async function loadActions(): Promise<void> {
+    try {
+      const { items } = await ctx.api.get<{ items: string[] }>("/api/logs/actions");
+      if (disposed) return;
+      const groups = KINDS.slice(1).map((kind) => {
+        const options = items
+          .filter((name) => kindOf(name).id === kind.id)
+          .map((name) => ({ name, label: actionLabel(name) }))
+          .sort((a, b) => a.label.localeCompare(b.label));
+        if (!options.length) return null;
+        const group = document.createElement("optgroup");
+        group.label = kind.label;
+        group.append(...options.map(({ name, label }) => h("option", { value: name }, label)));
+        return group;
+      });
+      action.replaceChildren(h("option", { value: "" }, "Any action"), ...groups.filter((group) => group !== null));
+      showFilters();
+    } catch {
+      // The list works without it.
+    }
+  }
+
+  const drawSoon = debounce(render, 150);
+  function arrived(entry: LogEntry | null | undefined): void {
+    if (disposed || !entry || typeof entry.id !== "number" || !fits(entry) || entries.some((known) => known.id === entry.id)) return;
+    const at = entries.findIndex((known) => known.createdAt < entry.createdAt || (known.createdAt === entry.createdAt && known.id < entry.id));
+    entries.splice(at < 0 ? entries.length : at, 0, entry);
+    if (scroller.scrollTop <= 6) {
+      drawSoon();
       return;
     }
-    const query = buildQuery();
-    const params = new URLSearchParams();
-    for (const [key, value] of Object.entries(query)) {
-      if (key === "page" || key === "perPage") continue;
-      if (value === undefined || value === null || value === "") continue;
-      params.set(key, String(value));
-    }
-    const anchor = document.createElement("a");
-    anchor.href = `/api/logs/export?${params.toString()}`;
-    anchor.download = "rast-activity-logs.csv";
-    anchor.rel = "noopener";
-    anchor.click();
-    ctx.toast.info("Export started — up to 10,000 matching entries");
-  });
+    waiting += 1;
+    inPlace(render);
+  }
 
-  // ------------------------------------------------------------------ realtime
+  /** Draw while someone reads further down: the line at the top stays there. */
+  function inPlace(draw: () => void): void {
+    const rows = (): HTMLElement[] => [...list.querySelectorAll<HTMLElement>(".lg-row")];
+    const edge = scroller.getBoundingClientRect().top;
+    const line = rows().find((el) => el.getBoundingClientRect().bottom > edge);
+    const was = line?.getBoundingClientRect().top ?? 0;
+    draw();
+    const now = line && rows().find((el) => el.dataset.id === line.dataset.id);
+    if (now) scroller.scrollTop += now.getBoundingClientRect().top - was;
+  }
+
   const realtime = getRealtime(ctx.events);
-  const updateLiveLabel = (): void => {
-    if (disposed) return;
-    const state = realtime.status;
-    const last = realtime.lastUpdate;
-    if (state === "connected") {
-      liveLabel.textContent = last ? `Live · updated ${formatTime(last)}` : "Live updates on";
-    } else if (state === "offline") {
-      liveLabel.textContent = "Live updates offline";
-    } else {
-      liveLabel.textContent = "Reconnecting…";
-    }
-  };
-  updateLiveLabel();
-  const unsubscribeStatus = realtime.onStatus(updateLiveLabel);
-  const unsubscribeAudit = realtime.on<LogEntry>("audit.created", (entry) => onAuditEntry(entry));
-  const unsubscribeResync = realtime.onResync(() => {
-    if (disposed) return;
-    void load(true);
+  const stops = [realtime.on<LogEntry>("audit.created", arrived), realtime.onResync(() => void load(true))];
+  // "Today" becomes "Yesterday" while the window stays open.
+  const midnight = window.setInterval(() => {
+    const title = list.querySelector(".lg-day-title");
+    if (title && entries[0] && title.textContent !== dayLabel(entries[0].createdAt)) render();
+  }, 60_000);
+  const follow = (params: unknown): void => setFilters(parseFilters(params));
+  ctx.onPlace(follow);
+  ctx.onReopen((params) => {
+    if (params) follow(params);
   });
-  const liveTimer = window.setInterval(() => {
-    if (disposed) return;
-    const last = realtime.lastUpdate;
-    if (last === 0) return;
-    liveLabel.textContent = `${realtime.status === "connected" ? "Live" : "Offline"} · updated ${relativeTime(last)}`;
-  }, 30_000);
-  tableWrap.addEventListener("scroll", () => {
-    if (!newActivityButton.hidden && newActivityReason === "scroll" && tableWrap.scrollTop <= 6) {
-      hideNewActivity();
-      flushPending();
-    }
-  });
-
-  await loadActions();
-  await load();
-  window.setTimeout(() => searchInput.focus(), 60);
-
-  const cleanup = (): void => {
+  ctx.onDispose(() => {
     disposed = true;
-    window.clearInterval(liveTimer);
-    unsubscribeStatus();
-    unsubscribeAudit();
-    unsubscribeResync();
-    loadToken += 1;
-  };
-  ctx.onDispose(cleanup);
-  return cleanup;
+    request?.abort();
+    window.clearInterval(midnight);
+    for (const stop of stops) stop();
+  });
+
+  filterRow.hidden = narrowed() === 0;
+  showFilters();
+  void load();
+  void loadActions();
+  // On a phone that would open the keyboard over the list.
+  if (!window.matchMedia("(pointer: coarse)").matches) {
+    window.setTimeout(() => {
+      if (!disposed) search.focus({ preventScroll: true });
+    }, 60);
+  }
 }

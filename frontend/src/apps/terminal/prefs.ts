@@ -94,7 +94,7 @@ export function themeColors(theme: "dark" | "light"): typeof TERMINAL_LIGHT_THEM
   return theme === "light" ? TERMINAL_LIGHT_THEME : { ...TERMINAL_LIGHT_THEME, ...TERMINAL_THEME };
 }
 
-export type TerminalShortcut = "copy" | "paste" | "selectAll" | "zoomIn" | "zoomOut" | "zoomReset";
+export type TerminalShortcut = "copy" | "paste" | "selectAll" | "find" | "zoomIn" | "zoomOut" | "zoomReset";
 
 /** Keys the Terminal keeps for itself; everything else goes to the shell
  * (plain Ctrl+C stays an interrupt). Browser-reserved keys such as Ctrl+T
@@ -103,6 +103,8 @@ export function shortcutFor(event: Pick<KeyboardEvent, "type" | "ctrlKey" | "met
   if (event.type !== "keydown" || event.altKey) return null;
   const mod = event.ctrlKey || event.metaKey;
   if (!mod) return null;
+  // Cmd+F too: the browser's own search does not see the screen.
+  if (event.code === "KeyF" && (event.shiftKey || (event.metaKey && !event.ctrlKey))) return "find";
   if (event.shiftKey) {
     if (event.code === "KeyC") return "copy";
     if (event.code === "KeyV") return "paste";

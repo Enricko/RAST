@@ -147,6 +147,12 @@ export function mainVolume(disks: MonitorDisk[] | undefined): MonitorDisk | null
   return pool.reduce((best, d) => (d.totalBytes > best.totalBytes ? d : best));
 }
 
+/** A container's own ceiling; 0 without one (Docker then names the server's memory). */
+export function containerLimit(container: { memoryLimitBytes?: number }, serverMemory: number): number {
+  const limit = container.memoryLimitBytes ?? 0;
+  return limit > 0 && !(serverMemory > 0 && limit >= serverMemory * 0.99) ? limit : 0;
+}
+
 export type ProcessSort = "cpu" | "memory" | "name" | "pid";
 
 export function sortProcesses(list: MonitorProcess[], key: ProcessSort, descending = true): MonitorProcess[] {

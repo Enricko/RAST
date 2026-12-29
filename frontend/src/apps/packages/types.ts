@@ -269,6 +269,8 @@ export interface CatalogStatus {
   checkedAt?: number | null;
   lastAttemptAt?: number | null;
   lastError?: string | null;
+  /** The last check found no way to the catalog (no internet, say). */
+  unreachable?: boolean;
   intervalMinutes: number;
   nextCheckAt?: number | null;
   stale: boolean;

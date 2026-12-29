@@ -143,6 +143,22 @@
   opacity: 0.7;
 }
 
+/* Output in a shell nobody looks at, or a program that rang the bell. */
+.term-tab[data-news] .term-tab-dot {
+  background: #5aa9ff;
+  box-shadow: 0 0 0 3px rgba(90, 169, 255, 0.22);
+}
+
+.term-tab[data-news="bell"] {
+  color: var(--term-fg);
+  font-weight: 600;
+}
+
+.term-tab[data-news="bell"] .term-tab-dot {
+  background: #ffb84d;
+  box-shadow: 0 0 0 3px rgba(255, 184, 77, 0.28);
+}
+
 .term-tab-close {
   display: inline-flex;
   flex: none;
@@ -279,6 +295,127 @@
   color: var(--term-dim);
 }
 
+/* What stays under the output of a shell that ended. */
+.term-ended {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  left: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--term-border);
+  border-radius: 8px;
+  background: var(--term-chrome);
+  color: var(--term-fg);
+}
+
+.term-ended span {
+  flex: 1;
+}
+
+.term-ended .btn-ghost {
+  color: var(--term-fg);
+}
+
+.term-ended .btn-ghost:hover {
+  background: var(--term-hover);
+}
+
+.term-ended.hidden {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- find */
+
+.term-find {
+  position: absolute;
+  top: 8px;
+  right: 18px;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 28px);
+  padding: 3px 4px 3px 10px;
+  border: 1px solid var(--term-border);
+  border-radius: 8px;
+  background: var(--term-chrome);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.term-find.hidden {
+  display: none;
+}
+
+.term-find-input {
+  width: 170px;
+  min-width: 60px;
+  height: 28px;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--term-fg);
+  font: inherit;
+  font-size: 13px;
+}
+
+.term-find-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.term-find-count {
+  min-width: 62px;
+  padding-right: 4px;
+  color: var(--term-dim);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------- keys for touch screens */
+
+.term-keys {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .term-keys:not(.hidden) {
+    display: flex;
+    gap: 5px;
+    padding: 6px 8px;
+    overflow-x: auto;
+    border-top: 1px solid var(--term-border);
+    background: var(--term-chrome);
+    scrollbar-width: none;
+    flex: none;
+  }
+}
+
+.term-key {
+  flex: 1 0 auto;
+  min-width: 40px;
+  height: 36px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--term-hover);
+  color: var(--term-fg);
+  font: inherit;
+  font-size: 13px;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.term-key:active,
+.term-key.is-on {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
 /* ---------------------------------------------------------- status bar */
 
 .term-status {
@@ -331,8 +468,12 @@
 }
 
 .term-user.is-root {
-  background: rgba(229, 85, 95, 0.16);
-  color: #e5555f;
+  background: rgba(229, 85, 95, 0.18);
+  color: #ff9aa1;
+}
+
+.app-terminal[data-term-theme="light"] .term-user.is-root {
+  color: #a8242d;
 }
 
 /* ------------------------------------------------------ settings panel */

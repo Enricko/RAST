@@ -106,9 +106,12 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
   const headerDetail = h("div", { class: "cp-header-detail small muted" });
   let headerActions = h("div", { class: "cp-header-actions" });
   const content = h("div", { class: "cp-content", role: "region", ariaLabel: "Control Panel page" });
+  // On a phone "All settings" is the way to every page, and the way back.
+  const back = h("button", { class: "cp-back", type: "button", title: "All settings", ariaLabel: "Back to all settings", onClick: () => go(OVERVIEW) }, iconSvg("chevron-left", 18));
   const header = h(
     "header",
     { class: "cp-header" },
+    back,
     h("div", { class: "cp-header-text" }, headerTitle, headerDetail),
     headerActions,
   );
@@ -281,6 +284,7 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
     const title = labelOf(tab);
     showPath(title);
     headerDetail.textContent = pageDescription(tab.id, isAdmin);
+    back.hidden = tab.id === OVERVIEW;
     ctx.setTitle(tab.id === OVERVIEW ? "Control Panel" : `Control Panel — ${title}`);
   };
 

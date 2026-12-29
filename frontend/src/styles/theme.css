@@ -1198,7 +1198,6 @@ pre.code {
   gap: 10px;
 }
 
-.backup-schedule-card,
 .backup-command,
 .appmgmt-compose {
   background: var(--surface-2);

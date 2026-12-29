@@ -245,9 +245,22 @@ export function renderCatalogGrid(deps: CatalogViewDeps): HTMLElement {
   return body;
 }
 
+/** Letters for a coloured tile: white, or dark where white is hard to read. */
+export function inkOn(color: string): string {
+  const light = [1, 3, 5].map((at) => {
+    const part = Number.parseInt(color.slice(at, at + 2), 16) / 255;
+    return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+  });
+  const y = 0.2126 * light[0]! + 0.7152 * light[1]! + 0.0722 * light[2]!;
+  // 3:1 is what large, bold letters need.
+  return 1.05 / (y + 0.05) >= 3 ? "#ffffff" : "#10161d";
+}
+
 export function appTile(template: Pick<CatalogTemplate, "color" | "monogram" | "name">, size = 44): HTMLElement {
   const tile = h("span", { class: "dk-catalog-tile", ariaHidden: true }, template.monogram || template.name.slice(0, 2));
-  tile.style.setProperty("--tile", /^#[0-9a-fA-F]{6}$/.test(template.color) ? template.color : "#64748b");
+  const color = /^#[0-9a-fA-F]{6}$/.test(template.color) ? template.color : "#64748b";
+  tile.style.setProperty("--tile", color);
+  tile.style.setProperty("--tile-ink", inkOn(color));
   tile.style.width = `${size}px`;
   tile.style.height = `${size}px`;
   tile.style.fontSize = `${Math.round(size * 0.38)}px`;

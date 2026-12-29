@@ -24,12 +24,14 @@ import { createLiveIndicator, type LiveIndicator } from "../../components/live";
 import { banner, renderLoadFailure } from "../../components/states";
 import { gpuAiLine, gpuCardView, gpuSeriesValue, parseGpuHistory, parseGpus } from "./gpu";
 import { LineChart, ringGauge, type ChartSeries } from "./chart";
+import { ProgramsPage, ProgramsReader, type ProgramUse } from "./programs";
 import { UptimeMonitorView } from "./uptime";
 import {
   CHART_POINTS,
   RANGES,
   appendLive,
   attentionItems,
+  containerLimit,
   field,
   formatMhz,
   level,
@@ -57,7 +59,7 @@ interface DockerChangedEvent {
   available?: boolean;
 }
 
-type PageId = "overview" | "cpu" | "memory" | "storage" | "network" | "processes" | "containers" | "gpus" | "health" | "uptime";
+type PageId = "overview" | "cpu" | "memory" | "storage" | "network" | "programs" | "containers" | "gpus" | "health" | "uptime";
 type Metric = "cpu" | "mem" | "net" | "io";
 
 const PAGES: ReadonlyArray<{ id: PageId; label: string; icon: string; charts: boolean }> = [
@@ -66,12 +68,19 @@ const PAGES: ReadonlyArray<{ id: PageId; label: string; icon: string; charts: bo
   { id: "memory", label: "Memory", icon: "memory", charts: true },
   { id: "storage", label: "Storage", icon: "disk", charts: true },
   { id: "network", label: "Network", icon: "network", charts: true },
-  { id: "processes", label: "Processes", icon: "list", charts: false },
+  { id: "programs", label: "Programs", icon: "list", charts: false },
   { id: "containers", label: "Containers", icon: "docker", charts: false },
   { id: "gpus", label: "GPUs", icon: "gpu", charts: false },
   { id: "health", label: "Health", icon: "activity", charts: false },
   { id: "uptime", label: "Uptime & Alerts", icon: "bell", charts: false },
 ];
+
+/** A page by its name; `processes` is what Programs was called before. */
+function pageOf(params: unknown): PageId | null {
+  const wanted = params && typeof params === "object" ? (params as { page?: unknown }).page : undefined;
+  if (wanted === "processes") return "programs";
+  return PAGES.find((p) => p.id === wanted)?.id ?? null;
+}
 
 /** How each metric's history is read into chart series. */
 const METRIC_FIELDS: Record<Metric, Record<string, (point: Record<string, unknown>) => number>> = {
@@ -141,6 +150,9 @@ class MonitorApp {
   /** The page's live parts, refreshed on every render. */
   private pageLive: HTMLElement | null = null;
   private uptimeView: UptimeMonitorView | null = null;
+  /** What each program uses, for administrators. */
+  private readonly programs: ProgramsReader;
+  private programsPage: ProgramsPage | null = null;
   private readonly gpuSeries = new Map<string, number[]>();
 
   constructor(ctx: AppContext) {
@@ -150,6 +162,22 @@ class MonitorApp {
     this.liveIndicator = createLiveIndicator(this.realtime, this.lc);
     this.syncSnapshot = debounceTask(() => void this.refreshSnapshot(), 250);
     this.lc.add(() => this.syncSnapshot.cancel());
+    this.programs = new ProgramsReader(
+      ctx,
+      () =>
+        !this.disposed &&
+        !this.paused &&
+        !this.denied &&
+        ctx.store.isAdmin() &&
+        (this.page === "overview" || this.page === "programs") &&
+        document.visibilityState === "visible" &&
+        !ctx.window.isMinimized(),
+      () => {
+        if (this.disposed) return;
+        this.programsPage?.render();
+        this.scheduleRender();
+      },
+    );
 
     this.ticker = h("span", { class: "mon-ticker small muted", role: "status", ariaLive: "polite" }, "Waiting for first sample…");
     this.staleBadge = h("span", { class: "badge mon-stale hidden" }, "stale");
@@ -287,9 +315,7 @@ class MonitorApp {
 
   async start(): Promise<void> {
     this.ctx.setTitle("Resource Monitor");
-    const params = this.ctx.params as { page?: unknown } | null | undefined;
-    const wanted = params && typeof params === "object" ? params.page : undefined;
-    if (typeof wanted === "string" && PAGES.some((p) => p.id === wanted)) this.page = wanted as PageId;
+    this.page = pageOf(this.ctx.params) ?? this.page;
     if (!this.ctx.store.get().permissions) {
       try {
         const me = await this.ctx.api.get<{ permissions?: Permissions }>("/api/auth/me");
@@ -305,9 +331,10 @@ class MonitorApp {
     }
     this.subscribe();
     this.ctx.onReopen?.((raw) => {
-      const next = raw && typeof raw === "object" ? (raw as { page?: unknown }).page : undefined;
-      if (typeof next === "string" && PAGES.some((p) => p.id === next)) this.go(next as PageId);
+      const next = pageOf(raw);
+      if (next) this.go(next);
     });
+    this.ctx.onPlace((raw) => this.go(pageOf(raw) ?? "overview"));
     this.lc.setInterval(() => this.tick(), 1000);
     await this.refreshSnapshot();
     this.buildLayout();
@@ -503,6 +530,7 @@ class MonitorApp {
     if (this.disposed) return;
     this.renderTicker();
     if (this.paused) return;
+    void this.programs.look();
     if (!this.layoutBuilt && this.lastGood) this.buildLayout();
     if (this.range !== "1h" && this.charts.length > 0 && Date.now() - this.historyLoadedAt > SAVED_REFRESH_MS) {
       this.historyLoadedAt = Date.now();
@@ -542,7 +570,10 @@ class MonitorApp {
       lines.push(`Network: ${formatSpeed(snap.network.rxBytesPerSec)} in, ${formatSpeed(snap.network.txBytesPerSec)} out`);
     }
     for (const t of snap?.temperatures ?? []) lines.push(`Temperature ${t.label}: ${Math.round(t.celsius)} °C`);
-    for (const p of (snap?.processes ?? []).slice(0, 5)) {
+    for (const p of this.programs.items.slice(0, 12)) {
+      lines.push(`Program ${p.label} (${p.sort} ${p.name}): CPU ${formatPercent(p.cpuPercent, 1)}, memory ${formatBytes(p.memoryBytes)}, disk ${formatSpeed(p.readBytesPerSec + p.writeBytesPerSec)}`);
+    }
+    for (const p of this.programs.items.length ? [] : (snap?.processes ?? []).slice(0, 5)) {
       lines.push(`Process ${p.name}: CPU ${formatPercent(p.cpuPercent, 1)}, memory ${formatBytes(p.memoryBytes)}`);
     }
     for (const g of parseGpus(snap?.gpus)) lines.push(gpuAiLine(g));
@@ -578,7 +609,8 @@ class MonitorApp {
   private visiblePages(): typeof PAGES {
     const snap = this.lastGood;
     return PAGES.filter((p) => {
-      if (p.id === "processes") return snap?.processesRestricted !== true && (snap?.processes?.length ?? 0) > 0;
+      // What each program uses, or the processes where that is not counted.
+      if (p.id === "programs") return snap?.processesRestricted !== true && (this.programs.available !== false || (snap?.processes?.length ?? 0) > 0);
       if (p.id === "gpus") return parseGpus(snap?.gpus).length > 0;
       return true;
     });
@@ -600,14 +632,18 @@ class MonitorApp {
       if (page.id === this.page) button.setAttribute("aria-current", "page");
       button.addEventListener("click", () => this.go(page.id));
       this.navHost.appendChild(button);
+      // On a narrow window the pages are a strip that scrolls.
+      if (page.id === this.page) this.lc.frame(() => (this.navHost.scrollLeft = button.offsetLeft - (this.navHost.clientWidth - button.offsetWidth) / 2));
     }
   }
 
   private go(page: PageId): void {
     if (page === this.page) return;
     this.page = page;
+    this.ctx.saveState(page === "overview" ? null : { page });
     this.buildPage();
     this.renderNav();
+    void this.programs.look(true);
     if (this.lastGood?.host) this.renderPageLive(this.lastGood);
     this.pageBody.parentElement?.scrollTo?.({ top: 0 });
   }
@@ -712,6 +748,7 @@ class MonitorApp {
   private buildPage(): void {
     this.uptimeView?.dispose();
     this.uptimeView = null;
+    this.programsPage = null;
     this.charts = [];
     clear(this.pageBody);
     this.buildPageHead();
@@ -770,6 +807,10 @@ class MonitorApp {
         this.uptimeView = new UptimeMonitorView(this.ctx, this.lastGood, this.fallbackComponents ?? []);
         this.pageBody.append(this.uptimeView.el);
         break;
+      case "programs":
+        this.programsPage = new ProgramsPage(this.ctx, this.programs);
+        this.pageBody.append(this.programsPage.el, this.pageLive);
+        break;
       default:
         this.pageBody.append(this.pageLive);
     }
@@ -802,11 +843,14 @@ class MonitorApp {
       case "network":
         parts = [this.networkPart(snapshot)];
         break;
-      case "processes":
-        parts = [this.processesPart(snapshot)];
+      case "programs": {
+        const processes = this.programs.available === false;
+        if (this.programsPage) this.programsPage.el.hidden = processes;
+        parts = processes ? [this.processesPart(snapshot)] : [];
         break;
+      }
       case "containers":
-        parts = [this.containersPart(snapshot.containers ?? this.fallbackContainers ?? [])];
+        parts = [this.containersPart(snapshot.containers ?? this.fallbackContainers ?? [], snapshot.host.memoryTotal)];
         break;
       case "gpus":
         parts = [this.gpusPart(snapshot)];
@@ -818,7 +862,14 @@ class MonitorApp {
         this.uptimeView?.updateHost(snapshot, this.fallbackComponents ?? []);
         return;
     }
+    // Drawn anew with every sample: the keyboard and a table that was moved
+    // sideways stay where they are.
+    const nth = (list: Iterable<Element>, el: Element | null): number => (el ? [...list].indexOf(el) : -1);
+    const focused = nth(host.querySelectorAll("button"), document.activeElement);
+    const sideways = [...host.querySelectorAll(".mon-table-wrap")].map((el) => el.scrollLeft);
     host.replaceChildren(...parts.filter((p): p is HTMLElement => p !== null));
+    if (focused >= 0) host.querySelectorAll("button")[focused]?.focus({ preventScroll: true });
+    host.querySelectorAll(".mon-table-wrap").forEach((el, i) => (el.scrollLeft = sideways[i] ?? 0));
   }
 
   // ------------------------------------------------------------ page parts
@@ -868,16 +919,17 @@ class MonitorApp {
       "System",
       factList([
         ["Uptime", formatDuration(host.uptimeSecs)],
-        ["Load (1 · 5 · 15 min)", loadText(host.loadAvg)],
-        ["Processes", host.processCount ? String(host.processCount) : "—"],
+        ["Load average", loadText(host.loadAvg)],
+        ...(host.processCount ? [["Processes", String(host.processCount)] as [string, string]] : []),
         ["Operating system", host.os?.name || "—"],
         ["Kernel", host.os?.kernel || "—"],
       ]),
     );
-    const top = (snapshot.processes ?? []).slice(0, 5);
+    const counted: ProgramUse[] = this.programs.items;
+    const top = counted.length ? counted.slice(0, 5).map((p) => ({ ...p, name: p.label })) : (snapshot.processes ?? []).slice(0, 5);
     const busiest = top.length
       ? card(
-          "Busiest processes",
+          counted.length ? "Busiest programs" : "Busiest processes",
           h(
             "div",
             { class: "mon-mini-list" },
@@ -885,14 +937,14 @@ class MonitorApp {
               h(
                 "div",
                 { class: "mon-mini-row" },
-                h("span", { class: "mon-mini-name" }, p.name),
+                h("span", { class: "mon-mini-name", title: p.name }, p.name),
                 h("span", { class: "muted small" }, formatBytes(p.memoryBytes)),
                 h("strong", {}, formatPercent(p.cpuPercent, 1)),
               ),
             ),
           ),
           "",
-          () => this.go("processes"),
+          () => this.go("programs"),
         )
       : null;
     return [tiles, h("div", { class: "mon-row-3" }, status, facts, busiest)];
@@ -903,13 +955,8 @@ class MonitorApp {
       "button",
       { class: `mon-tile is-${lvl}`, type: "button", title: `Open ${label}` },
       ringGauge(percent, lvl, `${label}: ${value}`),
-      h(
-        "div",
-        { class: "mon-tile-text" },
-        h("div", { class: "mon-tile-label" }, label),
-        h("div", { class: "mon-tile-value" }, value),
-        h("div", { class: "mon-tile-sub" }, sub),
-      ),
+      h("div", { class: "mon-tile-text" }, h("div", { class: "mon-tile-label", title: label }, label), h("div", { class: "mon-tile-value" }, value)),
+      h("div", { class: "mon-tile-sub", title: sub }, sub),
     );
     el.addEventListener("click", () => this.go(page));
     return el;
@@ -932,8 +979,8 @@ class MonitorApp {
           h("span", { class: "mon-flow is-rx", title: "Download" }, iconSvg("arrowDown", 12), formatSpeed(net?.rxBytesPerSec)),
           h("span", { class: "mon-flow is-tx", title: "Upload" }, iconSvg("arrowUp", 12), formatSpeed(net?.txBytesPerSec)),
         ),
-        h("div", { class: "mon-tile-sub" }, count ? `${count} interface${count === 1 ? "" : "s"}` : "All interfaces"),
       ),
+      h("div", { class: "mon-tile-sub" }, count ? `${count} interface${count === 1 ? "" : "s"}` : "All interfaces"),
     );
     el.addEventListener("click", () => this.go("network"));
     return el;
@@ -1082,7 +1129,7 @@ class MonitorApp {
       ? table(
           ["Device", "Read", "Write", "Busy", "Read since boot", "Written since boot"],
           io.map((d) => [
-            h("span", { class: "mono" }, d.device),
+            h("span", { class: "mono", title: d.model || "" }, d.device, d.model ? h("span", { class: "mon-device-model" }, d.model) : null),
             formatSpeed(d.readBytesPerSec),
             formatSpeed(d.writeBytesPerSec),
             h(
@@ -1206,7 +1253,7 @@ class MonitorApp {
     );
   }
 
-  private containersPart(containers: ContainerMetric[]): HTMLElement {
+  private containersPart(containers: ContainerMetric[], serverMemory: number): HTMLElement {
     if (this.containersRestricted) {
       return h("div", { class: "mon-restricted-note" }, "Container details are available to administrators and Applications users.");
     }
@@ -1228,8 +1275,8 @@ class MonitorApp {
       .slice(0, 100)
       .map((c) => {
         const cpu = Math.min(100, Math.max(0, c.cpuPercent || 0));
-        const limit = c.memoryLimitBytes && c.memoryLimitBytes > 0 ? c.memoryLimitBytes : 0;
-        const memPct = c.memoryPercent ?? percentOf(c.memoryBytes, limit);
+        const limit = containerLimit(c, serverMemory);
+        const memPct = percentOf(c.memoryBytes, limit);
         return [
           h("span", { class: "mono" }, c.name),
           h(
@@ -1246,8 +1293,8 @@ class MonitorApp {
                 meter(memPct, level(memPct, 75, 90)),
                 h("span", {}, `of ${formatBytes(limit)}`),
               )
-            : "—",
-          c.pids !== undefined && c.pids !== null ? String(c.pids) : "—",
+            : h("span", { class: "muted" }, "None"),
+          c.pids ? String(c.pids) : "—",
         ];
       });
     return card(
@@ -1374,8 +1421,8 @@ function pageSubtitle(page: PageId): string {
       return "Space on each volume and activity on each device";
     case "network":
       return "Throughput on each interface";
-    case "processes":
-      return "What is busy right now";
+    case "programs":
+      return "What each service, container and account uses right now";
     case "containers":
       return "CPU and memory of Docker containers";
     case "gpus":

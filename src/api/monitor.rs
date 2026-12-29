@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    auth::AuthUser,
+    auth::{AdminUser, AuthUser},
     error::{AppError, AppResult},
     monitor::{store::Range, MonitorView, DEFAULT_HISTORY_POINTS, MAX_HISTORY_POINTS},
     state::AppState,
@@ -24,6 +24,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/monitor/snapshot", get(snapshot))
         .route("/api/monitor/history", get(history))
         .route("/api/monitor/containers", get(containers))
+        .route("/api/monitor/programs", get(programs))
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +144,12 @@ pub async fn history(
         .await?
         .ok_or_else(|| AppError::bad_request("unsupported monitor metric"))?;
     Ok(Json(series))
+}
+
+/// GET /api/monitor/programs — what each service, container and account uses
+/// now (administrators).
+async fn programs(State(state): State<AppState>, _admin: AdminUser) -> Json<Value> {
+    Json(crate::monitor::programs::view(&state).await)
 }
 
 /// GET /api/monitor/containers — container resource samples. Returns an empty

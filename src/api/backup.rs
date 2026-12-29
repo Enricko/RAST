@@ -80,6 +80,8 @@ pub struct BackupDto {
     pub error: String,
     /// Whether the caller may download the archive.
     pub downloadable: bool,
+    /// Made by the schedule, which also removes it again in time.
+    pub scheduled: bool,
 }
 
 /// GET /api/backups
@@ -139,12 +141,14 @@ pub async fn list_backups(
                     "backup failed".to_string()
                 },
                 downloadable: is_admin,
+                scheduled: backup::is_scheduled(&row.get::<String, _>("note")),
             }
         })
         .collect();
     let schedule = schedule::list(&state.db).await?;
     let retention_days = backup::active_retention_days(&state.db).await;
     Ok(Json(json!({
+        "summary": summary(&state.db, is_admin).await?,
         "items": items,
         "page": page,
         "perPage": per_page,
@@ -265,6 +269,41 @@ pub async fn get_schedule(State(state): State<AppState>, user: AuthUser) -> AppR
             "extendedRetentionRequiresSubscription": true,
         },
     })))
+}
+
+/// All backups in a few numbers: the newest good one, how much space they
+/// take, and the last attempt if it failed.
+async fn summary(pool: &sqlx::SqlitePool, is_admin: bool) -> AppResult<Value> {
+    let total: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM backups")
+        .fetch_one(pool)
+        .await?;
+    let newest: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT created_at, size_bytes FROM backups WHERE status = 'done'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let last: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT status, COALESCE(finished_at, created_at), COALESCE(error, '') FROM jobs
+         WHERE kind IN ('backup', 'backup.scheduled') AND status IN ('done', 'failed')
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let failure = last
+        .filter(|(status, at, _)| {
+            // One made since (on the command line, say) settles it.
+            status == "failed" && newest.is_none_or(|(created, _)| created < *at)
+        })
+        .map(|(_, at, error)| {
+            let error = if is_admin { error } else { String::new() };
+            json!({"at": at, "error": error})
+        });
+    Ok(json!({
+        "totalBytes": total,
+        "newest": newest.map(|(at, bytes)| json!({"at": at, "sizeBytes": bytes})),
+        "failure": failure,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

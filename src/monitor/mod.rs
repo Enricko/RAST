@@ -38,6 +38,7 @@ use std::{
 
 pub mod gpu;
 pub mod procfs;
+pub mod programs;
 pub mod store;
 
 use serde_json::{json, Value};
@@ -258,6 +259,7 @@ struct Inner {
     last_containers_at: Option<Instant>,
     prev_disks: HashMap<String, procfs::DiskCounters>,
     prev_disks_at: Option<Instant>,
+    disk_models: HashMap<String, String>,
     users: Option<Users>,
     sensors: Option<Components>,
     slow_refresh_at: Option<Instant>,
@@ -303,6 +305,7 @@ impl Inner {
             last_containers_at: None,
             prev_disks: HashMap::new(),
             prev_disks_at: None,
+            disk_models: HashMap::new(),
             users: None,
             sensors: None,
             slow_refresh_at: None,
@@ -326,6 +329,7 @@ pub struct Monitor {
     /// The GPU panel's cache and history, filled by [`gpu::spawn`]'s task;
     /// `sample()` copies it and does no I/O.
     gpu: Arc<gpu::GpuSampler>,
+    programs: programs::Programs,
     inner: Mutex<Inner>,
     /// Pages that get the live samples now ([`Viewer`]).
     viewers: Arc<AtomicUsize>,
@@ -354,6 +358,7 @@ impl Monitor {
             interval_secs: cfg.monitor_interval_secs.max(1),
             docker,
             gpu: gpu::GpuSampler::new(),
+            programs: programs::Programs::default(),
             inner: Mutex::new(Inner::new(SampleHistory::new(HISTORY_CAPACITY))),
             viewers: Arc::new(AtomicUsize::new(0)),
             wake: tokio::sync::Notify::new(),
@@ -367,6 +372,11 @@ impl Monitor {
     /// The GPU sampler's cache and history.
     pub fn gpu(&self) -> Arc<gpu::GpuSampler> {
         self.gpu.clone()
+    }
+
+    /// The last look at what each program uses.
+    fn programs(&self) -> &programs::Programs {
+        &self.programs
     }
 
     /// `metric=gpu` (§16.8): every GPU, or one with `device`. Administrators
@@ -699,6 +709,8 @@ struct HostSample {
     meminfo: Option<procfs::MemInfo>,
     interfaces: Vec<Value>,
     disk_io: Vec<procfs::DiskIo>,
+    /// What the disks call themselves, by device.
+    disk_models: HashMap<String, String>,
     sensors: Vec<Value>,
     processes: Vec<Value>,
     process_count: usize,
@@ -860,6 +872,13 @@ fn collect_host(inner: &mut Inner, whole: bool) -> HostSample {
             .map(|previous| now.saturating_duration_since(previous))
             .unwrap_or(Duration::ZERO);
         sample.disk_io = procfs::disk_rates(&inner.prev_disks, &counters, elapsed);
+        for (device, _) in &counters {
+            if !inner.disk_models.contains_key(device) {
+                let model = procfs::disk_model(device);
+                inner.disk_models.insert(device.clone(), model);
+            }
+        }
+        sample.disk_models.clone_from(&inner.disk_models);
         inner.prev_disks = counters.into_iter().collect();
         inner.prev_disks_at = Some(now);
     }
@@ -898,8 +917,19 @@ fn collect_details(inner: &mut Inner) {
                 .with_user(UpdateKind::OnlyIfNotSet),
         );
         let cores = system.cpus().len().max(1);
-        inner.details.process_count = system.processes().len();
-        inner.details.processes = top_processes(system, inner.users.as_ref(), cores);
+        // The service sees only RAST's own processes. Those alone would look
+        // like all there is: `programs` shows what runs instead.
+        let sees_all = system.process(sysinfo::Pid::from_u32(1)).is_some();
+        inner.details.process_count = if sees_all {
+            system.processes().len()
+        } else {
+            0
+        };
+        inner.details.processes = if sees_all {
+            top_processes(system, inner.users.as_ref(), cores)
+        } else {
+            Vec::new()
+        };
     }
     inner.details.at = Some(Instant::now());
 }
@@ -910,10 +940,8 @@ fn collect_disks(inner: &mut Inner) {
     inner.details.disks_failure = None;
     match Disks::new_with_refreshed_list() {
         Ok(disks) => {
+            let mounts = procfs::read_mounts();
             for disk in &disks {
-                if found.len() >= MAX_DISKS {
-                    break;
-                }
                 let mount = disk.mount_point().display().to_string();
                 let filesystem = disk.file_system().to_string_lossy().into_owned();
                 // Hide overlay/tmpfs/container-runtime internals for every
@@ -923,24 +951,53 @@ fn collect_disks(inner: &mut Inner) {
                 }
                 let total = disk.total_space();
                 let available = disk.available_space();
-                found.push(json!({
-                    "mount": mount,
-                    "filesystem": filesystem,
-                    "name": disk.name().to_string_lossy(),
-                    "totalBytes": total,
-                    "availableBytes": available,
-                    "usedBytes": total.saturating_sub(available),
-                    "removable": disk.is_removable(),
-                    "readOnly": disk.is_read_only(),
-                }));
+                let known = mounts.get(&mount);
+                found.push((
+                    known.map(|m| m.device.clone()),
+                    json!({
+                        "mount": mount,
+                        "filesystem": filesystem,
+                        "name": disk.name().to_string_lossy(),
+                        "totalBytes": total,
+                        "availableBytes": available,
+                        "usedBytes": total.saturating_sub(available),
+                        "removable": disk.is_removable(),
+                        "readOnly": known.map_or(disk.is_read_only(), |m| m.read_only),
+                    }),
+                ));
             }
         }
         Err(error) => {
             inner.details.disks_failure = Some(format!("cannot read disks: {error}"));
         }
     }
-    inner.details.disks = found;
+    inner.details.disks = each_disk_once(found);
     inner.details.disks_at = Some(Instant::now());
+}
+
+/// A filesystem mounted at several folders is one disk, shown at the folder
+/// nearest to the root.
+fn each_disk_once(found: Vec<(Option<String>, Value)>) -> Vec<Value> {
+    let depth = |disk: &Value| {
+        let mount = disk["mount"].as_str().unwrap_or_default();
+        (
+            mount.split('/').filter(|part| !part.is_empty()).count(),
+            mount.len(),
+        )
+    };
+    let mut disks: Vec<(Option<String>, Value)> = Vec::new();
+    for (device, disk) in found {
+        let same = disks
+            .iter_mut()
+            .find(|(known, _)| device.is_some() && *known == device);
+        match same {
+            Some((_, kept)) if depth(&disk) < depth(kept) => *kept = disk,
+            Some(_) => {}
+            None => disks.push((device, disk)),
+        }
+    }
+    disks.truncate(MAX_DISKS);
+    disks.into_iter().map(|(_, disk)| disk).collect()
 }
 
 impl Details {
@@ -1284,6 +1341,7 @@ fn build_host_snapshot(
         "disks": host.disks,
         "diskIo": host.disk_io.iter().map(|d| json!({
             "device": d.device,
+            "model": host.disk_models.get(&d.device),
             "readBytesPerSec": d.read_per_sec,
             "writeBytesPerSec": d.write_per_sec,
             "readTotal": d.read_total,
@@ -1494,6 +1552,7 @@ mod tests {
             interval_secs: 5,
             docker: None,
             gpu: gpu::GpuSampler::new(),
+            programs: programs::Programs::default(),
             inner: Mutex::new(Inner::new(history)),
             viewers: Arc::new(AtomicUsize::new(0)),
             wake: tokio::sync::Notify::new(),
@@ -1930,6 +1989,25 @@ mod tests {
         assert!(components
             .iter()
             .any(|c| c["id"] == "host" && c["status"] == "error"));
+    }
+
+    #[test]
+    fn a_disk_is_listed_once_at_its_shortest_folder() {
+        let disk = |device: &str, mount: &str| {
+            let device = (!device.is_empty()).then(|| device.to_string());
+            (device, json!({ "mount": mount }))
+        };
+        let listed = each_disk_once(vec![
+            disk("259:3", "/var/lib/rast"),
+            disk("252:0", "/srv/rast/shared/team"),
+            disk("259:3", "/"),
+            disk("259:3", "/srv/rast"),
+            disk("252:0", "/mnt/hdd"),
+            disk("", "/odd"),
+            disk("", "/even"),
+        ]);
+        let mounts: Vec<&str> = listed.iter().filter_map(|d| d["mount"].as_str()).collect();
+        assert_eq!(mounts, ["/", "/mnt/hdd", "/odd", "/even"]);
     }
 
     #[test]
