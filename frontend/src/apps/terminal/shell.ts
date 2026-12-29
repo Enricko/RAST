@@ -10,6 +10,7 @@ import { followTerminalLinks } from "../../core/terminal-links";
 import { TerminalCopies } from "../../core/terminal-copy";
 import { CTRL_V, pasteKey, TerminalPaste } from "../../core/terminal-paste";
 import { copyText, errorMessage } from "../../core/ui";
+import { findAll, nearest, step, type Match } from "./find";
 import { shortcutFor, themeColors, type TerminalPrefs, type TerminalShortcut } from "./prefs";
 
 export interface ShellInfo {
@@ -87,13 +88,28 @@ export function parseShellList(value: unknown): ShellInfo[] {
   return value.map(asShellInfo).filter((s): s is ShellInfo => s !== null);
 }
 
-/** Wait before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s … 15 s. */
+/** Wait before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s … 15 s. It never gives up: the shell runs on. */
 export function reconnectDelay(attempt: number): number {
   return Math.min(15_000, 1000 * 2 ** Math.max(0, attempt));
 }
 
-/** Give up reconnecting after this many attempts (about two minutes). */
-export const MAX_RECONNECTS = 10;
+/** After this many attempts (about half a minute) it says that the server is away. */
+export const AWAY_AFTER = 5;
+
+/** What the key row types; the arrows depend on what the program asked for. */
+export type ScreenKey = "escape" | "tab" | "up" | "down" | "left" | "right" | "pageUp" | "pageDown";
+
+export function keySequence(key: ScreenKey, applicationCursor: boolean): string {
+  const arrow = applicationCursor ? "\x1bO" : "\x1b[";
+  return { escape: "\x1b", tab: "\t", up: `${arrow}A`, down: `${arrow}B`, right: `${arrow}C`, left: `${arrow}D`, pageUp: "\x1b[5~", pageDown: "\x1b[6~" }[key];
+}
+
+/** What Ctrl makes of a typed character: Ctrl+C is 0x03. Others stay as they are. */
+export function withCtrl(data: string): string {
+  if (data === " ") return "\0";
+  const code = data.length === 1 ? data.toUpperCase().charCodeAt(0) : 0;
+  return code >= 64 && code <= 95 ? String.fromCharCode(code & 31) : data;
+}
 
 const SHELLS = new Set(["bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "-bash", "-sh", "-zsh"]);
 
@@ -102,9 +118,20 @@ export function isBusy(program: string): boolean {
   return Boolean(program) && !SHELLS.has(program);
 }
 
-/** Tab label: "1", or "2 · htop" while a program runs. */
-export function tabLabel(info: Pick<ShellInfo, "number" | "program">): string {
-  return isBusy(info.program) ? `${info.number} · ${info.program}` : String(info.number);
+/** Tab label: "1" or the name it was given, and "2 · htop" while a program runs. */
+export function tabLabel(info: Pick<ShellInfo, "number" | "program">, name = ""): string {
+  const label = name || String(info.number);
+  return isBusy(info.program) ? `${label} · ${info.program}` : label;
+}
+
+/** Names given to shells, by the shell's id: only what can be one. */
+export function parseNames(value: unknown): Record<string, string> {
+  const names: Record<string, string> = {};
+  if (!value || typeof value !== "object") return names;
+  for (const [id, name] of Object.entries(value)) {
+    if (/^[0-9a-f]{16}$/.test(id) && typeof name === "string" && name.trim()) names[id] = name.trim().slice(0, 40);
+  }
+  return names;
 }
 
 export interface ShellView {
@@ -128,8 +155,20 @@ export interface ShellView {
   applyPrefs(prefs: TerminalPrefs, theme: "dark" | "light"): void;
   /** The selected text, else the latest lines of output (up to the cursor). */
   textForAi(): string;
+  /** Select the matches of a text one after the other; "" ends it. */
+  find(text: string, by?: 1 | -1): { index: number; count: number };
+  /** Press a key the phone's keyboard lacks, or type text. */
+  press(key: ScreenKey): void;
+  type(text: string): void;
+  /** Ctrl goes with the next typed character. */
+  holdCtrl(on: boolean): void;
+  readonly ctrlHeld: boolean;
   /** Show the shell here again (after it was opened in another window). */
   reattach(): void;
+  /** The network or the server is back: connect now, not in a while. */
+  wake(): void;
+  /** A new shell in the place of one that ended. */
+  again(): void;
   /** Close the connection; the shell keeps running on the server. */
   detach(): void;
   /** The shell ended elsewhere (closed in another window, or it exited). */
@@ -147,6 +186,10 @@ export interface ShellOptions {
   /** Colours in use: the settings' choice, with "auto" resolved. */
   theme: "dark" | "light";
   onChange(view: ShellView): void;
+  /** Output came, or a program rang the bell. */
+  onNews?(kind: "output" | "bell"): void;
+  /** The button beside "This shell has ended". */
+  onClose?(): void;
   /** A Terminal shortcut was pressed in this shell (zoom and the like). */
   onShortcut?(shortcut: TerminalShortcut): void;
   /** Right click on the screen, at page coordinates. */
@@ -168,6 +211,13 @@ export function mountShell(options: ShellOptions): ShellView {
   let disposed = false;
   /** The shell is gone: nothing to reattach to. */
   let finished = false;
+  /** The connection could not be made: worth trying when the network is back. */
+  let lost = false;
+  let ctrlHeld = false;
+  let readyAt = 0;
+  /** Matches of the text that is looked for, and the one selected. */
+  let found: { text: string; matches: Match[]; index: number; lines: number } | null = null;
+  let selecting = false;
   let visible = true;
   let prefs = options.prefs;
   let theme = options.theme;
@@ -194,8 +244,13 @@ export function mountShell(options: ShellOptions): ShellView {
   const overlayText = h("p", { class: "term-overlay-text muted" });
   const overlayButton = h("button", { class: "btn btn-primary btn-sm", type: "button" });
   const overlay = h("div", { class: "term-overlay hidden", role: "status" }, overlayTitle, overlayText, overlayButton);
-  const el = h("div", { class: "term-shell" }, screen, overlay);
-  overlayButton.addEventListener("click", () => view.reattach());
+  const againButton = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "New shell here");
+  const closeButton = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Close tab");
+  const ended = h("div", { class: "term-ended hidden", role: "status" }, h("span", {}, "This shell has ended."), againButton, closeButton);
+  const el = h("div", { class: "term-shell" }, screen, overlay, ended);
+  overlayButton.addEventListener("click", () => (finished ? view.again() : view.reattach()));
+  againButton.addEventListener("click", () => view.again());
+  closeButton.addEventListener("click", () => options.onClose?.());
 
   const view: ShellView = {
     el,
@@ -250,17 +305,71 @@ export function mountShell(options: ShellOptions): ShellView {
       for (let i = Math.max(0, last - 80); i <= last; i += 1) lines.push(buffer.getLine(i)?.translateToString(true) ?? "");
       return lines.join("\n").replace(/^\s*\n/, "").trimEnd();
     },
+    find(text, by) {
+      if (!term || !text) {
+        found = null;
+        if (term) quietly(() => term?.clearSelection());
+        return { index: -1, count: 0 };
+      }
+      const buffer = term.buffer.active;
+      if (!found || found.text !== text || found.lines !== buffer.length) {
+        const kept = found?.text === text ? found.matches[found.index] : undefined;
+        const matches = findAll(buffer, term.cols, text);
+        const same = kept ? matches.findIndex((one) => one.row === kept.row && one.col === kept.col) : -1;
+        const index = same >= 0 ? same : nearest(matches, buffer.viewportY + term.rows - 1);
+        found = { text, matches, index: by && same >= 0 ? step(index, matches.length, by) : index, lines: buffer.length };
+      } else if (by) found.index = step(found.index, found.matches.length, by);
+      const match = found.matches[found.index];
+      quietly(() => {
+        if (!term) return;
+        if (!match) {
+          term.clearSelection();
+          return;
+        }
+        term.select(match.col, match.row, match.length);
+        if (match.row < buffer.viewportY || match.row >= buffer.viewportY + term.rows) term.scrollToLine(Math.max(0, match.row - Math.floor(term.rows / 2)));
+      });
+      return { index: found.index, count: found.matches.length };
+    },
+    press(key) {
+      send(encoder.encode(keySequence(key, Boolean(term?.modes.applicationCursorKeysMode))));
+      term?.scrollToBottom();
+    },
+    type(text) {
+      send(encoder.encode(ctrlHeld ? withCtrl(text) : text));
+      view.holdCtrl(false);
+    },
+    holdCtrl(on) {
+      if (ctrlHeld === on) return;
+      ctrlHeld = on;
+      options.onChange(view);
+    },
+    get ctrlHeld() {
+      return ctrlHeld;
+    },
     reattach() {
-      if (phase !== "detached" && phase !== "failed") return;
-      attempts = 0;
+      if (phase !== "detached" && phase !== "failed" && phase !== "reconnecting") return;
+      if (phase !== "reconnecting") attempts = 0;
       connect();
+    },
+    wake() {
+      if (phase === "reconnecting" || (phase === "failed" && lost)) connect();
+    },
+    again() {
+      if (!finished || disposed || !term) return;
+      finished = false;
+      info = null;
+      attempts = 0;
+      ended.classList.add("hidden");
+      connect();
+      term.focus();
     },
     markEnded() {
       if (finished || disposed) return;
       finished = true;
       window.clearTimeout(retryTimer);
       closeSocket();
-      setPhase("ended", { title: "This shell has ended", text: "It was closed on the server, or it exited." });
+      setPhase("ended", { title: "This shell has ended", text: "It was closed on the server, or it exited.", action: "New shell here" });
     },
     detach() {
       disposed = true;
@@ -286,6 +395,18 @@ export function mountShell(options: ShellOptions): ShellView {
       overlayButton.classList.toggle("hidden", !overlayInfo.action);
     }
     options.onChange(view);
+  }
+
+  /** What a shell shows again when it is reached is no news. */
+  function news(kind: "output" | "bell"): void {
+    if (Date.now() - readyAt > 1500) options.onNews?.(kind);
+  }
+
+  /** Select what was found: that is no choice of the person's to copy. */
+  function quietly(change: () => void): void {
+    selecting = true;
+    change();
+    selecting = false;
   }
 
   async function copySelection(): Promise<void> {
@@ -370,14 +491,18 @@ export function mountShell(options: ShellOptions): ShellView {
       copies.take(term);
       for (const type of ["keydown", "mousedown", "mouseup"]) screen.addEventListener(type, () => copies.act(), true);
       fitSoon();
-      term.onData((data) => send(encoder.encode(data)));
+      term.onData((data) => {
+        if (phase === "ended" && data === "\r") view.again();
+        else view.type(data);
+      });
+      term.onBell(() => news("bell"));
       term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
       term.onResize(({ cols, rows }) => {
         send(JSON.stringify({ type: "resize", cols, rows }));
         options.onChange(view);
       });
       term.onSelectionChange(() => {
-        if (!prefs.copyOnSelect || !term) return;
+        if (!prefs.copyOnSelect || !term || selecting) return;
         const text = term.getSelection();
         if (text.trim()) void copyText(text);
       });
@@ -447,11 +572,16 @@ export function mountShell(options: ShellOptions): ShellView {
     setPhase("detached", { title: "Open in another window", text: "This shell is shown in another browser window or tab now.", action: "Show it here" });
   }
 
+  function waitingText(): { title: string; text: string; action?: string } {
+    if (attempts <= AWAY_AFTER) return { title: "Reconnecting…", text: "The connection to the server was lost. Your shell is still running." };
+    return { title: "The server cannot be reached", text: "Your shell is still running. It comes back here by itself as soon as the connection does.", action: "Try now" };
+  }
+
   function connect(): void {
     if (disposed || finished || !term) return;
     window.clearTimeout(retryTimer);
     closeSocket();
-    setPhase(attempts > 0 ? "reconnecting" : "connecting", attempts > 0 ? { title: "Reconnecting…", text: "The connection to the server was lost. Your shell is still running." } : undefined);
+    setPhase(attempts > 0 ? "reconnecting" : "connecting", attempts > 0 ? waitingText() : undefined);
     const ws = new WebSocket(shellSocketUrl(window.location));
     ws.binaryType = "arraybuffer";
     socket = ws;
@@ -466,6 +596,7 @@ export function mountShell(options: ShellOptions): ShellView {
       if (socket !== ws || !term) return;
       if (typeof event.data !== "string") {
         term.write(new Uint8Array(event.data as ArrayBuffer));
+        news("output");
         return;
       }
       const message = parseShellMessage(event.data);
@@ -477,6 +608,9 @@ export function mountShell(options: ShellOptions): ShellView {
           term.reset();
           info = message.session;
           attempts = 0;
+          lost = false;
+          found = null;
+          readyAt = Date.now();
           setPhase("ready");
           fitSoon();
           if (visible) term.focus();
@@ -484,6 +618,7 @@ export function mountShell(options: ShellOptions): ShellView {
         case "exit":
           term.write(`\r\n\x1b[2m[${message.code === null || message.code === 0 ? "The shell exited." : `The shell exited with code ${message.code}.`}]\x1b[0m\r\n`);
           finished = true;
+          ended.classList.remove("hidden");
           setPhase("ended");
           break;
         case "detached":
@@ -492,8 +627,9 @@ export function mountShell(options: ShellOptions): ShellView {
         case "error":
           if (/no longer open/i.test(message.message)) {
             finished = true;
-            setPhase("ended", { title: "This shell has ended", text: "It was closed on the server, or it exited." });
+            setPhase("ended", { title: "This shell has ended", text: "It was closed on the server, or it exited.", action: "New shell here" });
           } else {
+            lost = false;
             setPhase("failed", { title: "Terminal unavailable", text: message.message, action: "Try again" });
           }
           break;
@@ -505,16 +641,13 @@ export function mountShell(options: ShellOptions): ShellView {
       if (disposed || finished || phase === "detached" || phase === "failed") return;
       // Dropped (network, server restart, sleep): try again with backoff.
       if (!answered && attempts === 0 && !info) {
+        lost = true;
         setPhase("failed", { title: "Terminal unavailable", text: "Could not connect to the terminal. Check that you are still signed in.", action: "Try again" });
-        return;
-      }
-      if (attempts >= MAX_RECONNECTS) {
-        setPhase("failed", { title: "Disconnected", text: "The server could not be reached. Your shell may still be running.", action: "Reconnect" });
         return;
       }
       const delay = reconnectDelay(attempts);
       attempts += 1;
-      setPhase("reconnecting", { title: "Reconnecting…", text: "The connection to the server was lost. Your shell is still running." });
+      setPhase("reconnecting", waitingText());
       retryTimer = window.setTimeout(connect, delay);
     });
   }
