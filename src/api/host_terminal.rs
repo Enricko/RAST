@@ -59,7 +59,7 @@ use crate::{
     state::AppState,
     storage::{self, Access},
     terminal::{valid_session_id, TerminalClient, TerminalError, MAX_SESSIONS},
-    together::shells::{Look, Viewer},
+    together::shells::{Hand, Look, Viewer},
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -502,16 +502,22 @@ async fn show(
 ) {
     let mut session_check = tokio::time::interval(SESSION_CHECK);
     session_check.tick().await;
+    let (page, hands) = viewer.hands();
+    // One at a time: the shell's output goes on while it waits.
+    let mut hand: Option<Hand> = None;
     loop {
         tokio::select! {
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Binary(bytes))) => viewer.typed(bytes.to_vec()).await,
+            permit = hands.reserve(), if hand.is_some() => match (permit, hand.take()) {
+                (Ok(permit), Some(hand)) => permit.send((page, hand)),
+                _ => break,
+            },
+            incoming = socket.recv(), if hand.is_none() => match incoming {
+                Some(Ok(Message::Binary(bytes))) => hand = Some(Hand::Typed(bytes.to_vec())),
                 Some(Ok(Message::Text(text))) => {
                     if let Ok(ClientMessage::Resize { cols, rows }) =
                         serde_json::from_str::<ClientMessage>(text.as_str())
                     {
-                        let (cols, rows) = clamp_size(Some(cols), Some(rows));
-                        viewer.resized(cols, rows).await;
+                        hand = Some(Hand::Size(clamp_size(Some(cols), Some(rows))));
                     }
                 }
                 // The page closed: detach (the shell keeps running).

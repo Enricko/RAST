@@ -19,7 +19,7 @@ use std::{
 
 use axum::{body::Bytes, extract::ws::Message};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     docker::exec::{read_frame, write_frame, Frame, MIN_ROWS},
@@ -33,6 +33,8 @@ const WAITING: usize = 64;
 /// The page somebody types in may hold the shell's output up this long, as a
 /// slow line does; the others get what they missed later.
 const LEAD_WAITS: Duration = Duration::from_secs(10);
+/// The same while others look at the shell too.
+const LEAD_WAITS_BESIDE: Duration = Duration::from_secs(1);
 /// A page that joins sets the size when nobody typed for this long.
 const LEAD_RESTS: Duration = Duration::from_secs(30);
 
@@ -69,14 +71,15 @@ impl Recent {
 }
 
 enum Word {
-    Join(Page, bool),
+    /// (Answered once the page is in: a hub that ends meanwhile does not.)
+    Join(Page, bool, oneshot::Sender<()>),
     Leave(u64),
     /// A page that fell behind took everything that waited for it.
     CaughtUp(u64),
 }
 
 /// What somebody does at a page: it waits when the shell does not take it.
-enum Hand {
+pub enum Hand {
     Typed(Vec<u8>),
     Size((u16, u16)),
 }
@@ -112,16 +115,9 @@ impl Viewer {
         self.out.recv().await
     }
 
-    pub async fn typed(&self, bytes: Vec<u8>) {
-        let _ = self.hub.hands.send((self.p, Hand::Typed(bytes))).await;
-    }
-
-    pub async fn resized(&self, cols: u16, rows: u16) {
-        let _ = self
-            .hub
-            .hands
-            .send((self.p, Hand::Size((cols, rows))))
-            .await;
+    /// The page's hands, and the page: `next` goes on while one waits.
+    pub fn hands(&self) -> (u64, mpsc::Sender<(u64, Hand)>) {
+        (self.p, self.hub.hands.clone())
     }
 }
 
@@ -205,7 +201,9 @@ impl Shells {
         let mut hub = place.lock().await;
         if let Some(hub) = hub.as_ref() {
             let (page, viewer) = self.page(look, hub);
-            if hub.words.send(Word::Join(page, look.visible)).is_ok() {
+            let (inside, joined) = oneshot::channel();
+            let word = Word::Join(page, look.visible, inside);
+            if hub.words.send(word).is_ok() && joined.await.is_ok() {
                 return Ok(viewer);
             }
         }
@@ -394,11 +392,14 @@ impl Shown {
                 if p != self.lead && says_by_itself(&bytes) {
                     return Vec::new();
                 }
-                self.typed = Some(Instant::now());
                 let mut frames = Vec::new();
-                if p != self.lead {
-                    self.lead = p;
-                    frames = self.follow_lead();
+                // (The last keys of a page that is gone go to the shell too.)
+                if self.wants(p).is_some() {
+                    self.typed = Some(Instant::now());
+                    if p != self.lead {
+                        self.lead = p;
+                        frames = self.follow_lead();
+                    }
                 }
                 frames.push(Frame::Data(bytes));
                 frames
@@ -410,6 +411,11 @@ impl Shown {
     async fn show(&mut self, bytes: Vec<u8>) {
         self.recent.push(&bytes);
         let data = Bytes::from(bytes);
+        let patience = if self.pages.len() > 1 {
+            LEAD_WAITS_BESIDE
+        } else {
+            LEAD_WAITS
+        };
         for page in &self.pages {
             if page.behind.load(Ordering::Acquire) {
                 continue;
@@ -422,7 +428,7 @@ impl Shown {
             // on a slow line does. Others skip some, and get it later.
             let waited = page.p == self.lead
                 && matches!(
-                    tokio::time::timeout(LEAD_WAITS, page.out.send(message)).await,
+                    tokio::time::timeout(patience, page.out.send(message)).await,
                     Ok(Ok(()))
                 );
             if !waited {
@@ -487,22 +493,45 @@ async fn run(
             }
         }
     });
-    'shown: while !shown.pages.is_empty() {
+    // Writing waits when the shell takes nothing: in a task of its own, so
+    // that the output goes on meanwhile.
+    let (to_shell, mut typed) = mpsc::channel::<Frame>(1);
+    tokio::spawn(async move {
+        while let Some(frame) = typed.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+        // Ending the connection without a close frame detaches: the shell
+        // runs on.
+    });
+    let mut waiting: VecDeque<Frame> = VecDeque::new();
+    while !shown.pages.is_empty() {
         let frames = tokio::select! {
             word = words.recv() => match word {
                 None => break,
-                Some(Word::Join(page, visible)) => shown.welcome(page, visible),
+                Some(Word::Join(page, visible, inside)) => {
+                    let _ = inside.send(());
+                    shown.welcome(page, visible)
+                }
                 Some(Word::Leave(p)) => shown.leave(p),
                 Some(Word::CaughtUp(p)) => {
                     shown.catch_up(p);
-                    continue;
+                    Vec::new()
                 }
             },
-            Some((p, hand)) = hands.recv() => shown.hand(p, hand),
+            Some((p, hand)) = hands.recv(), if waiting.len() < WAITING => shown.hand(p, hand),
+            permit = to_shell.reserve(), if !waiting.is_empty() => {
+                let Ok(permit) = permit else { break };
+                if let Some(frame) = waiting.pop_front() {
+                    permit.send(frame);
+                }
+                Vec::new()
+            }
             frame = output.recv() => match frame.flatten() {
                 Some(Frame::Data(bytes)) => {
                     shown.show(bytes).await;
-                    continue;
+                    Vec::new()
                 }
                 Some(Frame::Detached) => {
                     shown.tell_all(&json!({"type": "detached"}));
@@ -519,15 +548,21 @@ async fn run(
                 }
             },
         };
-        for frame in &frames {
-            if write_frame(&mut writer, frame).await.is_err() {
-                break 'shown;
+        waiting.extend(frames);
+    }
+    pump.abort();
+    // What was typed right before the last page left.
+    while let Ok((p, hand)) = hands.try_recv() {
+        waiting.extend(shown.hand(p, hand));
+    }
+    let _ = tokio::time::timeout(LEAD_WAITS_BESIDE, async {
+        for frame in waiting {
+            if to_shell.send(frame).await.is_err() {
+                break;
             }
         }
-    }
-    // Ending the connection without a close frame detaches: the shell runs on.
-    drop(writer);
-    pump.abort();
+    })
+    .await;
 }
 
 fn resize((cols, rows): (u16, u16)) -> Frame {
@@ -594,6 +629,11 @@ mod tests {
         }
     }
 
+    async fn types(viewer: &Viewer, bytes: Vec<u8>) {
+        let (p, hands) = viewer.hands();
+        assert!(hands.send((p, Hand::Typed(bytes))).await.is_ok());
+    }
+
     async fn heard(helper: &mut UnixStream) -> Frame {
         tokio::time::timeout(Duration::from_secs(5), read_frame(helper))
             .await
@@ -616,7 +656,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes(&mut one).await, b"$ ls\r\na b\r\n$ ");
-        one.typed(b"x".to_vec()).await;
+        types(&one, b"x".to_vec()).await;
         assert_eq!(heard(&mut helper).await, Frame::Data(b"x".to_vec()));
 
         // A second page gets what was shown, and the size somebody types at.
@@ -641,9 +681,9 @@ mod tests {
         assert_eq!(bytes(&mut two).await, b"hi");
 
         // What a terminal answers by itself comes from one page only.
-        two.typed(b"\x1b[?1;2c".to_vec()).await;
+        types(&two, b"\x1b[?1;2c".to_vec()).await;
         // Whoever types has the size.
-        two.typed(b"y".to_vec()).await;
+        types(&two, b"y".to_vec()).await;
         assert_eq!(heard(&mut helper).await, resize((50, 60)));
         assert_eq!(heard(&mut helper).await, Frame::Data(b"y".to_vec()));
         assert_eq!(word(&mut one).await["mine"], false);
@@ -669,7 +709,7 @@ mod tests {
         let shells = Shells::default();
         let (session, mut helper) = shell();
         let mut one = shells.opened(key(), look(80, 24), session, || {}).await;
-        one.typed(b"x".to_vec()).await;
+        types(&one, b"x".to_vec()).await;
         heard(&mut helper).await;
         let mut slow = shells
             .join(key(), look(80, 24), never(), || {})
@@ -696,6 +736,76 @@ mod tests {
             }
         }
         assert_eq!(screen, [b"\x1bc".as_slice(), &all].concat());
+    }
+
+    #[tokio::test]
+    async fn output_goes_on_while_the_shell_takes_nothing() {
+        let shells = Shells::default();
+        let (session, helper) = shell();
+        let mut one = shells.opened(key(), look(80, 24), session, || {}).await;
+        word(&mut one).await;
+        // Nobody reads what is typed: more than the connection holds.
+        let (mut taken, mut said) = tokio::io::split(helper);
+        let (p, hands) = one.hands();
+        let typing = tokio::spawn(async move {
+            for _ in 0..200 {
+                let word = (p, Hand::Typed(vec![b'x'; 32 * 1024]));
+                assert!(hands.send(word).await.is_ok());
+            }
+        });
+        for line in 0..20 {
+            let text = format!("line {line}\r\n").into_bytes();
+            write_frame(&mut said, &Frame::Data(text.clone()))
+                .await
+                .unwrap();
+            assert_eq!(bytes(&mut one).await, text);
+        }
+        assert!(!typing.is_finished(), "it waits for the shell");
+        // It takes all of it once it reads again.
+        for _ in 0..200 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut taken)).await;
+            assert!(matches!(frame, Ok(Ok(Some(Frame::Data(_))))));
+        }
+        typing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_last_keys_arrive_when_the_page_is_closed_at_once() {
+        for _ in 0..30 {
+            let shells = Shells::default();
+            let (session, mut helper) = shell();
+            let mut one = shells.opened(key(), look(80, 24), session, || {}).await;
+            word(&mut one).await;
+            types(&one, b"make install".to_vec()).await;
+            types(&one, b"\r".to_vec()).await;
+            drop(one);
+            assert_eq!(
+                heard(&mut helper).await,
+                Frame::Data(b"make install".to_vec())
+            );
+            assert_eq!(heard(&mut helper).await, Frame::Data(b"\r".to_vec()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_comes_when_the_last_one_goes_is_let_in() {
+        let shells = Arc::new(Shells::default());
+        let (session, first) = shell();
+        let mut one = shells.opened(key(), look(80, 24), session, || {}).await;
+        word(&mut one).await;
+        let mut kept = vec![first];
+        for _ in 0..40 {
+            let (session, helper) = shell();
+            kept.push(helper);
+            let attach = async { Ok(session) };
+            let (shells, old) = (shells.clone(), one);
+            let (next, ()) = tokio::join!(
+                shells.join(key(), look(80, 24), attach, || {}),
+                async move { drop(old) }
+            );
+            one = next.unwrap();
+            assert_eq!(word(&mut one).await["type"], "ready");
+        }
     }
 
     #[tokio::test]
