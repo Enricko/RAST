@@ -154,6 +154,8 @@ this file by `scripts/changelog-section.sh`.
   systemd ended it after 30 seconds, with the desktop away meanwhile. Requests
   now get 3 seconds to finish and all apps together 3 more, and RAST no longer
   starts an app again while it stops itself.
+- **RAST's log** no longer gets a warning for every subfolder of a deleted
+  folder that was being watched.
 - **A web app that stops right after its start** is reported with the line that
   names the error, such as "Cannot find module 'express'". RAST kept the last 15
   lines, which for Node.js are the end of its own stack.

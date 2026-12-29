@@ -2600,8 +2600,14 @@ mod tests {
              \u{20} code: 'MODULE_NOT_FOUND',\n  requireStack: [ '/app/server.js' ]\n}\n\nNode.js v22.21.1",
         );
         let said = last_words(&node);
-        assert!(said.contains("Error: Cannot find module 'nodemailer'"), "{said}");
-        assert!(said.contains("at Object.<anonymous> (/app/server.js:1:1)"), "{said}");
+        assert!(
+            said.contains("Error: Cannot find module 'nodemailer'"),
+            "{said}"
+        );
+        assert!(
+            said.contains("at Object.<anonymous> (/app/server.js:1:1)"),
+            "{said}"
+        );
         assert!(!said.contains("_resolveFilename"), "{said}");
         assert!(!said.contains("throw err;"), "{said}");
         assert!(said.lines().count() <= TOLD_LINES);
