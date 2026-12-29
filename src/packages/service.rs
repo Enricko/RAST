@@ -64,6 +64,9 @@ pub struct CatalogStatus {
     pub checked_at: Option<i64>,
     pub last_attempt_at: Option<i64>,
     pub last_error: Option<String>,
+    /// The last check found no way to the catalog (no internet, say): what
+    /// is known stays, and the next check comes by itself.
+    pub unreachable: bool,
     pub interval_minutes: u64,
     pub next_check_at: Option<i64>,
     pub stale: bool,
@@ -851,6 +854,10 @@ impl PackageManager {
             (_, Some(t)) => Some(t + interval_ms),
             (_, None) => None,
         };
+        status.unreachable = status
+            .last_error
+            .as_deref()
+            .is_some_and(super::net::could_not_ask);
         status.stale = status.expired
             || status.sequence.is_none()
             || status.last_error.is_some()

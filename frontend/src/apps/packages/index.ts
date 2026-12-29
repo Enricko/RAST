@@ -732,6 +732,10 @@ class PackageCenterApp {
     } else if (!c) {
       kind = "checking";
       title = "Loading…";
+    } else if (c.unreachable) {
+      kind = "warn";
+      title = "No connection";
+      detail = c.checkedAt ? `Checked ${relativeTime(c.checkedAt)}` : "Tries again by itself";
     } else if (c.sequence == null) {
       kind = "error";
       title = "Catalog not verified";
@@ -1325,13 +1329,22 @@ class PackageCenterApp {
       notes.push(banner("info", "Read-only access", "Installing and changing versions requires an administrator."));
     }
     const catalog = overview.catalog;
-    const checkAction = () => {
+    const checkAction = (label = "Check for updates") => {
       if (this.readOnly) return undefined;
-      const btn = h("button", { class: "btn btn-sm btn-secondary banner-action", type: "button" }, "Check for updates");
+      const btn = h("button", { class: "btn btn-sm btn-secondary banner-action", type: "button" }, label);
       btn.addEventListener("click", () => void this.checkNow());
       return btn;
     };
-    if (catalog.sequence == null) {
+    if (catalog.unreachable && (catalog.sequence == null || catalog.expired)) {
+      notes.push(
+        banner(
+          "warning",
+          "The app catalog cannot be reached right now",
+          "RAST tries again by itself. Installed apps go on working; new ones show up here once the connection is back.",
+          checkAction("Try now"),
+        ),
+      );
+    } else if (catalog.sequence == null) {
       notes.push(
         banner(
           catalog.lastError ? "error" : "info",
