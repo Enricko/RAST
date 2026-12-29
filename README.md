@@ -65,6 +65,10 @@ Each link leads to RAST and that tool side by side, with when to choose which. T
 
 ## What you get
 
+Work together: open your desktop on several devices and everybody on it sees the
+others' pointers, windows that move while they are dragged and text as it is
+typed, as in Figma. See [Together on one desktop](docs/USER-GUIDE.md#together-on-one-desktop).
+
 ### Built-in apps
 
 | App | What it does |

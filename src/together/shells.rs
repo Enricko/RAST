@@ -602,8 +602,8 @@ mod tests {
             .expect("still connected")
     }
 
-    fn never() -> impl Future<Output = Result<HostSession, TerminalError>> {
-        async { panic!("the shell is shown already") }
+    async fn never() -> Result<HostSession, TerminalError> {
+        panic!("the shell is shown already")
     }
 
     #[tokio::test]
