@@ -52,7 +52,7 @@ pub async fn listen_until(
 ) -> std::io::Result<()> {
     let (stopping, asked) = tokio::sync::oneshot::channel();
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
-    let serving = axum::serve(listener, service)
+    let serving = axum::serve(crate::net::watched(listener), service)
         .with_graceful_shutdown(async move {
             stop.await;
             let _ = stopping.send(());

@@ -91,6 +91,7 @@ impl AppState {
             crate::storage::Storage::new(&config)
                 .map_err(|e| AppError::internal(format!("cannot initialise storage: {e}")))?,
         );
+        crate::storage::quota::release_all(&db).await?;
         let docker = crate::docker::DockerManager::new(&config);
 
         let config_worker_socket = config.worker_socket.clone();
@@ -101,6 +102,7 @@ impl AppState {
             events.clone(),
             jobs.clone(),
         );
+        packages.attach_docker(docker.clone());
         // Restores the catalog check state and starts the periodic checker.
         packages.start().await;
         // The server's ID, made at the first start (see `server_id`).
@@ -116,6 +118,8 @@ impl AppState {
             storage.clone(),
             config.clone(),
         );
+        // Files that were cut off before they were finished.
+        crate::storage::leftovers::spawn(storage.clone(), config.clone());
         // Scheduled backups (disabled until the operator enables them).
         crate::backup::schedule::spawn(db.clone(), config.clone(), jobs.clone(), events.clone());
         // Realtime filesystem watcher (external File Station changes).
@@ -288,6 +292,8 @@ fn spawn_maintenance(
                 if let Err(e) = crate::auth::totp::cleanup_expired(&db).await {
                     tracing::warn!(error = %e, "2FA challenge cleanup failed");
                 }
+                // Uploads nobody goes on with: their parts and their space.
+                storage.cleanup_expired_uploads(&db).await;
                 if let Err(e) = crate::storage::links::sweep_expired(&db).await {
                     tracing::warn!(error = %e, "expired share link cleanup failed");
                 }

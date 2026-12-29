@@ -677,7 +677,7 @@ pub async fn run(cfg: Config) -> Result<std::process::ExitCode, Box<dyn std::err
     let listener = listen(bind)?;
     tracing::info!("web apps' domains on http://{bind} (rast domains)");
     let service = router(front).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, service)
+    axum::serve(crate::net::watched(listener), service)
         .with_graceful_shutdown(async {
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

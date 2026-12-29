@@ -523,6 +523,7 @@ async fn dispatch(action: ValidatedAction, options: &WorkerOptions) -> Result<Va
             WorkerOp::Version => docker_version(options).await,
             WorkerOp::Info => docker_info(options).await,
             WorkerOp::PsAll => docker_ps_all(options).await,
+            WorkerOp::PackageFolders => docker_package_folders(options).await,
             WorkerOp::Stats => docker_stats(options).await,
             WorkerOp::ImageList => docker_image_list(options).await,
             WorkerOp::ImagePrune => docker_image_prune(options).await,
@@ -826,6 +827,35 @@ async fn docker_info(options: &WorkerOptions) -> Result<Value, WorkerError> {
 async fn docker_ps_all(options: &WorkerOptions) -> Result<Value, WorkerError> {
     let containers = project_or_all_containers(options, None).await?;
     Ok(json!({"items": containers}))
+}
+
+/// The version folders of App Center's packages among the mounts of every
+/// container: `{folders: ["<data>/packages/runtimes/<id>/<version>"]}`.
+async fn docker_package_folders(options: &WorkerOptions) -> Result<Value, WorkerError> {
+    let args = os_args(&["ps", "-a", "--no-trunc", "--format", "{{.Mounts}}"]);
+    let output = run_docker(options, args, None, options.quick_timeout, MAX_CMD_OUTPUT).await?;
+    if !output.success {
+        return Err(WorkerError::unavailable(format!(
+            "docker is not reachable: {}",
+            stderr_summary(&output)
+        )));
+    }
+    let folders: std::collections::BTreeSet<String> = output
+        .stdout
+        .split([',', '\n'])
+        .filter_map(version_folder)
+        .collect();
+    Ok(json!({"folders": folders}))
+}
+
+/// The version folder that `mount` is or lies in.
+fn version_folder(mount: &str) -> Option<String> {
+    const RUNTIMES: &str = "/packages/runtimes/";
+    let mount = mount.trim();
+    let inside = mount.find(RUNTIMES)? + RUNTIMES.len();
+    let mut parts = mount[inside..].split('/').filter(|part| !part.is_empty());
+    let (package, version) = (parts.next()?, parts.next()?);
+    Some(format!("{}{package}/{version}", &mount[..inside]))
 }
 
 async fn project_containers(
@@ -1632,6 +1662,29 @@ mod tests {
                 server.abort();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn package_folders_are_the_mounted_versions_and_nothing_else() {
+        let env = TestEnv::start(
+            r#"#!/bin/sh
+printf '%s\n' \
+  '/srv/rast/homes/admin,/data/packages/runtimes/code-server/4.96.4,/run/rast/code/1/passwd' \
+  '/data/packages/bin,/data/packages/runtimes' \
+  '' \
+  '/data/packages/runtimes/mysql/8.4.13.1/lib,shop_data' \
+  '/data/packages/runtimes/code-server/4.96.4'
+"#,
+        )
+        .await;
+        let answer = env.call(WorkerRequest::new(WorkerOp::PackageFolders)).await;
+        assert_eq!(
+            answer.data.unwrap(),
+            json!({"folders": [
+                "/data/packages/runtimes/code-server/4.96.4",
+                "/data/packages/runtimes/mysql/8.4.13.1",
+            ]})
+        );
     }
 
     async fn wait_for_socket(socket: &Path) {

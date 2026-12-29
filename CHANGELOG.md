@@ -92,6 +92,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Old versions of apps go with an update.** App Center kept every version of
+  every app: VS Code alone is 600 MB each. Now an app has the version in use and
+  the one before it, for going back. A server that has old versions already asks
+  once: App Center → Installed shows how much they take, with **Remove**.
+  Versions that somebody's program still runs in stay, and so do developer
+  tools, of which several are used side by side.
+- `rast update` keeps the two programs before the new one, where it kept all.
 - **Activity Logs in plain words**: "Budi signed in" in place of
   `auth.login`, repeated actions in one line, filters for people, apps and
   problems, and older pages while you scroll. New actions appear without moving
@@ -134,6 +141,26 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Closed windows end what they started.** Every Terminal that was closed went
+  on asking the server every 10 seconds, Notepad kept a timer, and RAST Browser
+  and RAST DB Studio their connections, until the page was loaded again.
+- **Memory for sign-ins goes back.** Checking a password takes 19 MB for a
+  moment, and RAST kept that for every one that was checked at the same time:
+  200 MB after ten people. A flood of sign-ins now waits its turn as well.
+- **A backup that was cut off no longer stops all later ones.** After a restart
+  or a power cut during a backup, RAST said "another backup is already running"
+  for good.
+- **Uploads that were cut off give their space back.** What an upload had
+  reserved stayed taken after a restart, up to a full quota with nothing in it.
+  Unfinished files of uploads, copies, zips and backups are found and removed;
+  they were hidden, so nobody could.
+- **Connections of visitors who vanished end.** A laptop that was closed kept
+  its connection to a web app, and VS Code running, without end.
+- A page that asks an app which cannot start gets its answer at once after the
+  first try. Each request waited 15 seconds, and six of them held up the whole
+  desktop.
+- `rast restore --from-s3` removes the downloaded backup also when the restore
+  fails.
 - **Backups you made stay until you delete them.** The clean-up of automatic
   backups also removed those made by hand, after 7 days or when there were more
   than 7, even with automatic backups turned off. It now removes only what the

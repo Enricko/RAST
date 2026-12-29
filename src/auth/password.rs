@@ -1,6 +1,9 @@
 //! Password hashing (Argon2id) and password policy.
 
+use std::sync::LazyLock;
+
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::error::{AppError, AppResult};
 
@@ -31,20 +34,41 @@ pub fn hash_password(password: &str) -> AppResult<String> {
     Ok(hash.to_string())
 }
 
+/// A turn at hashing. Each takes 19 MB and a processor core for some
+/// hundredths of a second, so only a few run at the same time and the others
+/// wait: a flood of sign-ins from many addresses takes neither the memory
+/// nor the processor from everything else.
+async fn turn() -> SemaphorePermit<'static> {
+    static TURNS: LazyLock<Semaphore> = LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        Semaphore::new((cores / 2).clamp(1, 4))
+    });
+    TURNS.acquire().await.expect("never closed")
+}
+
 /// Hash on the blocking thread pool so the async runtime is never stalled.
 pub async fn hash_password_async(password: String) -> AppResult<String> {
-    tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| AppError::internal(format!("password hashing task failed: {e}")))?
+    let turn = turn().await;
+    tokio::task::spawn_blocking(move || {
+        // Kept until it is done, also when the request is gone by then.
+        let _turn = turn;
+        hash_password(&password)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("password hashing task failed: {e}")))?
 }
 
 /// Verify a password against a PHC string on the blocking thread pool.
 ///
 /// Returns `Ok(false)` for a mismatch and `Err` only for malformed hashes.
 pub async fn verify_password_async(password: String, phc: String) -> AppResult<bool> {
-    tokio::task::spawn_blocking(move || verify_password(&password, &phc))
-        .await
-        .map_err(|e| AppError::internal(format!("password verification task failed: {e}")))?
+    let turn = turn().await;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        verify_password(&password, &phc)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("password verification task failed: {e}")))?
 }
 
 /// Synchronous verification (used by CLI paths).
@@ -154,6 +178,12 @@ mod tests {
 
     #[tokio::test]
     async fn async_hash_offloads() {
+        // More at the same time than get a turn at once: all are answered.
+        let mut many = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            many.spawn(hash_password_async("Another-Good-Pass1!".to_string()));
+        }
+        assert!(many.join_all().await.iter().all(Result::is_ok));
         let phc = hash_password_async("Another-Good-Pass1!".to_string())
             .await
             .unwrap();

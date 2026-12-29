@@ -395,11 +395,7 @@ where
         let from_app = hyper::upgrade::on(&mut incoming);
         tokio::spawn(async move {
             if let (Ok(browser), Ok(app)) = tokio::join!(from_browser, from_app) {
-                let _ = tokio::io::copy_bidirectional(
-                    &mut TokioIo::new(browser),
-                    &mut TokioIo::new(app),
-                )
-                .await;
+                crate::net::tunnel(TokioIo::new(browser), TokioIo::new(app)).await;
             }
         });
         let mut response = Response::new(Body::empty());

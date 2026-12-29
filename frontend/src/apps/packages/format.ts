@@ -376,6 +376,12 @@ export function shortSha(sha: string | undefined | null): string {
   return sha ? `${sha.slice(0, 12)}…` : "";
 }
 
+/** `VS Code, Circuit Studio and 9 more`. */
+export function someOf(names: string[], shown = 2): string {
+  if (names.length <= shown + 1) return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names.join("");
+  return `${names.slice(0, shown).join(", ")} and ${names.length - shown} more`;
+}
+
 /** Stable accent colour for a package monogram. */
 export function monogramColor(id: string): string {
   const known: Record<string, string> = {

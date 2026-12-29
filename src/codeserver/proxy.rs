@@ -509,12 +509,11 @@ async fn websocket(
         let (Ok(browser), Ok(code)) = tokio::join!(from_browser, from_code) else {
             return;
         };
-        let (mut browser, mut code) = (TokioIo::new(browser), TokioIo::new(code));
         // Signing out, a revoked session, a new role or a lost grant ends
         // the connection (the window shows code-server's reconnect prompt,
         // whose retry then meets RAST's sign-in).
         tokio::select! {
-            _ = tokio::io::copy_bidirectional(&mut browser, &mut code) => {}
+            () = crate::net::tunnel(TokioIo::new(browser), TokioIo::new(code)) => {}
             _ = watch_session(&state, program, &user) => {
                 tracing::info!(user = user.id, program = program.name, "closing a workspace connection: signed out or no access");
             }

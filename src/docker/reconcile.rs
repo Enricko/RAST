@@ -317,7 +317,7 @@ async fn observe(db: &SqlitePool, docker: &DockerManager) -> Observation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::docker::protocol::{WorkerOp, WorkerRequest, WorkerResponse};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -566,12 +566,12 @@ mod tests {
     // (fake worker socket), real SQLite database, real EventBus.
     // ------------------------------------------------------------------
 
-    enum Reply {
+    pub(crate) enum Reply {
         Ok(Value),
         Error(&'static str, &'static str),
     }
 
-    fn fake_worker(
+    pub(crate) fn fake_worker(
         socket: std::path::PathBuf,
         handler: impl Fn(WorkerRequest) -> Reply + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
@@ -624,7 +624,7 @@ mod tests {
         })
     }
 
-    fn manager_config(
+    pub(crate) fn manager_config(
         data_dir: &std::path::Path,
         socket: &std::path::Path,
     ) -> crate::config::Config {

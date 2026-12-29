@@ -78,6 +78,9 @@ pub enum WorkerOp {
     Info,
     /// `docker ps -a` for every container on the host.
     PsAll,
+    /// The folders of App Center's installed versions that a container has
+    /// mounted, also a stopped one.
+    PackageFolders,
     /// Containers belonging to one managed Compose project.
     Ps,
     /// Containers belonging to one managed Compose project (alias with
@@ -145,6 +148,7 @@ impl WorkerOp {
             Self::Version => "version",
             Self::Info => "info",
             Self::PsAll => "ps-all",
+            Self::PackageFolders => "package-folders",
             Self::Ps => "ps",
             Self::AppContainers => "app-containers",
             Self::ComposeValidate => "compose-validate",
@@ -180,6 +184,7 @@ impl WorkerOp {
             Self::Version
             | Self::Info
             | Self::PsAll
+            | Self::PackageFolders
             | Self::Ps
             | Self::AppContainers
             | Self::ComposeValidate
@@ -425,6 +430,7 @@ pub fn validate_request(req: &WorkerRequest, apps_dir: &Path) -> Result<Validate
         WorkerOp::Version
         | WorkerOp::Info
         | WorkerOp::PsAll
+        | WorkerOp::PackageFolders
         | WorkerOp::Stats
         | WorkerOp::ImageList
         | WorkerOp::ImagePrune

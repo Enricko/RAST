@@ -76,6 +76,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/packages/services/{id}/install", post(install_service))
         .route("/api/packages/services/{id}/update", post(update_service))
         .route("/api/packages/apps/{id}", delete(uninstall_app))
+        .route("/api/packages/old-versions", delete(remove_old_versions))
         .route("/api/packages/{id}", get(package).delete(uninstall))
         .route("/api/packages/{id}/install", post(install))
         .route("/api/packages/{id}/update", post(update))
@@ -432,6 +433,16 @@ pub async fn remove_version(
     }
     state.packages.remove_version(&user, &id, &version).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// DELETE /api/packages/old-versions — what updates of apps left behind, and
+/// from now on with every update.
+pub async fn remove_old_versions(
+    State(state): State<AppState>,
+    PackageManager(user): PackageManager,
+) -> AppResult<Json<Value>> {
+    let job_id = state.packages.remove_old_versions(&user).await?;
+    Ok(Json(json!({ "jobId": job_id })))
 }
 
 #[derive(Debug, Deserialize)]

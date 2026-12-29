@@ -84,7 +84,7 @@ pub struct GithubUpdate {
 }
 
 /// Releases the per-package lock when an operation ends.
-struct BusyGuard {
+pub(super) struct BusyGuard {
     busy: Arc<Mutex<HashSet<String>>>,
     id: String,
 }
@@ -99,9 +99,9 @@ impl Drop for BusyGuard {
 
 pub struct PackageManager {
     config: Arc<Config>,
-    db: SqlitePool,
-    events: EventBus,
-    jobs: Arc<JobManager>,
+    pub(super) db: SqlitePool,
+    pub(super) events: EventBus,
+    pub(super) jobs: Arc<JobManager>,
     pub layout: Layout,
     pub host: HostInfo,
     keys: Vec<TrustedKey>,
@@ -123,6 +123,8 @@ pub struct PackageManager {
     /// Revokes an uninstalled app's hardware grants and leases; set once by
     /// `AppState::new`.
     hardware: std::sync::OnceLock<Arc<crate::hardware::Hardware>>,
+    /// Says which old versions containers still use; set like `hardware`.
+    pub(super) docker: std::sync::OnceLock<Arc<crate::docker::DockerManager>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +327,9 @@ pub struct Overview {
     pub packages: Vec<PackageView>,
     pub counts: BTreeMap<String, usize>,
     pub can_manage: bool,
+    /// What earlier updates left behind, for those who can remove it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_versions: Option<super::old_versions::OldVersions>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,6 +415,7 @@ impl PackageManager {
             busy: Arc::new(Mutex::new(HashSet::new())),
             check_lock: tokio::sync::Mutex::new(()),
             hardware: std::sync::OnceLock::new(),
+            docker: std::sync::OnceLock::new(),
             config,
             db,
             events,
@@ -420,6 +426,11 @@ impl PackageManager {
     /// Lets an uninstall revoke the app's hardware grants and leases.
     pub fn attach_hardware(&self, hardware: Arc<crate::hardware::Hardware>) {
         let _ = self.hardware.set(hardware);
+    }
+
+    /// Lets the clean-up of old versions leave those that containers use.
+    pub fn attach_docker(&self, docker: Arc<crate::docker::DockerManager>) {
+        let _ = self.docker.set(docker);
     }
 
     /// Shims of imported packages that an older RAST put among the official
@@ -457,6 +468,7 @@ impl PackageManager {
         self.recover_displaced().await;
         self.separate_imported_shims().await;
         self.refresh_mirror_launchers().await;
+        self.settle_old_versions().await;
         let me = self.clone();
         tokio::spawn(async move { me.refresh_system().await });
         self.watch_host();
@@ -1347,6 +1359,11 @@ impl PackageManager {
             packages,
             counts,
             can_manage,
+            old_versions: if can_manage {
+                self.old_versions_to_ask_about().await?
+            } else {
+                None
+            },
         })
     }
 
@@ -1825,7 +1842,7 @@ impl PackageManager {
     // Install / update
     // -----------------------------------------------------------------------
 
-    fn lock(&self, id: &str, label: &str) -> AppResult<BusyGuard> {
+    pub(super) fn lock(&self, id: &str, label: &str) -> AppResult<BusyGuard> {
         let mut set = self
             .busy
             .lock()
@@ -2180,6 +2197,9 @@ impl PackageManager {
                     "package.changed",
                     json!({"packageId": manifest.id, "version": manifest.version, "reason": "installed", "jobId": ctx.id}),
                 );
+                if became_default {
+                    self.after_update(&actor, &manifest.id);
+                }
                 if let Some(app) = manifest.app.as_ref().filter(|_| first_install) {
                     crate::appearance::app_install_changed(
                         &self.db,

@@ -573,6 +573,20 @@
   background: var(--surface-hover);
 }
 
+/* A row about the server, not an app to open. */
+.ac-row.is-plain {
+  cursor: default;
+}
+
+.ac-row.is-plain:hover {
+  background: none;
+}
+
+.ac-row-title {
+  font-size: 14.5px;
+  font-weight: 650;
+}
+
 .ac-row .pkg-icon {
   --pkg-size: 40px;
 }
