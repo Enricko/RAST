@@ -232,15 +232,39 @@ export function groupState(group: ContainerGroup): GroupState {
     };
   }
   if (total === 0) return { running, total, label: "Stopped", tone: "idle" };
+  const sick = group.containers.find((c) => healthOf(c) === "unhealthy");
+  if (sick) return { running, total, label: "Unhealthy", tone: "error" };
   if (running === total) return { running, total, label: total > 1 ? `Running (${running}/${total})` : "Running", tone: "ok" };
   if (running === 0) {
-    const restarting = group.containers.some((c) => c.state === "restarting");
-    return { running, total, label: restarting ? "Restarting" : "Stopped", tone: restarting ? "warn" : "idle" };
+    if (group.containers.some((c) => c.state === "restarting")) return { running, total, label: "Restarting", tone: "warn" };
+    const failed = group.containers.find((c) => failedCode(c) !== null);
+    return { running, total, label: failed ? "Failed" : "Stopped", tone: failed ? "error" : "idle" };
   }
   return { running, total, label: `Running (${running}/${total})`, tone: "warn" };
 }
 
-export function containerTone(container: { state: string }): GroupState["tone"] {
+type StateText = { state: string; status?: string };
+
+/** What the container's own check says: "Up 3 minutes (unhealthy)". */
+export function healthOf(container: StateText): "healthy" | "unhealthy" | "starting" | null {
+  const found = /\((healthy|unhealthy|health: starting)\)/.exec(container.status ?? "")?.[1];
+  return found === "health: starting" ? "starting" : ((found as "healthy" | "unhealthy" | undefined) ?? null);
+}
+
+/** Codes of a program that ended when it was asked to: 0, Ctrl+C, a stop, a stop that took too long. */
+const ASKED_TO_END = new Set([0, 130, 137, 143]);
+
+/** The code a container's program failed with; `null` when it was stopped or runs. */
+export function failedCode(container: StateText): number | null {
+  if (container.state !== "exited") return null;
+  const code = /Exited \((-?\d+)\)/.exec(container.status ?? "")?.[1];
+  return code === undefined || ASKED_TO_END.has(Number(code)) ? null : Number(code);
+}
+
+export function containerTone(container: StateText): GroupState["tone"] {
+  const health = healthOf(container);
+  if (health === "unhealthy" || failedCode(container) !== null) return "error";
+  if (health === "starting") return "warn";
   switch (container.state) {
     case "running":
       return "ok";
@@ -255,13 +279,18 @@ export function containerTone(container: { state: string }): GroupState["tone"] 
   }
 }
 
-/** "Running", "Exited (137)", "Paused"… from `docker ps` state + status. */
-export function containerStateLabel(container: { state: string; status?: string }): string {
+/** "Running", "Unhealthy", "Stopped", "Failed (3)"… from `docker ps` state + status. */
+export function containerStateLabel(container: StateText): string {
   const state = container.state || "unknown";
   if (state === "exited") {
-    const code = /Exited \((-?\d+)\)/.exec(container.status ?? "")?.[1];
-    return code !== undefined ? `Exited (${code})` : "Exited";
+    const code = failedCode(container);
+    if (code !== null) return `Failed (${code})`;
+    // Ended by force: a stop that took too long, or a lack of memory.
+    return /Exited \(137\)/.test(container.status ?? "") ? "Stopped (137)" : "Stopped";
   }
+  const health = healthOf(container);
+  if (health === "unhealthy") return "Unhealthy";
+  if (health === "starting") return "Starting";
   return state.charAt(0).toUpperCase() + state.slice(1);
 }
 
