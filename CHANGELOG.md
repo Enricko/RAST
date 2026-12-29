@@ -16,8 +16,9 @@ this file by `scripts/changelog-section.sh`.
   same time, as in Figma. You see each other's pointers with their names,
   windows move while somebody drags them, and text appears as it is typed, in
   the fields of every app and in Notepad's documents, where everybody types in
-  the same text and undo takes back your own words only. Circles in the taskbar
-  show who is here; click them to follow somebody, say a few words beside your
+  the same text and undo takes back your own words only. What a device typed
+  while it was offline goes in when it is back. Circles in the taskbar show who
+  is here; click them to follow somebody, say a few words beside your
   pointer or give yourself a name. The window you work in stays in front of you.
   A page that is alone has no connection for this, so it costs nothing then.
 - **A shell in Terminal shows on every device at once**, and everybody may type
