@@ -1,17 +1,26 @@
 // Where a person is in a web app's document, when others add lines to it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { candidates, moved, placeInPdf, placeInWord } from "../src/core/web-place";
+import { candidates, placeInPdf, placeInWord } from "../src/core/web-place";
 
-test("a paragraph is looked for where the lines went", () => {
+test("a paragraph is looked for where its lines went", () => {
   const before = ["a", "b", "c", "d"];
-  // A line above the caret's paragraph, below it, none, one less.
-  assert.deepEqual(candidates(2, moved(before, ["a", "new", "b", "c", "d"])), [3, 2]);
-  assert.deepEqual(candidates(1, moved(before, ["a", "b", "c", "new", "d"])), [1, 2]);
-  assert.deepEqual(candidates(2, moved(before, before)), [2]);
-  assert.deepEqual(candidates(3, moved(before, ["b", "c", "d"])), [2, 3]);
-  // Never above the first.
-  assert.deepEqual(candidates(0, moved(before, ["d"])), [0]);
+  const first = (index: number, after: string[]): number | undefined => candidates(index, before[index]!, before, after)[0];
+  // A line above it, below it, none, one less.
+  assert.equal(first(2, ["a", "new", "b", "c", "d"]), 3);
+  assert.equal(first(1, ["a", "b", "c", "new", "d"]), 1);
+  assert.equal(first(2, before), 2);
+  assert.equal(first(3, ["b", "c", "d"]), 2);
+  // One at the top and two at the end: only the first moves it.
+  assert.equal(first(2, ["new", "a", "b", "c", "d", "more", "more"]), 3);
+  // Between two changes, with the same words elsewhere, too.
+  assert.equal(candidates(2, "c", before, ["c", "new", "a", "b", "c", "x", "d"])[0], 4);
+  // Never above the first, and never without a place.
+  assert.deepEqual(candidates(0, "a", before, ["d"]), [0]);
+  assert.ok(candidates(2, null, before, ["x"]).includes(2));
+  // Paragraphs are counted, lines are looked at: a table of nine lines stands above.
+  const rows = Array.from({ length: 9 }, (_, index) => `cell ${index}`);
+  assert.equal(candidates(3, "c", ["a", ...rows, "b", "c", "d"], ["new", "a", ...rows, "b", "c", "d", "more"])[0], 4);
 });
 
 /** WordCraft's answers: lines of 20 pixels, a caret, and what is asked. */

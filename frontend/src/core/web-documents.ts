@@ -30,6 +30,8 @@ export interface Doc {
   unsaved?: boolean;
   /** Its next save asks the person where it goes. */
   asks?: boolean;
+  /** Its person saved it, or another one of its name: it is saved once more, as itself. */
+  again?: boolean;
   /** The version of its file somebody else saved since, and the last one the app was handed for it. */
   newer?: number;
   tried?: number;
@@ -44,7 +46,9 @@ interface Handed {
   before: readonly unknown[];
 }
 
-/** An app that has not shown a document after this does not open it, or had it already. */
+/** An app that has a file open already, and shows no other one after this, brought that one to the front. */
+const OPENS_MS = 3_000;
+/** An app that has not shown a document after this does not open it. */
 const GIVEN_UP_MS = 60_000;
 const mayCome = ({ at }: Handed): boolean => Date.now() - at < GIVEN_UP_MS;
 
@@ -96,8 +100,12 @@ export class WebDocuments {
     // (One of that name that the window knows is no reason: the app may have two.)
     const waiting = this.handed.get(name) ?? [];
     if (id === undefined) return waiting.at(-1)?.doc;
+    const all = waiting.filter(({ before }) => !before.includes(id));
+    const maybe = all.some(mayCome) ? all.filter(mayCome) : all;
+    // Two files of one name: it is known in a moment which one the app did not open (see `seen`).
+    if (new Set(maybe.map(({ doc }) => doc.file)).size > 1) return undefined;
     // The first that comes is the first it was handed: the older version, if in doubt.
-    const doc = waiting.find(({ before }) => !before.includes(id))?.doc;
+    const doc = maybe[0]?.doc;
     if (doc) this.is(id, doc);
     return doc;
   }
@@ -107,19 +115,38 @@ export class WebDocuments {
     const open = new Set(list.map((one) => one.id));
     for (const id of this.known.keys()) if (!open.has(id)) this.known.delete(id);
     for (const one of list) this.of(one.id, one.name);
+    // One it had open already it only brought to the front.
+    let had = false;
+    for (const [name, waiting] of this.handed) {
+      const isOpen = (doc: Doc): boolean => [...this.known.values()].some((one) => one.file === doc.file && (one.was ?? 0) >= (doc.was ?? 0));
+      const left = waiting.filter(({ doc, at }) => Date.now() - at < OPENS_MS || !isOpen(doc));
+      if (left.length === waiting.length) continue;
+      had = true;
+      if (left.length > 0) this.handed.set(name, left);
+      else this.handed.delete(name);
+    }
+    if (had) for (const one of list) this.of(one.id, one.name);
   }
 
   /**
    * Which document was saved just now as `name`, by the app's list right
-   * after it (null: the app does not say). It is the one in front, unless
-   * the person was quicker and has another one there already, or closed it.
+   * after it (null: the app does not say). It is the one it was `told` to
+   * save, or the one of that name: the person may have another one in front
+   * by then, or have closed it. Of two of that name nobody can tell.
    */
-  savedOne(list: readonly AppDocument[] | null, name: string): Saved {
+  savedOne(list: readonly AppDocument[] | null, name: string, told: unknown = undefined): Saved {
     if (!list) {
+      if (told !== undefined) return { id: told, doc: this.known.get(told) };
       const named = this.all().filter((doc) => doc.name === name);
       return named.length === 1 ? { doc: named[0] } : {};
     }
     const named = list.filter((one) => one.name === name);
+    const asked = named.find((one) => one.id === told);
+    if (asked) {
+      // (Another one of that name in front: it may have been that one's turn.)
+      const other = named.find((one) => one.active && one !== asked);
+      return other ? { among: this.docsOf([asked, other]) } : { id: told, doc: this.of(told, name) };
+    }
     const closed = [...this.known].filter(([id, doc]) => doc.name === name && !list.some((one) => one.id === id));
     if (closed.length > 0) {
       const [[id, doc] = []] = closed;
@@ -127,10 +154,11 @@ export class WebDocuments {
       return { among: [...this.docsOf(named), ...closed.map(([, doc]) => doc)], closed: true };
     }
     const front = list.find((one) => one.active);
-    const one = front && named.includes(front) ? front : named.length === 1 ? named[0] : undefined;
-    if (one) return { id: one.id, doc: this.of(one.id, name) };
+    const [one] = named;
     if (named.length > 1) return { among: this.docsOf(named) };
+    if (one) return { id: one.id, doc: this.of(one.id, name) };
     // A new one has no name yet, and one may be saved as another kind of file.
+    if (list.some((one) => one.id === told)) return { id: told, doc: this.known.get(told) };
     if (!front || (front.name && list.some((one) => !one.name))) return {};
     return { id: front.id, doc: this.of(front.id, front.name) };
   }

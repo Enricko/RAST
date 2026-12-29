@@ -99,7 +99,9 @@ an `app` section; the `runtime` section is optional:
   older copy in the app, at the person's place: by `file.open`,
   `file.closeDocument`, `document.selection`, `select.range` and
   `ui.wheel` (WordCraft), or `file.close`, `view.next_tab` and `ui.wheel`
-  (PdfCraft). An app without these commands keeps what it shows. While
+  (PdfCraft). It waits while a dialog of the app is open (`ui.inspect`
+  says `focused: false` then, `ui.state` names its `dialog`). An app
+  without these commands keeps what it shows. While
   others are on the desktop AutoSave comes 1 s after a pause and every 4 s
   while somebody types. Such an app's window shows an AutoSave switch
   in its title bar (`WindowHandle.setTitleTools`); the window saves the

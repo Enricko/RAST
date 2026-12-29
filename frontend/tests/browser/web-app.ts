@@ -165,6 +165,8 @@ export class Files {
   broken: Error | null = null;
   /** They arrive, and their answers do not. */
   lost = false;
+  /** Nothing moves on the line. */
+  stuck = false;
   /** Reading a file takes this long. */
   slow = 0;
   private clock = 1_000;
@@ -176,9 +178,10 @@ export class Files {
     return this.clock;
   }
 
-  async upload(folder: string, file: File, options: { name: string; overwrite?: boolean; was?: number }): Promise<unknown> {
+  async upload(folder: string, file: File, options: { name: string; overwrite?: boolean; was?: number; signal?: AbortSignal }): Promise<unknown> {
     const text = new TextDecoder().decode((file as unknown as SentFile).parts[0]);
     await wait(20);
+    if (this.stuck) await new Promise((_, reject) => options.signal?.addEventListener("abort", () => reject(new ApiError(0, "aborted", "Upload cancelled"))));
     if (this.broken) throw this.broken;
     const path = `${folder === "/" ? "" : folder}/${options.name}`;
     const there = this.all.get(path);

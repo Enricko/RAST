@@ -196,6 +196,9 @@ For an app this comes by itself, as long as it keeps to the rules above:
 
 * **Fields** are shared as they are typed in, unless they are in an element
   with `data-sync="off"`. The app gets an `input` event for the others' words.
+  A field the app empties itself after its person did something there, as a
+  chat does once the words are sent, is empty for all. What else an app writes
+  into a field by itself, it writes on every page.
 * **Where the app is** (`ctx.saveState`, `ctx.onPlace`) is the same everywhere:
   save what somebody chose, not what the app did by itself.
 * **A text the app keeps itself**, such as a document, is shared with

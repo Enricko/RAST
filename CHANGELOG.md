@@ -168,6 +168,8 @@ this file by `scripts/changelog-section.sh`.
   soon as the server answers, also when another file is open by then.
 - A second file opened in PdfCraft comes to the front. It stayed in a tab behind
   the first one, and opening one that was open already added a copy of it.
+- Two new files of one name, uploaded at the same moment: one is taken and the
+  other one is refused. The second replaced the first.
 - **Overload protection tells a slow sensor from a busy disk.** While an SSD
   takes a minute to say how warm it is, the kernel counts whoever asked as
   waiting for the disk, and the program that used the disk most was slowed for

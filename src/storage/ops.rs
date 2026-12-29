@@ -7,8 +7,9 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError, Weak},
     time::UNIX_EPOCH,
 };
 
@@ -968,21 +969,39 @@ pub struct UploadPlan {
     /// Size of the file being replaced, if any.
     pub old_size: i64,
     pub expected: u64,
+    /// A file of that name gives way; otherwise the upload is refused, also
+    /// when it came while the bytes were sent.
+    pub overwrite: bool,
     /// The file being replaced has to be the one of this time
     /// (`modifiedAt`), else the upload is refused; none: any.
     pub was: Option<i64>,
 }
 
-/// Files that uploads replace, one after the other: nothing comes between the
-/// look at a file and the new one in its place.
-static REPLACING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+/// The files that uploads put in place right now.
+static REPLACING: LazyLock<StdMutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
 
-/// The turn to replace `target` (see `UploadPlan::was`).
-pub async fn replacing(target: &Path) -> tokio::sync::MutexGuard<'static, ()> {
-    let mut hash = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(target, &mut hash);
-    let turn = std::hash::Hasher::finish(&hash) as usize % REPLACING.len();
-    REPLACING[turn].lock().await
+/// The turn to put a file at `target`: nothing comes between the look at what
+/// is there and the new one in its place (see `UploadPlan::was`).
+pub async fn replacing(target: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let turn = {
+        let mut all = REPLACING.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, turn| turn.strong_count() > 0);
+        all.get(target).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let turn = Arc::new(tokio::sync::Mutex::new(()));
+            all.insert(target.to_path_buf(), Arc::downgrade(&turn));
+            turn
+        })
+    };
+    turn.lock_owned().await
+}
+
+/// Refuse when there is a file at `target` and none may be replaced.
+pub async fn free_or(overwrite: bool, target: &Path) -> AppResult<()> {
+    if !overwrite && tokio::fs::symlink_metadata(target).await.is_ok() {
+        return Err(AppError::conflict("a file with that name already exists"));
+    }
+    Ok(())
 }
 
 /// Refuse when `target` is no longer the file of the time `was`. One that is
@@ -998,9 +1017,15 @@ pub async fn unchanged_since(target: &Path, was: i64) -> AppResult<()> {
 
 /// Put an uploaded file in its place, with `was` only in the one of the file
 /// of that time. Its time is returned: somebody else may be next.
-async fn put_in_place(temp: &Path, target: &Path, was: Option<i64>) -> AppResult<i64> {
+async fn put_in_place(
+    temp: &Path,
+    target: &Path,
+    overwrite: bool,
+    was: Option<i64>,
+) -> AppResult<i64> {
     let modified = modified_ms(&tokio::fs::metadata(temp).await?);
     let _turn = replacing(target).await;
+    free_or(overwrite, target).await?;
     if let Some(was) = was {
         unchanged_since(target, was).await?;
     }
@@ -1072,6 +1097,7 @@ pub async fn plan_upload(
         reserved,
         old_size,
         expected: content_length,
+        overwrite,
         was: None,
     })
 }
@@ -1094,6 +1120,7 @@ pub async fn commit_upload(
         reserved,
         old_size,
         expected,
+        overwrite,
         was,
     } = plan;
     if written != expected {
@@ -1111,7 +1138,7 @@ pub async fn commit_upload(
         return Err(error.into());
     }
     drop(file);
-    let modified_at = match put_in_place(&temp_path, &target_path, was).await {
+    let modified_at = match put_in_place(&temp_path, &target_path, overwrite, was).await {
         Ok(modified_at) => modified_at,
         Err(error) => {
             let _ = tokio::fs::remove_file(&temp_path).await;
@@ -1690,6 +1717,45 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_new_file_takes_the_place_of_none_that_came_meanwhile() {
+        let ctx = setup().await;
+        let save = |words: &'static [u8]| {
+            let ctx = &ctx;
+            async move {
+                let size = words.len() as u64;
+                let mut plan = plan_upload(
+                    &ctx.pool,
+                    &ctx.storage,
+                    &ctx.user,
+                    "/",
+                    "a (2).txt",
+                    false,
+                    size,
+                )
+                .await
+                .unwrap();
+                plan.file.write_all(words).await.unwrap();
+                plan
+            }
+        };
+        // Neither is there when both begin.
+        let (one, two) = (save(b"the first").await, save(b"the second").await);
+        commit_upload(&ctx.pool, &ctx.storage, &ctx.user, one, 9)
+            .await
+            .unwrap();
+        let refused = commit_upload(&ctx.pool, &ctx.storage, &ctx.user, two, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), "conflict");
+        let home = ctx.storage.home_dir("alice");
+        assert_eq!(std::fs::read(home.join("a (2).txt")).unwrap(), b"the first");
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+        let turns = REPLACING.lock().unwrap();
+        let turn = turns.get(&home.join("a (2).txt"));
+        assert!(turn.is_none_or(|turn| turn.strong_count() == 0));
     }
 
     #[tokio::test]

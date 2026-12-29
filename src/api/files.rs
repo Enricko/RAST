@@ -727,12 +727,7 @@ async fn upload_to_server(
             return Err(error);
         }
     }
-    let mut entry = server::put(user, &temp, folder, name, overwrite).await?;
-    if was.is_some() {
-        // As the next save will be asked, also through a link.
-        entry.modified_at = server::at(user, folder, name).await?.modified_at;
-    }
-    Ok(entry)
+    server::put(user, &temp, folder, name, overwrite).await
 }
 
 // ---------------------------------------------------------------------------

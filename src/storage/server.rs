@@ -294,52 +294,97 @@ pub fn entry(folder: &str, stat: FileStat) -> EntryDto {
     }
 }
 
-/// One server entry. A link has the time of the file it leads to, since a
-/// save goes through it.
+/// One server entry. A link to a file has the time of that one, since a save
+/// goes through it.
 pub async fn stat(user: &AuthUser, server: &str) -> AppResult<EntryDto> {
     let entry = own_stat(user, server).await?;
-    let (mut modified_at, mut path, mut link) =
-        (entry.modified_at, server.to_string(), leads(&entry));
-    for _ in 0..MAX_LINKS {
-        let Some(next) = link.and_then(|link| led_to(&path, &link)) else {
-            break;
-        };
-        let Ok(there) = own_stat(user, &next).await else {
-            break;
-        };
-        (modified_at, path, link) = (there.modified_at, next, leads(&there));
+    let to_a_file = leads(&entry).is_some() && entry.kind == "file" && entry.readable;
+    if !to_a_file {
+        return Ok(entry);
     }
+    let there = match real_path(user, server).await? {
+        Some(real) => own_stat(user, &real).await,
+        None => return Ok(entry),
+    };
     Ok(EntryDto {
-        modified_at,
+        modified_at: there?.modified_at,
         ..entry
     })
 }
 
-/// How many links are followed one after the other.
-const MAX_LINKS: usize = 8;
+/// How many links are followed on one way, as Linux does.
+const MAX_LINKS: usize = 40;
 
 fn leads(entry: &EntryDto) -> Option<String> {
     entry.server.as_ref().and_then(|meta| meta.link.clone())
 }
 
-/// Where the link at `path` leads (None: above the server's root).
-fn led_to(path: &str, link: &str) -> Option<String> {
-    let mut parts: Vec<&str> = if link.starts_with('/') {
-        Vec::new()
-    } else {
-        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        folder.split('/').filter(|part| !part.is_empty()).collect()
-    };
-    for part in link.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            part => parts.push(part),
+/// `server` without links, as the kernel goes: `..` leads up from where a
+/// link led to (None: to nothing).
+async fn real_path(user: &AuthUser, server: &str) -> AppResult<Option<String>> {
+    let mut way = Way::new(server);
+    while let Some(next) = way.next() {
+        match own_stat(user, &next).await {
+            Ok(entry) => way.went(next, leads(&entry)),
+            Err(AppError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
         }
     }
-    Some(format!("/{}", parts.join("/")))
+    Ok((way.links <= MAX_LINKS).then_some(way.real()))
+}
+
+/// A path that is followed step by step.
+struct Way {
+    /// So far, without links.
+    done: Vec<String>,
+    /// What is left, the next step last.
+    rest: Vec<String>,
+    links: usize,
+}
+
+impl Way {
+    fn new(path: &str) -> Self {
+        Way {
+            done: Vec::new(),
+            rest: path.split('/').rev().map(str::to_string).collect(),
+            links: 0,
+        }
+    }
+
+    fn real(&self) -> String {
+        format!("/{}", self.done.join("/"))
+    }
+
+    /// The next place to look at (None: there, or lost in a circle).
+    fn next(&mut self) -> Option<String> {
+        while self.links <= MAX_LINKS {
+            match self.rest.pop()?.as_str() {
+                "" | "." => {}
+                ".." => {
+                    self.done.pop();
+                }
+                step => {
+                    let so_far = self.real();
+                    return Some(format!("{}/{step}", so_far.trim_end_matches('/')));
+                }
+            }
+        }
+        None
+    }
+
+    /// `place` is what it is, or a link that leads elsewhere.
+    fn went(&mut self, place: String, link: Option<String>) {
+        let Some(link) = link else {
+            let step = place.rsplit('/').next().unwrap_or_default();
+            self.done.push(step.to_string());
+            return;
+        };
+        self.links += 1;
+        if link.starts_with('/') {
+            self.done.clear();
+        }
+        self.rest.extend(link.split('/').rev().map(str::to_string));
+    }
 }
 
 /// The entry at `server` itself, as the root helper says.
@@ -479,10 +524,10 @@ pub async fn put(
     let _ = tokio::fs::remove_file(temp).await;
     let answer = answer?;
     // A link was written through: the listing shows the link's own name.
-    let own = ask(user, FileAction::Stat { path: to.clone() })
-        .await
-        .unwrap_or(answer);
-    Ok(entry(folder, stat_from(&own, "entry")?))
+    match stat(user, &to).await {
+        Ok(entry) => Ok(entry),
+        Err(_) => Ok(entry(folder, stat_from(&answer, "entry")?)),
+    }
 }
 
 /// Before an upload to `folder`/`name`: the folder is there, and a file of
@@ -512,15 +557,10 @@ pub async fn check_upload(
     }
 }
 
-/// The entry `name` in `folder`.
-pub async fn at(user: &AuthUser, folder: &str, name: &str) -> AppResult<EntryDto> {
-    stat(user, &child(folder, name)?).await
-}
-
 /// Refuse when `folder`/`name` is no longer the file of the time `was` (see
 /// `ops::unchanged_since`).
 pub async fn unchanged_since(user: &AuthUser, folder: &str, name: &str, was: i64) -> AppResult<()> {
-    match at(user, folder, name).await {
+    match stat(user, &child(folder, name)?).await {
         Ok(entry) if entry.modified_at == was => Ok(()),
         Ok(_) => Err(AppError::Changed),
         Err(AppError::NotFound(_)) => Ok(()),
@@ -899,17 +939,30 @@ mod tests {
     }
 
     #[test]
-    fn links_lead_where_they_say() {
-        let led = |path: &str, link: &str| led_to(path, link);
-        assert_eq!(led("/srv/plan", "/data/a").as_deref(), Some("/data/a"));
-        assert_eq!(led("/srv/plan", "real").as_deref(), Some("/srv/real"));
-        assert_eq!(
-            led("/srv/docs/plan", ".././/data/a").as_deref(),
-            Some("/srv/data/a")
-        );
-        assert_eq!(led("/plan", "data/a").as_deref(), Some("/data/a"));
-        assert_eq!(led("/srv/plan", "/").as_deref(), Some("/"));
-        assert_eq!(led("/srv/plan", "../../a"), None);
+    fn links_lead_where_the_kernel_goes() {
+        let links = [
+            ("/srv/docs", "/mnt/x/docs"),
+            ("/mnt/x/docs/plan", "../data/./plan"),
+            ("/mnt/x/again", "docs/plan"),
+            ("/round", "about"),
+            ("/about", "/round"),
+            ("/up", "../../etc"),
+        ];
+        let real = |path: &str| {
+            let mut way = Way::new(path);
+            while let Some(next) = way.next() {
+                let link = links.iter().find(|(from, _)| *from == next);
+                way.went(next, link.map(|(_, to)| to.to_string()));
+            }
+            (way.links <= MAX_LINKS).then_some(way.real())
+        };
+        assert_eq!(real("/etc/hosts").as_deref(), Some("/etc/hosts"));
+        // (Not /srv/data/plan: `..` leads up from where the first link led.)
+        assert_eq!(real("/srv/docs/plan").as_deref(), Some("/mnt/x/data/plan"));
+        assert_eq!(real("/mnt/x/again").as_deref(), Some("/mnt/x/data/plan"));
+        assert_eq!(real("/up/hosts").as_deref(), Some("/etc/hosts"));
+        assert_eq!(real("/round"), None);
+        assert_eq!(real("/").as_deref(), Some("/"));
     }
 
     #[test]

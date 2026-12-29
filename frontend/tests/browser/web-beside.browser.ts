@@ -211,6 +211,56 @@ async function run(): Promise<void> {
     await done();
   }
 
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, other, done } = await pair(engine);
+    files.put("/b/letter.txt", "another letter");
+    one.open("/b/letter.txt");
+    await one.shows("another letter");
+    await wait(1_000);
+    // Two of one name: each is saved in its own folder, also from behind.
+    one.type("this one, ");
+    await wait(50);
+    one.go(0);
+    check(`${name}: of two files of one name each is saved as itself`, await until(() => files.all.get("/b/letter.txt")!.text === "this one, another letter", 10_000), [...files.all].map(([path, file]) => `${path}: ${file.text.slice(0, 20)}`));
+    await wait(3_000);
+    check(`${name}: and only that`, files.all.get("/letter.txt")!.text.startsWith("line 1") && files.all.size === 2 && !one.title.startsWith("•"), one.title);
+    one.go(1);
+    one.type("saved, ");
+    await wait(50);
+    one.go(0, true);
+    check(`${name}: also when its person saves it and is in the other one at once`, await until(() => files.all.get("/b/letter.txt")!.text.startsWith("saved, this one, "), 10_000), files.all.get("/b/letter.txt")!.text.slice(0, 30));
+    await wait(3_000);
+    check(`${name}: which stays as it is`, files.all.get("/letter.txt")!.text.startsWith("line 1") && files.all.size === 2 && !one.title.startsWith("•"), one.title);
+    // The others go to another file while a dialog is open here.
+    files.put("/other.txt", "elsewhere");
+    other.dialog(true);
+    other.moved("/other.txt");
+    await wait(4_000);
+    check(`${name}: a dialog holds a file back that another screen opened`, (await other.app()).front.name === "letter.txt");
+    other.dialog(false);
+    check(`${name}: and it opens after that`, await other.shows("elsewhere"));
+    await done();
+  }
+
+  {
+    const { files, one, done } = await pair();
+    const leaves = (): boolean => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    check("a page with nothing to lose is left without a question", leaves());
+    files.stuck = true;
+    one.type("on a line where nothing moves, ");
+    await wait(4_000);
+    check("one whose words are on their way asks", !leaves());
+    await wait(60_000);
+    check("a line that is stuck is given up", one.title === "• letter.txt — WordCraft" && one.said.join() === "Could not save letter.txt: the server does not answer", [one.title, one.said]);
+    check("and the page still asks", !leaves());
+    files.stuck = false;
+    check("then it is saved", await until(() => files.all.get("/letter.txt")!.text.startsWith("on a line where nothing moves, "), 30_000));
+    await wait(1_500);
+    check("and nobody is asked any more", leaves() && one.title === "letter.txt — WordCraft", one.title);
+    await done();
+  }
+
   {
     const { files, one, done } = await pair(false);
     files.put("/other.txt", "another document");

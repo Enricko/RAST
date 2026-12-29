@@ -45,21 +45,30 @@ function spotOf(value: unknown): Spot | null {
   return { off, path: path as number[], story };
 }
 
-/**
- * Where lines were added or taken: the first line that is another one now,
- * and how many more there are.
- */
-export function moved(before: readonly string[], after: readonly string[]): { from: number; by: number } {
-  let from = 0;
-  while (from < before.length && from < after.length && before[from] === after[from]) from += 1;
-  return { from, by: after.length - before.length };
-}
+/** How many places a paragraph is looked for at. */
+const PLACES = 8;
 
-/** Where the paragraph `index` may be now, the likeliest first. */
-export function candidates(index: number, change: { from: number; by: number }): number[] {
-  const shifted = Math.max(0, index + change.by);
-  const list = index < change.from ? [index, shifted] : [shifted, index];
-  return [...new Set(list)];
+/**
+ * Where the paragraph `index`, with the words `text`, may be once the
+ * document has the lines `after` instead of `before`: the likeliest place
+ * first. (Paragraphs are counted, not lines: a table is one of them. So the
+ * lines say how far they moved, not where they are.)
+ */
+export function candidates(index: number, text: string | null, before: readonly string[], after: readonly string[]): number[] {
+  const by = after.length - before.length;
+  let head = 0;
+  while (head < before.length && head < after.length && before[head] === after[head]) head += 1;
+  let tail = 0;
+  while (tail < before.length - head && tail < after.length - head && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
+  const linesOf = (lines: readonly string[]): number[] => lines.flatMap((line, at) => (line === text ? [at] : []));
+  const nearest = linesOf(before).sort((a, b) => Math.abs(a - index) - Math.abs(b - index))[0];
+  const line = nearest ?? index;
+  // Above all that changed, or below it.
+  const sure = line < head ? [0] : line >= before.length - tail ? [by] : [];
+  const found = linesOf(after)
+    .map((at) => at - line)
+    .sort((a, b) => Math.abs(a) - Math.abs(b) || Math.abs(a - by) - Math.abs(b - by));
+  return [...new Set([...sure, ...found.slice(0, PLACES), 0, by].map((shift) => Math.max(0, index + shift)))];
 }
 
 /** A person's place in WordCraft. */
@@ -88,9 +97,9 @@ export async function placeInWord(ask: AskApp, quiet: () => boolean = () => true
 
   const [anchor, focus] = ends;
   /** Where the words of `spot` are now (null: they are others now). */
-  const found = async (spot: Spot, text: string | null, change: { from: number; by: number }): Promise<Spot | null> => {
+  const found = async (spot: Spot, text: string | null, after: readonly string[]): Promise<Spot | null> => {
     const [first = 0, ...rest] = spot.path;
-    const paths = candidates(first, change).map((index) => [index, ...rest]);
+    const paths = candidates(first, text, before, after).map((index) => [index, ...rest]);
     const texts = await Promise.all(paths.map(paragraph));
     const path = text === null ? undefined : paths.find((_, index) => texts[index] === text);
     return path ? { ...spot, path } : null;
@@ -103,8 +112,8 @@ export async function placeInWord(ask: AskApp, quiet: () => boolean = () => true
       // A caret alone: what is selected at the old place may be other words now, which the next key would replace.
       void run("select.range", { anchor: focus, focus }).catch(() => undefined);
       // The paragraph it was in may stand further down or up now.
-      const change = moved(before, await lines());
-      const [from, to] = await Promise.all([found(anchor, words[0] ?? null, change), found(focus, words[1] ?? null, change)]);
+      const after = await lines();
+      const [from, to] = await Promise.all([found(anchor, words[0] ?? null, after), found(focus, words[1] ?? null, after)]);
       const [is, was] = [JSON.stringify([from ?? to, to]), JSON.stringify([focus, focus])];
       if (to && is !== was && quiet()) await run("select.range", { anchor: from ?? to, focus: to });
     })();
