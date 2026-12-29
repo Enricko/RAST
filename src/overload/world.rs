@@ -139,6 +139,8 @@ pub trait World {
     /// Processor time in microseconds.
     fn busy_us(&mut self, path: &str) -> Option<u64>;
     fn traffic(&mut self, path: &str) -> Option<BTreeMap<Device, Traffic>>;
+    /// How long each disk had something to do so far, in milliseconds.
+    fn busy_disks(&mut self) -> BTreeMap<Device, u64>;
     /// How many processes and threads it has.
     fn tasks(&mut self, path: &str) -> Option<u64>;
     /// All processes in it, with the memory each one has if that is needed.
