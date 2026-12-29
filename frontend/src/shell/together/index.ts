@@ -16,6 +16,7 @@ import { PAGE_ID } from "../../core/page-id";
 import type { SessionSaver } from "../window-session";
 import type { ViewTracker } from "../window-view";
 import { Hand } from "./hand";
+import { Keyboard } from "./keyboard";
 import { Line, type Heard, type Who } from "./line";
 import { buildPeoplePanel, deviceName, labelsOf, showCircles, type PeoplePanel } from "./people";
 import { glide, type Box } from "./place";
@@ -63,6 +64,8 @@ export interface Together {
   release(key: string): void;
   /** The windows changed: another one in front, one that moved. */
   changed(): void;
+  /** The page in a frame took the focus: whether its window comes forward. */
+  took(frame: HTMLIFrameElement): boolean;
   closed(key: string): void;
   typed(key: string, field: string, before: string): void;
   entered(key: string, field: string | null): void;
@@ -197,6 +200,17 @@ export function startTogether(host: TogetherHost): Together {
       const key = keyAt(el);
       if (key) host.view(key)?.used();
     },
+    took: (frame) => void keyboard.took(frame),
+  });
+  const keyboard = new Keyboard({
+    windows: host.windows,
+    *contents() {
+      for (const { id } of wm.list()) {
+        const content = wm.element(id)?.querySelector<HTMLElement>(":scope > .win-body");
+        if (content) yield [id, content] as const;
+      }
+    },
+    front: () => wm.focusedWindowId(),
   });
   const texts = new SharedTexts(
     {
@@ -352,6 +366,7 @@ export function startTogether(host: TogetherHost): Together {
     if (list.length === 0) hangUpSoon();
     if (beside()) {
       hand.start();
+      keyboard.start();
       tellFocus();
       tellField();
       if (!kept(MET)) {
@@ -366,6 +381,7 @@ export function startTogether(host: TogetherHost): Together {
       }
     } else {
       hand.stop();
+      keyboard.stop();
     }
     panel?.refresh();
   }
@@ -613,7 +629,9 @@ export function startTogether(host: TogetherHost): Together {
       tellFrames();
       say({ t: "drop", w: key });
     },
+    took: (frame) => keyboard.took(frame),
     changed() {
+      keyboard.look();
       if (!line.connected) return;
       tellFocus();
       pointers.kick();
@@ -639,6 +657,7 @@ export function startTogether(host: TogetherHost): Together {
       follow(null);
       line.close();
       hand.stop();
+      keyboard.stop();
       pointers.dispose();
       texts.clear();
       for (const timer of [aloneTimer, hiddenTimer, frameTimer]) window.clearTimeout(timer);

@@ -175,6 +175,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     onGrab: (id) => withKey(id, (key) => together?.grab(key)),
     onFrame: (id, frame) => withKey(id, (key) => together?.frame(key, frame)),
     onRelease: (id) => withKey(id, (key) => together?.release(key)),
+    onFrameFocus: (frame) => together?.took(frame) ?? true,
   });
   disposers.push(() => wm.destroy());
   // Open windows follow the account: a reload, another tab or another device
@@ -466,6 +467,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           window: mount.window,
           root: appHost,
           params,
+          ...(restore?.background ? { elsewhere: true } : {}),
           setTitle: (title: string) => mount.window.setTitle(title),
           refreshUser: async () => {
             const fresh = await deps.api.get<MeResponse>("/api/auth/me");

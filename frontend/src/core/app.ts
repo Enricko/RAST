@@ -66,6 +66,12 @@ export interface AppContext {
   root: HTMLElement;
   /** Parameters passed by the launcher (e.g. a path to open). */
   params: unknown;
+  /**
+   * Somebody opened this window on another of the account's pages just now,
+   * and it shows here as well: what an app starts by itself (a shell, a new
+   * document) starts there.
+   */
+  elsewhere?: boolean;
   setTitle(title: string): void;
   refreshUser(): Promise<void>;
   openApp(id: string, params?: unknown): void;

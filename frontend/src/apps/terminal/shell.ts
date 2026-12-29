@@ -25,6 +25,8 @@ export type ShellMessage =
   | { type: "ready"; session: ShellInfo; created: boolean }
   | { type: "exit"; code: number | null }
   | { type: "detached" }
+  /** The shell's size: this page's own (`mine`), or that of another one somebody types in. */
+  | { type: "size"; cols: number; rows: number; mine: boolean }
   | { type: "error"; message: string };
 
 export type ShellPhase = "loading" | "connecting" | "ready" | "reconnecting" | "detached" | "ended" | "failed";
@@ -75,6 +77,10 @@ export function parseShellMessage(text: string): ShellMessage | null {
       return { type: "exit", code: typeof m.code === "number" ? m.code : null };
     case "detached":
       return { type: "detached" };
+    case "size": {
+      const whole = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 2 && n <= 500;
+      return whole(m.cols) && whole(m.rows) ? { type: "size", cols: m.cols, rows: m.rows, mine: m.mine !== false } : null;
+    }
     case "error":
       return { type: "error", message: typeof m.message === "string" && m.message ? m.message : "The terminal is not available." };
     default:
@@ -113,6 +119,25 @@ export function withCtrl(data: string): string {
 
 const SHELLS = new Set(["bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "-bash", "-sh", "-zsh"]);
 
+/**
+ * The font that shows `shared` (columns and rows of the page somebody types
+ * at) in a window with room for `own` at `font` pixels: smaller when it takes
+ * more room, never larger.
+ */
+export function sharedFont(font: number, own: { cols: number; rows: number }, shared: { cols: number; rows: number }): number {
+  const scale = Math.min(1, own.cols / shared.cols, own.rows / shared.rows);
+  return Math.max(4, Math.floor(font * scale * 10) / 10);
+}
+
+/**
+ * What a terminal says by itself, in answer to a program's question (what it
+ * is, where the cursor is, its colors) or because it got the focus.
+ */
+export function saysByItself(data: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /^(?:\x1b\[[?>]?[\d;]*[cn]|\x1b\[\d+;\d+R|\x1b\[\?[\d;]+(?:\$y|u)|\x1b\[[IO]|\x1b[P\]_][^\x07\x1b]*(?:\x07|\x1b\\))+$/.test(data);
+}
+
 /** Whether a program other than the shell itself is in the foreground. */
 export function isBusy(program: string): boolean {
   return Boolean(program) && !SHELLS.has(program);
@@ -132,6 +157,34 @@ export function parseNames(value: unknown): Record<string, string> {
     if (/^[0-9a-f]{16}$/.test(id) && typeof name === "string" && name.trim()) names[id] = name.trim().slice(0, 40);
   }
   return names;
+}
+
+/** What a Terminal window keeps, for a reload and for the account's other pages. */
+export interface TerminalPlace {
+  names: Record<string, string>;
+  /** The shells in the order of their tabs (null: not said). */
+  tabs: string[] | null;
+  /** The one in view. */
+  active: string | null;
+}
+
+export function parsePlace(value: unknown): TerminalPlace {
+  const place = (value && typeof value === "object" ? value : {}) as { names?: unknown; tabs?: unknown; active?: unknown };
+  const shell = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{16}$/.test(id);
+  return {
+    names: parseNames(place.names),
+    tabs: Array.isArray(place.tabs) ? place.tabs.filter(shell).slice(0, 32) : null,
+    active: shell(place.active) ? place.active : null,
+  };
+}
+
+/** `tabs` in the order of `ids`; those it does not name stay behind them, as they are. */
+export function inOrder<T>(tabs: readonly T[], ids: readonly string[], idOf: (tab: T) => string | undefined): T[] {
+  const place = (tab: T): number => {
+    const at = ids.indexOf(idOf(tab) ?? "");
+    return at < 0 ? ids.length : at;
+  };
+  return tabs.map((tab, at) => ({ tab, at })).sort((a, b) => place(a.tab) - place(b.tab) || a.at - b.at).map(({ tab }) => tab);
 }
 
 export interface ShellView {
@@ -179,9 +232,6 @@ export interface ShellOptions {
   ctx: AppContext;
   /** Reattach to this shell; without it a new shell is started. */
   session?: ShellInfo;
-  /** Show `session` as open elsewhere until it is chosen (a shell another
-   * window or device opened: taking it over would move it here). */
-  detached?: boolean;
   prefs: TerminalPrefs;
   /** Colours in use: the settings' choice, with "auto" resolved. */
   theme: "dark" | "light";
@@ -195,6 +245,9 @@ export interface ShellOptions {
   /** Right click on the screen, at page coordinates. */
   onContextMenu?(x: number, y: number): void;
 }
+
+/** Output from before is shown again within this long. */
+const REPLAY_MS = 400;
 
 export function mountShell(options: ShellOptions): ShellView {
   const { ctx } = options;
@@ -215,6 +268,12 @@ export function mountShell(options: ShellOptions): ShellView {
   let lost = false;
   let ctrlHeld = false;
   let readyAt = 0;
+  /** The size of another page that somebody types at (null: this one's own). */
+  let shared: { cols: number; rows: number } | null = null;
+  /** The size this window has room for, as the server heard it. */
+  let told = "";
+  /** Output from before is being shown again: programs asked their questions then. */
+  let replaying = false;
   /** Matches of the text that is looked for, and the one selected. */
   let found: { text: string; matches: Match[]; index: number; lines: number } | null = null;
   let selecting = false;
@@ -290,7 +349,7 @@ export function mountShell(options: ShellOptions): ShellView {
       prefs = next;
       theme = nextTheme;
       if (!term) return;
-      term.options.fontSize = prefs.fontSize;
+      if (!shared) term.options.fontSize = prefs.fontSize;
       term.options.cursorStyle = prefs.cursor;
       term.options.theme = themeColors(theme);
       fitSoon();
@@ -422,6 +481,8 @@ export function mountShell(options: ShellOptions): ShellView {
   // What a program in the shell copies (Claude Code, tmux, vim).
   const copies = new TerminalCopies(
     async (text) => {
+      // Somebody else at this shell copied it.
+      if (shared) return true;
       const focused = document.activeElement;
       const done = await copyText(text);
       // Without the clipboard's own interface the text went through a field.
@@ -461,11 +522,29 @@ export function mountShell(options: ShellOptions): ShellView {
       fitFrame = 0;
       if (disposed || !visible || !fit || !screen.isConnected || screen.clientWidth === 0) return;
       try {
-        fit.fit();
+        if (shared) fitShared(shared);
+        else fit.fit();
       } catch {
         /* not measurable yet */
       }
     });
+  }
+
+  /** Show the size of the page somebody types at; the server knows what fits here. */
+  function fitShared(size: { cols: number; rows: number }): void {
+    if (!term || !fit) return;
+    term.options.fontSize = prefs.fontSize;
+    const own = fit.proposeDimensions();
+    if (!own || !(own.cols > 0 && own.rows > 0)) return;
+    tellSize(own.cols, own.rows);
+    term.options.fontSize = sharedFont(prefs.fontSize, own, size);
+    term.resize(size.cols, size.rows);
+  }
+
+  function tellSize(cols: number, rows: number): void {
+    if (told === `${cols}x${rows}` || phase !== "ready") return;
+    told = `${cols}x${rows}`;
+    send(JSON.stringify({ type: "resize", cols, rows }));
   }
 
   async function start(): Promise<void> {
@@ -493,12 +572,12 @@ export function mountShell(options: ShellOptions): ShellView {
       fitSoon();
       term.onData((data) => {
         if (phase === "ended" && data === "\r") view.again();
-        else view.type(data);
+        else if (!replaying || !saysByItself(data)) view.type(data);
       });
       term.onBell(() => news("bell"));
       term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
       term.onResize(({ cols, rows }) => {
-        send(JSON.stringify({ type: "resize", cols, rows }));
+        if (!shared) tellSize(cols, rows);
         options.onChange(view);
       });
       term.onSelectionChange(() => {
@@ -560,8 +639,7 @@ export function mountShell(options: ShellOptions): ShellView {
       });
       observer = new ResizeObserver(() => fitSoon());
       observer.observe(screen);
-      if (options.detached && info) showDetached();
-      else connect();
+      connect();
     } catch (error) {
       if (disposed) return;
       setPhase("failed", { title: "Terminal unavailable", text: `The terminal could not be loaded: ${errorMessage(error)}` });
@@ -569,7 +647,7 @@ export function mountShell(options: ShellOptions): ShellView {
   }
 
   function showDetached(): void {
-    setPhase("detached", { title: "Open in another window", text: "This shell is shown in another browser window or tab now.", action: "Show it here" });
+    setPhase("detached", { title: "Open in another window", text: "This shell is shown somewhere else now.", action: "Show it here" });
   }
 
   function waitingText(): { title: string; text: string; action?: string } {
@@ -588,14 +666,23 @@ export function mountShell(options: ShellOptions): ShellView {
     let answered = false;
     ws.addEventListener("open", () => {
       if (socket !== ws || !term) return;
-      const start: Record<string, unknown> = { type: "start", csrf: ctx.api.getCsrfToken(), cols: term.cols, rows: term.rows };
+      // The size this window has room for, not another page's.
+      const own = shared ? fit?.proposeDimensions() : undefined;
+      if (shared) term.options.fontSize = prefs.fontSize;
+      shared = null;
+      const [cols, rows] = [own?.cols || term.cols, own?.rows || term.rows];
+      told = `${cols}x${rows}`;
+      const start: Record<string, unknown> = { type: "start", csrf: ctx.api.getCsrfToken(), cols, rows };
       if (info) start.session = info.id;
+      if (!visible || document.visibilityState !== "visible") start.visible = false;
       ws.send(JSON.stringify(start));
     });
     ws.addEventListener("message", (event) => {
       if (socket !== ws || !term) return;
       if (typeof event.data !== "string") {
-        term.write(new Uint8Array(event.data as ArrayBuffer));
+        // (What was shown lately may come in several parts.)
+        const shown = (): void => void window.setTimeout(() => (replaying = false), REPLAY_MS);
+        term.write(new Uint8Array(event.data as ArrayBuffer), replaying ? shown : undefined);
         news("output");
         return;
       }
@@ -611,9 +698,18 @@ export function mountShell(options: ShellOptions): ShellView {
           lost = false;
           found = null;
           readyAt = Date.now();
+          replaying = !message.created;
           setPhase("ready");
           fitSoon();
           if (visible) term.focus();
+          break;
+        case "size":
+          shared = message.mine ? null : { cols: message.cols, rows: message.rows };
+          if (message.mine) term.options.fontSize = prefs.fontSize;
+          el.classList.toggle("is-shared", shared !== null);
+          // Before the output that was made for this size.
+          if (shared) term.resize(shared.cols, shared.rows);
+          fitSoon();
           break;
         case "exit":
           term.write(`\r\n\x1b[2m[${message.code === null || message.code === 0 ? "The shell exited." : `The shell exited with code ${message.code}.`}]\x1b[0m\r\n`);

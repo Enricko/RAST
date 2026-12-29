@@ -18,6 +18,7 @@
 //! A page alone on its desktop is not connected and costs nothing here.
 
 pub mod changes;
+pub mod shells;
 pub mod text;
 
 use std::{
@@ -526,9 +527,7 @@ impl Room {
             };
             inside.make_room(text.len());
             let touched = Instant::now();
-            inside
-                .texts
-                .insert(k.to_string(), Shared { text, touched });
+            inside.texts.insert(k.to_string(), Shared { text, touched });
             fresh = start;
         } else if base.is_none() {
             // Somebody else started it: this page puts its words into that.
@@ -539,7 +538,11 @@ impl Room {
             return;
         };
         shared.touched = Instant::now();
-        let base = if fresh.is_some() { 0 } else { base.unwrap_or(0) };
+        let base = if fresh.is_some() {
+            0
+        } else {
+            base.unwrap_or(0)
+        };
         match shared.text.edit(p, base, splice) {
             Ok((version, made)) => {
                 let mut news = json!({"t": "text", "p": p, "k": k, "v": version,
@@ -577,9 +580,10 @@ impl Room {
         }
         let mut inside = lock(&self.inside);
         inside.texts.retain(|k, _| {
-            !windows
-                .iter()
-                .any(|w| k.strip_prefix(w.as_str()).is_some_and(|k| k.starts_with('/')))
+            !windows.iter().any(|w| {
+                k.strip_prefix(w.as_str())
+                    .is_some_and(|k| k.starts_with('/'))
+            })
         });
         for w in windows {
             inside.held.remove(w);
@@ -684,6 +688,8 @@ type Shelf = Mutex<HashMap<i64, Arc<Turn<Doc>>>>;
 pub struct Together {
     rooms: Mutex<HashMap<i64, Arc<Room>>>,
     docs: Shelf,
+    /// The Terminal's shells, each on all the pages that show it.
+    pub shells: shells::Shells,
 }
 
 /// The session of an account, off the shelf while this lives.
@@ -1035,7 +1041,10 @@ mod tests {
         let got = heard(&out_b).await;
         assert_eq!(kinds(&got), ["grab", "held", "move"]);
         assert_eq!(got[2]["r"][0], 6.0);
-        assert!(heard(&out_a).await.is_empty(), "nothing from the second one");
+        assert!(
+            heard(&out_a).await.is_empty(),
+            "nothing from the second one"
+        );
         room.let_go(b, "w-1");
         room.let_go(a, "w-1");
         assert_eq!(kinds(&heard(&out_b).await), ["drop"]);
@@ -1094,7 +1103,17 @@ mod tests {
         let (_, out) = room.enter(hidden).unwrap();
         room.point(a, &Pointer::default());
         room.typing(a, Some("w-1/input|Name|0"));
-        room.edit(a, "w-1/input|Name|0", None, Splice { at: 0, del: 0, ins: "R".into() }, Some(""));
+        room.edit(
+            a,
+            "w-1/input|Name|0",
+            None,
+            Splice {
+                at: 0,
+                del: 0,
+                ins: "R".into(),
+            },
+            Some(""),
+        );
         let got = heard(&out).await;
         assert_eq!(kinds(&got), ["text"]);
         assert_eq!(got[0]["start"], "");
@@ -1146,7 +1165,10 @@ mod tests {
             room.edit(a, &format!("w-1/{i}"), None, Splice::default(), Some(&big));
         }
         assert!(lock(&room.inside).texts.len() <= 4);
-        assert!(lock(&room.inside).texts.contains_key("w-1/5"), "the newest stays");
+        assert!(
+            lock(&room.inside).texts.contains_key("w-1/5"),
+            "the newest stays"
+        );
         drop(out);
     }
 

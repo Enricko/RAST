@@ -140,11 +140,8 @@ impl SessionChanges {
                 .map(|(at, key)| (key.as_str(), at))
                 .collect();
             // Windows this page has not heard of yet stay on top.
-            next.windows.sort_by_key(|window| {
-                rank.get(window.key.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
+            next.windows
+                .sort_by_key(|window| rank.get(window.key.as_str()).copied().unwrap_or(usize::MAX));
         }
         // The windows at the bottom give way.
         if next.windows.len() > MAX_WINDOWS {
@@ -305,7 +302,8 @@ mod tests {
 
     #[test]
     fn properties_change_one_by_one() {
-        let area = |path: &str, y: f64| json!({"path": path, "x": 0, "y": y, "ratio": 0.5, "width": 800});
+        let area =
+            |path: &str, y: f64| json!({"path": path, "x": 0, "y": y, "ratio": 0.5, "width": 800});
         let first = changes(json!({"windows": [{"key": "w-a",
             "scroll": [area("div.b", 10.0), area("div.a", 20.0)],
             "fields": [{"field": "input|Search|0", "value": "draft"}]}]}));
@@ -356,7 +354,10 @@ mod tests {
             json!({"windows": [{"key": "w-a", "params": {"x": "y".repeat(5000)}}]}),
             json!({"dialogs": [{"name": "not a name"}]}),
         ] {
-            assert!(changes(bad.clone()).merged(Some(&session)).is_err(), "{bad}");
+            assert!(
+                changes(bad.clone()).merged(Some(&session)).is_err(),
+                "{bad}"
+            );
         }
         assert!(serde_json::from_value::<SessionChanges>(json!({"extra": 1})).is_err());
     }
@@ -373,7 +374,10 @@ mod tests {
         let view = session.windows[0].view.as_ref().unwrap();
         assert_eq!(view.scroll.len(), MAX_VIEW_SCROLLS);
         let last = format!("f{}", MAX_VIEW_SCROLLS + 8);
-        assert!(view.fields.iter().any(|f| f.field == last), "the newest stays");
+        assert!(
+            view.fields.iter().any(|f| f.field == last),
+            "the newest stays"
+        );
         assert!(view.fields.len() <= 24, "{} fields", view.fields.len());
         // More windows than a desktop holds: the ones at the bottom go.
         for i in 0..MAX_WINDOWS {

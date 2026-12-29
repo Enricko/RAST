@@ -164,6 +164,8 @@ export interface WindowManagerOptions {
   onRelease?: (id: string) => void;
   /** The window moved while it is held (at every step of the pointer). */
   onFrame?: (id: string, frame: WindowFrame) => void;
+  /** The page in a window's frame took the focus: whether its window comes forward (it does, unless this says no). */
+  onFrameFocus?: (frame: HTMLIFrameElement) => boolean;
 }
 
 const MOBILE_BREAKPOINT = 820;
@@ -238,6 +240,7 @@ export class WindowManager {
       },
       (active) => (active instanceof HTMLIFrameElement ? active : null),
       (frame) => {
+        if (this.options.onFrameFocus?.(frame) === false) return;
         for (const record of this.records.values()) {
           if (!record.el.contains(frame)) continue;
           if (this.focusedId !== record.id) this.focus(record.id);

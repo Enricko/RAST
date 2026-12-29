@@ -16,6 +16,8 @@ export interface HandHost {
   tell(at: Pointer | null): void;
   /** Somebody works in a frame of this window. */
   used(el: Element): void;
+  /** The page in a frame took the focus. */
+  took(frame: HTMLIFrameElement): void;
 }
 
 /** Places told in a second: smooth for the eye, light for the line. */
@@ -168,14 +170,17 @@ export class Hand {
         this.inFrame(frame, event.clientX, event.clientY, page.innerWidth, page.innerHeight, (event.buttons & 1) === 1, event.pointerType === "touch");
       };
       const key = (): void => this.host.used(frame);
+      const took = (): void => this.host.took(frame);
       const options = { capture: true, passive: true };
       const types = ["pointermove", "pointerdown", "pointerup"];
       for (const type of types) page.addEventListener(type, mouse as EventListener, options);
       page.addEventListener("keydown", key, options);
+      page.addEventListener("focus", took, options);
       this.frames.set(frame, () => {
         try {
           for (const type of types) page.removeEventListener(type, mouse as EventListener, options);
           page.removeEventListener("keydown", key, options);
+          page.removeEventListener("focus", took, options);
         } catch {
           /* the frame went to another page */
         }

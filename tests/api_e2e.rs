@@ -4304,8 +4304,10 @@ async fn pages_open_at_the_same_time_work_on_one_desktop() {
 
     // Both work at the same moment: nothing of either is lost.
     first
-        .say(json!({"t": "set", "id": 2, "changes": {"windows": [{"key": "w-a",
-            "place": {"rect": {"x": 300, "y": 30, "w": 900, "h": 600}, "state": "normal"}}]}}))
+        .say(
+            json!({"t": "set", "id": 2, "changes": {"windows": [{"key": "w-a",
+            "place": {"rect": {"x": 300, "y": 30, "w": 900, "h": 600}, "state": "normal"}}]}}),
+        )
         .await;
     second
         .say(json!({"t": "set", "id": 1, "changes": {
@@ -4381,7 +4383,12 @@ async fn pages_open_at_the_same_time_work_on_one_desktop() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "the token is needed");
     let (status, _, body) = server
-        .request("POST", "/api/desktop/session/changes", Some(change), from_page.clone())
+        .request(
+            "POST",
+            "/api/desktop/session/changes",
+            Some(change),
+            from_page.clone(),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
