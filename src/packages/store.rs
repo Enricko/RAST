@@ -245,6 +245,9 @@ pub async fn record_install(pool: &SqlitePool, v: NewVersion<'_>) -> AppResult<(
 const BEFORE: &str = "packages.versionBefore.";
 
 pub async fn set_default(pool: &SqlitePool, id: &str, version: Option<&str>) -> AppResult<()> {
+    // Both or neither: with only the first, the version in use would be the
+    // one to go back to.
+    let mut tx = db::begin_write(pool).await?;
     // The one it replaces is the one to go back to ([`versions_before`]).
     sqlx::query(
         "INSERT INTO settings (key, value, updated_at)
@@ -256,14 +259,15 @@ pub async fn set_default(pool: &SqlitePool, id: &str, version: Option<&str>) -> 
     .bind(db::now_ms())
     .bind(id)
     .bind(version)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE packages SET default_version = ?, updated_at = ? WHERE id = ?")
         .bind(version)
         .bind(db::now_ms())
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

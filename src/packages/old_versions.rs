@@ -238,10 +238,15 @@ impl PackageManager {
         if let Some(running) = self.tidying().await? {
             return Ok(running);
         }
-        db::set_setting(&self.db, SETTING, "1").await?;
         let (me, actor) = (self.clone(), user.clone());
         let spec = JobSpec::new(JOB, move |ctx: JobContext| async move {
-            let tidied = me.tidy(Some(&actor), Some(&ctx)).await?;
+            let tidied = me.tidy(Some(&actor), Some(&ctx)).await;
+            // Whoever cancels has decided nothing. Where Docker gave no
+            // answer they have: the daily look does it.
+            if !matches!(tidied, Err(AppError::Cancelled)) {
+                db::set_setting(&me.db, SETTING, "1").await?;
+            }
+            let tidied = tidied?;
             let message = tidied.summary();
             ctx.set_message(&message).await;
             Ok(json!({
@@ -288,6 +293,20 @@ impl PackageManager {
         Ok(tidied)
     }
 
+    async fn old_versions_of(&self, package: &PackageRow) -> AppResult<Vec<VersionRow>> {
+        let versions = store::versions(&self.db, Some(&package.id)).await?;
+        let consumers = store::consumers(&self.db).await?;
+        let before = store::versions_before(&self.db).await?;
+        let old = old(
+            package,
+            before.get(&package.id),
+            &versions,
+            &consumers,
+            |v| self.has_files(v),
+        );
+        Ok(old.into_iter().cloned().collect())
+    }
+
     /// Take the package's old versions out of App Center; the folders that
     /// come back are to be deleted.
     async fn set_old_versions_aside(
@@ -298,38 +317,46 @@ impl PackageManager {
         tidied: &mut Tidied,
     ) -> AppResult<Vec<PathBuf>> {
         let id = package.id.as_str();
+        if self.old_versions_of(package).await?.is_empty() {
+            return Ok(Vec::new());
+        }
         let Ok(_guard) = self.lock(id, &package.name) else {
             // Being installed, removed or switched right now.
+            tidied.stays(&package.name);
             return Ok(Vec::new());
         };
         // As it is now that nobody else changes it.
         let Some(package) = store::package(&self.db, id).await? else {
             return Ok(Vec::new());
         };
-        let versions = store::versions(&self.db, Some(id)).await?;
-        let consumers = store::consumers(&self.db).await?;
-        let before = store::versions_before(&self.db).await?;
         let (mut aside, mut gone) = (Vec::new(), Vec::new());
-        let old = old(&package, before.get(id), &versions, &consumers, |v| {
-            self.has_files(v)
-        });
-        for row in old {
-            if mounted.contains(&self.layout.version_dir(id, &row.version)) {
+        for row in self.old_versions_of(&package).await? {
+            let folder = self.layout.version_dir(id, &row.version);
+            if mounted.contains(&folder) {
                 tidied.stays(&package.name);
                 continue;
             }
-            match install::set_version_aside(&self.layout, id, &row.version) {
-                Ok(folder) => aside.extend(folder),
+            let moved = match install::set_version_aside(&self.layout, id, &row.version) {
+                Ok(moved) => moved,
                 Err(error) => {
                     tracing::warn!(package = id, %error, "an old version stays");
                     tidied.stays(&package.name);
                     continue;
                 }
+            };
+            if let Err(error) = store::delete_version(&self.db, id, &row.version).await {
+                tracing::warn!(package = id, %error, "an old version stays");
+                tidied.stays(&package.name);
+                // Its record stays, so its files do, too.
+                if let Some(Err(error)) = moved.map(|moved| std::fs::rename(moved, &folder)) {
+                    tracing::warn!(package = id, %error, "cannot put an old version back");
+                }
+                continue;
             }
-            store::delete_version(&self.db, id, &row.version).await?;
+            aside.extend(moved);
             tidied.removed += 1;
             tidied.bytes += row.size_bytes;
-            gone.push(row.version.as_str());
+            gone.push(row.version);
         }
         if gone.is_empty() {
             return Ok(aside);
@@ -382,33 +409,57 @@ impl PackageManager {
     /// that is there. A database restored from a backup names the version of
     /// that day, which may have been old for a while.
     pub(super) async fn repair_defaults(&self) {
-        let packages = store::packages(&self.db).await.unwrap_or_default();
-        for package in packages {
-            let Some(used) = package.default_version.as_deref() else {
-                continue;
+        for package in store::packages(&self.db).await.unwrap_or_default() {
+            let gone = |package: &PackageRow| {
+                let used = package.default_version.as_deref();
+                used.is_some_and(|v| !self.layout.version_dir(&package.id, v).is_dir())
             };
-            if self.layout.version_dir(&package.id, used).is_dir() {
+            if !gone(&package) {
                 continue;
             }
-            let versions = store::versions(&self.db, Some(&package.id)).await;
-            let mut there: Vec<_> = versions
-                .unwrap_or_default()
+            // Being installed, removed or switched: whoever does that
+            // decides. And as it is now that nobody else changes it.
+            let Ok(_guard) = self.lock(&package.id, &package.name) else {
+                continue;
+            };
+            let package = match store::package(&self.db, &package.id).await {
+                Ok(Some(package)) if gone(&package) => package,
+                _ => continue,
+            };
+            let used = package.default_version.as_deref().unwrap_or_default();
+            let mut apps = store::versions(&self.db, Some(&package.id))
+                .await
+                .unwrap_or_default();
+            // Which Node.js the server's projects get is not RAST's to choose.
+            apps.retain(|v| v.manifest.package_type == "app");
+            if apps.is_empty() {
+                continue;
+            }
+            let mut there: Vec<String> = apps
                 .into_iter()
-                .filter(|v| v.manifest.package_type == "app" && self.has_files(v))
+                .filter(|v| self.has_files(v))
                 .map(|v| v.version)
                 .collect();
             there.sort_by(|a, b| version::compare(a, b));
-            // `current` still names the one that was in use.
-            let current = std::fs::read_link(self.layout.package_dir(&package.id).join("current"));
-            let current = current.ok().and_then(|to| name_of(&to));
+            // `current` still names the one that was in use. While nobody
+            // knows what that is (its record comes with the catalog, see
+            // `adopt_unrecorded`), an older one would meet newer data.
+            let current = self.layout.package_dir(&package.id).join("current");
+            let known = std::fs::read_link(&current)
+                .ok()
+                .and_then(|to| name_of(&to));
+            if current.is_dir() && !there.iter().any(|v| Some(v) == known.as_ref()) {
+                tracing::warn!(
+                    package = package.id,
+                    "the app's version in use is gone; the one that ran last is not recorded yet"
+                );
+                continue;
+            }
             let Some(next) = there
                 .iter()
-                .find(|v| Some(*v) == current.as_ref())
+                .find(|v| Some(*v) == known.as_ref())
                 .or(there.last())
             else {
-                continue;
-            };
-            let Ok(_guard) = self.lock(&package.id, &package.name) else {
                 continue;
             };
             let detail = format!("default {used} -> {next}: the files of {used} are gone");
@@ -742,6 +793,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_app_that_is_being_updated_is_named() {
+        let rig = Rig::new().await;
+        rig.install("code", true, &["1.0.0", "2.0.0", "3.0.0"])
+            .await;
+        rig.install("mail", true, &["1.0.0", "2.0.0"]).await;
+        let update = rig.manager.lock("code", "Code").ok().unwrap();
+        let other = rig.manager.lock("mail", "Mail").ok().unwrap();
+        let tidied = rig.manager.tidy(None, None).await.unwrap();
+        assert_eq!(
+            tidied.summary(),
+            "Nothing was removed. Still in use: CODE",
+            "mail has nothing old"
+        );
+        drop((update, other));
+        assert_eq!(rig.manager.tidy(None, None).await.unwrap().removed, 1);
+    }
+
+    #[tokio::test]
+    async fn whoever_cancels_has_decided_nothing() {
+        let rig = Rig::new().await;
+        rig.install("code", true, &["1.0.0", "2.0.0", "3.0.0"])
+            .await;
+        rig.manager.settle_old_versions().await;
+        // Two other jobs run, so this one waits.
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        for _ in 0..2 {
+            let go = go.clone();
+            let wait = JobSpec::new("test.wait", move |_| async move {
+                let _ = go.acquire().await;
+                Ok(json!({}))
+            });
+            rig.manager.jobs.submit(wait).await.unwrap();
+        }
+        let id = rig.manager.remove_old_versions(&rig.admin).await.unwrap();
+        assert_eq!(rig.shown().await.unwrap().job_id, Some(id.clone()));
+        let again = rig.manager.remove_old_versions(&rig.admin).await.unwrap();
+        assert_eq!(again, id, "one at a time");
+        assert!(rig.manager.jobs.cancel(&id));
+        go.add_permits(2);
+        for _ in 0..500 {
+            if rig.manager.tidying().await.unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rig.left("code").await.len(), 3);
+        assert!(!rig.manager.old_versions_go_by_themselves().await);
+        assert_eq!(rig.shown().await.unwrap().versions, 1, "asks again");
+    }
+
+    #[tokio::test]
     async fn only_a_server_that_has_some_asks() {
         let rig = Rig::new().await;
         rig.manager.settle_old_versions().await;
@@ -788,5 +890,26 @@ mod tests {
         // The way back is one that is there; the records without files go.
         rig.manager.tidy(None, None).await.unwrap();
         assert_eq!(rig.left("mail").await, ["1.2.0", "1.3.0"]);
+    }
+    #[tokio::test]
+    async fn an_app_whose_last_version_nobody_recorded_waits_for_its_record() {
+        let rig = Rig::new().await;
+        rig.install("mail", true, &["1.0.0", "1.5.0"]).await;
+        std::fs::remove_dir_all(rig.folder("mail", "1.5.0")).unwrap();
+        // 2.1.0 ran last; the restored database has never heard of it.
+        std::fs::create_dir_all(rig.folder("mail", "2.1.0")).unwrap();
+        let current = rig.manager.layout.package_dir("mail").join("current");
+        std::os::unix::fs::symlink("2.1.0", &current).unwrap();
+        rig.manager.repair_defaults().await;
+        let mail = store::package(&rig.manager.db, "mail").await.unwrap();
+        assert_eq!(mail.unwrap().default_version.as_deref(), Some("1.5.0"));
+        assert_eq!(std::fs::read_link(&current).unwrap(), Path::new("2.1.0"));
+
+        // Its record is back: that one, not 1.0.0.
+        rig.install("mail", true, &["2.1.0"]).await;
+        rig.use_version("mail", "1.5.0").await;
+        rig.manager.repair_defaults().await;
+        let mail = store::package(&rig.manager.db, "mail").await.unwrap();
+        assert_eq!(mail.unwrap().default_version.as_deref(), Some("2.1.0"));
     }
 }
