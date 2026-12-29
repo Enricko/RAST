@@ -14,7 +14,8 @@
 //! or take the server down. When the host sampler cannot produce data the
 //! snapshot reports `unavailable: true` plus a human-readable `reason`; partial
 //! failures (e.g. disks unreadable) are surfaced in `components` while the rest
-//! of the snapshot stays usable.
+//! of the snapshot stays usable. What may take long to answer (temperature
+//! sensors, disks) is read by threads of their own ([`patient`]).
 //!
 //! A bounded ring buffer ([`HISTORY_CAPACITY`] samples, roughly one hour at the
 //! default 5 s interval) serves the live history. Every sample also feeds the
@@ -37,6 +38,7 @@ use std::{
 };
 
 pub mod gpu;
+mod patient;
 pub mod procfs;
 pub mod programs;
 pub mod store;
@@ -49,6 +51,7 @@ use sysinfo::{
 };
 
 use crate::{config::Config, docker::DockerManager, error::AppResult};
+use patient::Patient;
 use store::{HistoryRow, Range, Rollups};
 
 /// Number of samples kept in the ring buffer (~1 hour at 5 s).
@@ -68,8 +71,17 @@ const MAX_SENSORS: usize = 32;
 const MAX_CORES: usize = 512;
 /// Processes reported: the busiest by CPU and by memory, merged.
 const TOP_PROCESSES: usize = 15;
-/// Re-read the account list (process owners) and sensor list this often.
+/// Re-read the account list (process owners) this often.
 const SLOW_REFRESH: Duration = Duration::from_secs(300);
+/// Look for new temperature sensors this often.
+const SENSORS_LISTED: Duration = Duration::from_secs(1800);
+/// A sensor that took this long to answer is left alone for a while.
+const SENSOR_SLOW: Duration = Duration::from_secs(1);
+const SENSOR_REST: Duration = Duration::from_secs(600);
+/// A temperature older than this is not shown.
+const SENSORS_OLD: Duration = Duration::from_secs(120);
+/// Disks that have not answered for this long are said to be late.
+const DISKS_LATE: Duration = Duration::from_secs(60);
 /// How long a request for a snapshot counts as someone looking.
 const LOOKED_FOR: Duration = Duration::from_secs(60);
 /// Free disk space while nobody looks: often enough for the alerts, which are
@@ -261,8 +273,9 @@ struct Inner {
     prev_disks_at: Option<Instant>,
     disk_models: HashMap<String, String>,
     users: Option<Users>,
-    sensors: Option<Components>,
-    slow_refresh_at: Option<Instant>,
+    users_at: Option<Instant>,
+    sensors: Patient<Vec<Value>>,
+    disks: Patient<DiskSpace>,
     rollups: Rollups,
     /// Finished buckets waiting for [`Monitor::save_history`].
     pending: Vec<HistoryRow>,
@@ -307,8 +320,12 @@ impl Inner {
             prev_disks_at: None,
             disk_models: HashMap::new(),
             users: None,
-            sensors: None,
-            slow_refresh_at: None,
+            users_at: None,
+            sensors: {
+                let mut sensors = Sensors::default();
+                Patient::new("rast-sensors", move || sensors.read())
+            },
+            disks: Patient::new("rast-disks", read_disks),
             rollups: Rollups::default(),
             pending: Vec::new(),
             os: os_info(),
@@ -888,20 +905,15 @@ fn collect_host(inner: &mut Inner, whole: bool) -> HostSample {
 
 /// The processes and temperatures, for whoever looks.
 fn collect_details(inner: &mut Inner) {
-    // Account list and sensors change rarely: re-read them every few minutes.
-    let slow_due = inner
-        .slow_refresh_at
-        .is_none_or(|at| at.elapsed() >= SLOW_REFRESH);
-    if slow_due {
-        inner.slow_refresh_at = Some(Instant::now());
+    // The account list changes rarely: re-read it every few minutes.
+    if inner.users_at.is_none_or(|at| at.elapsed() >= SLOW_REFRESH) {
+        inner.users_at = Some(Instant::now());
         inner.users = Users::new_with_refreshed_list().ok();
-        inner.sensors = Components::new_with_refreshed_list().ok();
-    } else if let Some(sensors) = inner.sensors.as_mut() {
-        sensors.refresh(false);
     }
-    if let Some(sensors) = inner.sensors.as_ref() {
-        inner.details.sensors = sensor_list(sensors);
-    }
+    inner.details.sensors = match inner.sensors.read() {
+        Some((sensors, age)) if age < SENSORS_OLD => sensors,
+        _ => Vec::new(),
+    };
 
     if inner.process_system.is_none() {
         let kind = RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage());
@@ -934,45 +946,63 @@ fn collect_details(inner: &mut Inner) {
     inner.details.at = Some(Instant::now());
 }
 
+/// Each disk's space, or why it is not known.
+type DiskSpace = Result<Vec<Value>, String>;
+
 /// Each disk's space.
 fn collect_disks(inner: &mut Inner) {
-    let mut found = Vec::new();
-    inner.details.disks_failure = None;
-    match Disks::new_with_refreshed_list() {
-        Ok(disks) => {
-            let mounts = procfs::read_mounts();
-            for disk in &disks {
-                let mount = disk.mount_point().display().to_string();
-                let filesystem = disk.file_system().to_string_lossy().into_owned();
-                // Hide overlay/tmpfs/container-runtime internals for every
-                // account (host runtime layout, not user storage).
-                if is_hidden_disk(&mount, &filesystem) {
-                    continue;
-                }
-                let total = disk.total_space();
-                let available = disk.available_space();
-                let known = mounts.get(&mount);
-                found.push((
-                    known.map(|m| m.device.clone()),
-                    json!({
-                        "mount": mount,
-                        "filesystem": filesystem,
-                        "name": disk.name().to_string_lossy(),
-                        "totalBytes": total,
-                        "availableBytes": available,
-                        "usedBytes": total.saturating_sub(available),
-                        "removable": disk.is_removable(),
-                        "readOnly": known.map_or(disk.is_read_only(), |m| m.read_only),
-                    }),
+    let details = &mut inner.details;
+    details.disks_failure = None;
+    match inner.disks.read() {
+        Some((Ok(disks), age)) => {
+            details.disks = disks;
+            if age >= DISKS_LATE {
+                details.disks_failure = Some(format!(
+                    "a disk has not answered for {} minutes; the space shown is from before",
+                    age.as_secs() / 60
                 ));
             }
         }
-        Err(error) => {
-            inner.details.disks_failure = Some(format!("cannot read disks: {error}"));
+        Some((Err(error), _)) => {
+            details.disks = Vec::new();
+            details.disks_failure = Some(error);
         }
+        None => details.disks_failure = Some("the disks have not answered yet".into()),
     }
-    inner.details.disks = each_disk_once(found);
-    inner.details.disks_at = Some(Instant::now());
+    details.disks_at = Some(Instant::now());
+}
+
+fn read_disks() -> DiskSpace {
+    let disks =
+        Disks::new_with_refreshed_list().map_err(|error| format!("cannot read disks: {error}"))?;
+    let mounts = procfs::read_mounts();
+    let mut found = Vec::new();
+    for disk in &disks {
+        let mount = disk.mount_point().display().to_string();
+        let filesystem = disk.file_system().to_string_lossy().into_owned();
+        // Hide overlay/tmpfs/container-runtime internals for every
+        // account (host runtime layout, not user storage).
+        if is_hidden_disk(&mount, &filesystem) {
+            continue;
+        }
+        let total = disk.total_space();
+        let available = disk.available_space();
+        let known = mounts.get(&mount);
+        found.push((
+            known.map(|m| m.device.clone()),
+            json!({
+                "mount": mount,
+                "filesystem": filesystem,
+                "name": disk.name().to_string_lossy(),
+                "totalBytes": total,
+                "availableBytes": available,
+                "usedBytes": total.saturating_sub(available),
+                "removable": disk.is_removable(),
+                "readOnly": known.map_or(disk.is_read_only(), |m| m.read_only),
+            }),
+        ));
+    }
+    Ok(each_disk_once(found))
 }
 
 /// A filesystem mounted at several folders is one disk, shown at the folder
@@ -1019,10 +1049,49 @@ pub fn is_listed_interface(name: &str) -> bool {
     name != "lo" && !name.starts_with("veth")
 }
 
+/// The temperature sensors, read one by one: one that takes long is left out
+/// for a while, so that the others stay current.
+#[derive(Default)]
+struct Sensors {
+    list: Option<Components>,
+    listed_at: Option<Instant>,
+    slow: HashMap<String, Instant>,
+}
+
+impl Sensors {
+    fn read(&mut self) -> Vec<Value> {
+        self.slow.retain(|_, at| at.elapsed() < SENSOR_REST);
+        let due = |at: Instant| at.elapsed() >= SENSORS_LISTED;
+        match self.list.as_mut() {
+            Some(list) if !self.listed_at.is_none_or(due) => {
+                for sensor in list {
+                    if self.slow.contains_key(sensor.label()) {
+                        continue;
+                    }
+                    let start = Instant::now();
+                    sensor.refresh();
+                    if start.elapsed() >= SENSOR_SLOW {
+                        self.slow.insert(sensor.label().to_string(), Instant::now());
+                    }
+                }
+            }
+            _ => {
+                self.list = Components::new_with_refreshed_list().ok();
+                self.listed_at = Some(Instant::now());
+            }
+        }
+        self.list
+            .as_ref()
+            .map(|list| sensor_list(list, |label| !self.slow.contains_key(label)))
+            .unwrap_or_default()
+    }
+}
+
 /// The temperature sensors that report a reading, warmest first.
-fn sensor_list(sensors: &Components) -> Vec<Value> {
+fn sensor_list(sensors: &Components, current: impl Fn(&str) -> bool) -> Vec<Value> {
     let mut list: Vec<(String, f32, Option<f32>)> = sensors
         .iter()
+        .filter(|sensor| current(sensor.label()))
         .filter_map(|sensor| {
             let celsius = sensor
                 .temperature()
