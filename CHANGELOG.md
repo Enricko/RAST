@@ -142,6 +142,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **A slow temperature sensor or disk no longer holds RAST up.** RAST read them
+  while every page load waited for the same lock. Some SSDs answer such a
+  question only after a minute, several times a day, and a network folder whose
+  server is gone may never do: RAST stood still for as long. Now they are read
+  on the side; what is late shows its last value or is left out.
 - **Closed windows end what they started.** Every Terminal that was closed went
   on asking the server every 10 seconds, Notepad kept a timer, and RAST Browser
   and RAST DB Studio their connections, until the page was loaded again.
