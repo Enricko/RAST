@@ -8,9 +8,9 @@
 //! ever find them. Backups and restores leave their work in
 //! `<data_dir>/tmp` the same way.
 //!
-//! [`spawn`] looks for them a while after RAST's start and once a week, on a
-//! thread that gives way to everything else, and removes those that nothing
-//! has touched for a day.
+//! [`spawn`] looks for them a while after RAST's start, a day later and then
+//! once a week, on a thread that gives way to everything else, and removes
+//! those that nothing has touched for a day.
 
 use std::{
     fs, io,
@@ -29,8 +29,12 @@ use crate::{
 /// Whoever writes to a file changes it all the time: untouched for this
 /// long, nobody does.
 const UNTOUCHED: Duration = Duration::from_secs(24 * 3600);
-/// The first look, after RAST's start; browsers and apps come first.
-const FIRST: Duration = Duration::from_secs(15 * 60);
+/// After RAST's start, once browsers and apps have what they need; and when
+/// what this start cut off has rested for long enough.
+const FIRST: [Duration; 2] = [
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(UNTOUCHED.as_secs() + 3600),
+];
 const EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// What one look removed.
@@ -42,10 +46,9 @@ pub struct Removed {
 
 pub fn spawn(storage: Arc<Storage>, config: Arc<Config>) {
     tokio::spawn(async move {
-        let mut wait = FIRST;
+        let mut waits = FIRST.into_iter();
         loop {
-            tokio::time::sleep(wait).await;
-            wait = EVERY;
+            tokio::time::sleep(waits.next().unwrap_or(EVERY)).await;
             let (storage, config) = (storage.clone(), config.clone());
             let looked = std::thread::Builder::new()
                 .name("rast-leftovers".into())
