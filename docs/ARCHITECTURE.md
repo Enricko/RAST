@@ -345,7 +345,7 @@ terminal and an app with 450 MB of mapped files five times a second:
 | --- | --- | --- |
 | a program leaks 200 MB/s | after 30 seconds nothing answers any more, RAST and SSH included | it is paused; the longest wait of any visitor is 20 ms, of typing in the terminal beside it 52 ms |
 | a fork bomb | the terminal beside it stops answering, then both are closed | paused at 3200 processes; the longest wait beside it is 0.1 s |
-| a disk copy without end | the database answers after 2.5 s (median), and 70 of 225 requests fail | the same for 6 to 9 seconds, then 8 ms |
+| a disk copy without end | the database answers after 2.5 s (median), and 70 of 225 requests fail | the same for 6 to 12 seconds, then 8 ms |
 | 200 busy threads | a page in the same service takes 1.7 s | 75 ms |
 
 ## Code map

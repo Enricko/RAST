@@ -115,7 +115,8 @@ this file by `scripts/changelog-section.sh`.
   1.9 MB before in a local network.
 - **Windows of App Center apps open sooner** where the connection is the limit.
   RAST keeps a compressed copy of their files, made once per version in the
-  background: WordCraft's program is 34 MB on its way instead of 133 MB.
+  background: WordCraft's program is 40 MB on its way instead of 133 MB, and
+  PdfCraft's 34 MB instead of 117 MB.
 - **RAST is lighter for the server.** With nobody looking, RAST rests: it hears
   from Docker and from the kernel when something changes, in place of about 110
   small programs a minute that asked. The Resource Monitor reads processes and
