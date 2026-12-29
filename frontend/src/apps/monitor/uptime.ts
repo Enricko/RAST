@@ -7,7 +7,7 @@
 import { apiErrorMessage } from "../../core/api";
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
-import { formatDuration, formatPercent } from "../../core/format";
+import { formatDateTime, formatDuration, formatPercent } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import type { ComponentHealth, MonitorSnapshot } from "../../core/types";
 
@@ -123,12 +123,7 @@ const CHANNEL_LABELS: Record<string, string> = {
 };
 
 function fmtTime(unixSec: number | null | undefined): string {
-  if (!unixSec) return "—";
-  try {
-    return new Date(unixSec * 1000).toLocaleString();
-  } catch {
-    return String(unixSec);
-  }
+  return unixSec ? formatDateTime(unixSec * 1000) : "—";
 }
 
 function fmtRelative(unixSec: number | null | undefined): string {
@@ -271,7 +266,7 @@ export class UptimeMonitorView {
       h(
         "div",
         { class: "mon-upt-tile-text" },
-        h("div", { class: "mon-upt-tile-label" }, "Main RAST Server"),
+        h("div", { class: "mon-upt-tile-label" }, "This server"),
         this.hostUptimeVal,
         this.hostBootSub,
       ),
@@ -781,10 +776,10 @@ export class UptimeMonitorView {
       "div",
       { class: "mon-upt-kv-list" },
       kv("System threshold alerts", s.enabled ? "Enabled" : "Off"),
-      kv("CPU rule", s.cpu.enabled ? `Over ${s.cpu.percent}% for ${s.cpu.minutes} min` : "Off"),
-      kv("Memory rule", s.memory.enabled ? `Over ${s.memory.percent}% for ${s.memory.minutes} min` : "Off"),
-      kv("Disk rule", s.disk.enabled ? `Over ${s.disk.percent}% for ${s.disk.minutes} min` : "Off"),
-      kv("Stopped containers", s.containers.enabled ? `Alert after ${s.containers.minutes} min` : "Off"),
+      kv("CPU rule", ruleText(s.cpu)),
+      kv("Memory rule", ruleText(s.memory)),
+      kv("Disk rule", ruleText(s.disk)),
+      kv("Stopped containers", s.containers.enabled ? `Alert ${s.containers.minutes ? `after ${s.containers.minutes} min` : "at once"}` : "Off"),
     );
 
     return h(
@@ -794,6 +789,12 @@ export class UptimeMonitorView {
       h("div", { class: "mon-card-body mon-upt-card-stack" }, activeBox, rules),
     );
   }
+}
+
+/** "Over 90% for 5 min"; a rule without minutes acts at once. */
+export function ruleText(rule: { enabled: boolean; percent: number; minutes: number }): string {
+  if (!rule.enabled) return "Off";
+  return `Over ${rule.percent}%${rule.minutes ? ` for ${rule.minutes} min` : ""}`;
 }
 
 function kv(label: string, value: string | Node): HTMLElement {

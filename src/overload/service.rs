@@ -5,7 +5,7 @@
 //! than a few minutes means that it is gone; RAST starts it again then.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -49,6 +49,9 @@ pub const MEMORY_KEY: &str = "overload.memory";
 /// RAST's own start comes first.
 const FIRST: Duration = Duration::from_secs(4);
 const LOOK_EVERY: Duration = Duration::from_secs(60);
+/// How soon Docker is asked again for the name of a container it did not
+/// know.
+const ASK_AGAIN: Duration = Duration::from_secs(15);
 /// The guard writes a sign of life every minute.
 const GONE_AFTER: Duration = Duration::from_secs(200);
 /// "Let it go on" keeps a program free this long.
@@ -551,6 +554,34 @@ async fn learn_containers(state: &AppState) {
     if !containers.is_empty() {
         *lock(&state.overload.shared.containers) = containers;
     }
+}
+
+/// The containers by id, for programs at these places. Docker is asked when
+/// there is one without a name, now and then.
+pub async fn names_of<'a>(
+    state: &AppState,
+    mut paths: impl Iterator<Item = &'a str>,
+) -> Containers {
+    let known = state.overload.containers();
+    let unnamed = |path: &str| {
+        let program = Program::at(path, &known);
+        program.sort == Sort::Container && !known.values().any(|name| *name == program.name)
+    };
+    let asked = *lock(&state.overload.shared.asked);
+    if asked.is_none_or(|at| at.elapsed() > ASK_AGAIN) && paths.any(unnamed) {
+        learn_containers(state).await;
+        return state.overload.containers();
+    }
+    known
+}
+
+/// The programs that are held now.
+pub fn held(state: &AppState, containers: &Containers) -> HashSet<Program> {
+    let holds = state.overload.state().map_or(Vec::new(), |s| s.holds);
+    holds
+        .iter()
+        .map(|hold| Program::at(&hold.path, containers))
+        .collect()
 }
 
 // --------------------------------------------------------- what happens

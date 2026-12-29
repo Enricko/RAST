@@ -394,6 +394,8 @@ export interface MonitorDisk {
 /** One block device's I/O (`diskIo`). */
 export interface MonitorDiskIo {
   device: string;
+  /** What the disk calls itself; empty when it does not. */
+  model?: string;
   readBytesPerSec: number;
   writeBytesPerSec: number;
   readTotal: number;

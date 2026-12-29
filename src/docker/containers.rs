@@ -216,7 +216,11 @@ pub fn parse_stats_json(output: &str) -> Result<Vec<Value>, String> {
         let (mem_used, mem_limit) = parse_mem_usage(&get_str("MemUsage"));
         let (net_rx, net_tx) = parse_io_pair(&get_str("NetIO"));
         let (block_read, block_write) = parse_io_pair(&get_str("BlockIO"));
-        let pids = get_str("Pids").parse::<u64>().unwrap_or(0);
+        // Docker writes "PIDs"; Podman's answer to the same question "Pids".
+        let pids = ["PIDs", "Pids"]
+            .iter()
+            .find_map(|key| get_str(key).trim().parse::<u64>().ok())
+            .unwrap_or(0);
         out.push(json!({
             "id": id,
             "name": name,
@@ -915,7 +919,7 @@ mod tests {
 
     #[test]
     fn stats_json_lines_are_normalized() {
-        let output = r#"{"BlockIO":"1.5MB / 2MB","CPUPerc":"12.34%","Container":"0123456789ab","ID":"0123456789ab","MemPerc":"1.20%","MemUsage":"120MiB / 7.5GiB","Name":"shop-web-1","NetIO":"3.5kB / 1.2kB","Pids":"7"}"#;
+        let output = r#"{"BlockIO":"1.5MB / 2MB","CPUPerc":"12.34%","Container":"0123456789ab","ID":"0123456789ab","MemPerc":"1.20%","MemUsage":"120MiB / 7.5GiB","Name":"shop-web-1","NetIO":"3.5kB / 1.2kB","PIDs":"7"}"#;
         let stats = parse_stats_json(output).unwrap();
         assert_eq!(stats.len(), 1);
         let s = &stats[0];

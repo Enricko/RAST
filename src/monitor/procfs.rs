@@ -6,6 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     time::Duration,
 };
 
@@ -14,6 +15,66 @@ use std::{
 const SECTOR_BYTES: u64 = 512;
 /// Most block devices reported in one snapshot.
 pub const MAX_BLOCK_DEVICES: usize = 32;
+
+/// Where a filesystem is mounted, by `/proc/self/mountinfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// `major:minor`: the same for every mount of one filesystem.
+    pub device: String,
+    /// The filesystem itself is read-only, for every program. RAST's service
+    /// sees most mounts read-only through its own protection.
+    pub read_only: bool,
+}
+
+/// Parse `/proc/self/mountinfo`: mounts by their folder. Where two lie over
+/// each other the last one counts, as for the kernel.
+pub fn parse_mounts(text: &str) -> HashMap<String, Mount> {
+    text.lines()
+        .filter_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let fields: Vec<&str> = mount.split(' ').collect();
+            let options = filesystem.split(' ').nth(2)?;
+            Some((
+                unescape(fields.get(4)?),
+                Mount {
+                    device: fields.get(2)?.to_string(),
+                    read_only: options.split(',').any(|option| option == "ro"),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The kernel writes a space, tab, newline and backslash as `\040`, ….
+fn unescape(path: &str) -> String {
+    let mut out = Vec::with_capacity(path.len());
+    let bytes = path.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let code = (bytes[at] == b'\\')
+            .then(|| path.get(at + 1..at + 4))
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match code {
+            Some(byte) => {
+                out.push(byte);
+                at += 4;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The mounts as RAST sees them; empty where there is no `/proc`.
+pub fn read_mounts() -> HashMap<String, Mount> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|text| parse_mounts(&text))
+        .unwrap_or_default()
+}
 
 /// Cumulative counters of one whole block device.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -114,9 +175,23 @@ pub fn read_diskstats() -> Option<Vec<(String, DiskCounters)>> {
     let whole: HashSet<String> = std::fs::read_dir("/sys/block")
         .ok()?
         .filter_map(|entry| entry.ok())
+        // A volume or RAID passes its work on to disks that count it too.
+        .filter(|entry| !is_stacked(&entry.path()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     Some(parse_diskstats(&text, &whole))
+}
+
+/// Whether the block device in this folder of `/sys` lies on others.
+pub fn is_stacked(device: &Path) -> bool {
+    std::fs::read_dir(device.join("slaves")).is_ok_and(|mut below| below.next().is_some())
+}
+
+/// What a disk calls itself: `Samsung SSD 980 1TB`; empty when it does not.
+pub fn disk_model(device: &str) -> String {
+    std::fs::read_to_string(format!("/sys/block/{device}/device/model"))
+        .map(|model| model.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
 }
 
 /// The parts of `/proc/meminfo` the Memory view shows, in bytes.
@@ -178,6 +253,41 @@ short line
             .into_iter()
             .map(String::from)
             .collect()
+    }
+
+    #[test]
+    fn mounts_tell_the_disk_and_whether_it_can_be_written() {
+        // As RAST's service sees them: all but its own folders are read-only
+        // for it, whatever the disks are.
+        let mounts = parse_mounts(
+            "\
+1693 1483 259:3 / / ro,nosuid,noatime shared:964 master:1 - ext4 /dev/nvme0n1p3 rw
+1503 1693 259:3 /var/lib/rast /var/lib/rast rw,nosuid shared:1055 - ext4 /dev/nvme0n1p3 rw
+1749 1693 252:1 / /srv/drive ro,nosuid - ext4 /dev/mapper/vg-drive rw,errors=remount-ro
+1750 1693 11:0 / /media/My\\040Disc\\134a rw - iso9660 /dev/sr0 ro,nojoliet
+a line that is no mount
+",
+        );
+        let of = |mount: &str| {
+            let found = mounts.get(mount).unwrap_or_else(|| panic!("{mount}"));
+            (found.device.as_str(), found.read_only)
+        };
+        assert_eq!(of("/"), ("259:3", false));
+        assert_eq!(of("/var/lib/rast"), ("259:3", false));
+        assert_eq!(of("/srv/drive"), ("252:1", false));
+        assert_eq!(of("/media/My Disc\\a"), ("11:0", true));
+        assert_eq!(mounts.len(), 4);
+    }
+
+    #[test]
+    fn a_volume_lies_on_other_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["dm-0/slaves/sda3", "sda/slaves", "odd"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        assert!(is_stacked(&dir.path().join("dm-0")));
+        assert!(!is_stacked(&dir.path().join("sda")));
+        assert!(!is_stacked(&dir.path().join("odd")));
     }
 
     #[test]
