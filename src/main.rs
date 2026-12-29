@@ -480,7 +480,26 @@ enum UserCommand {
     Reset2fa { username: String },
 }
 
+/// Give large blocks of memory back to the server the moment they are free.
+///
+/// Checking a password takes 19 MB for some hundredths of a second. The C
+/// library learns from the first one that blocks of this size come again and
+/// keeps every following one in the heap of the thread that asked: after a
+/// few people signed in at the same time, RAST kept some 200 MB it had no use
+/// for. A threshold of our own turns that learning off.
+fn give_back_large_blocks() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` only sets the allocator's own numbers, and no other
+    // thread runs yet.
+    unsafe {
+        const LARGE: libc::c_int = 1024 * 1024;
+        libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 2 * LARGE);
+    }
+}
+
 fn main() -> ExitCode {
+    give_back_large_blocks();
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Serve { bind: None });
     // The GPU metrics unit drops its capabilities, which only works while
@@ -1230,7 +1249,7 @@ async fn serve(
                 let router = rast::studio::domains::router((&state).into());
                 Some(tokio::spawn(async move {
                     let service = router.into_make_service_with_connect_info::<SocketAddr>();
-                    if let Err(error) = axum::serve(listener, service).await {
+                    if let Err(error) = axum::serve(rast::net::watched(listener), service).await {
                         tracing::error!(%error, "web apps' domains ended");
                     }
                 }))
@@ -1718,7 +1737,7 @@ async fn restore(
     reinstall_packages: bool,
     yes: bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let mut temp_download: Option<PathBuf> = None;
+    let mut _downloaded: Option<Downloaded> = None;
     let archive_path = match (from, from_s3) {
         (Some(p), _) => p,
         (None, Some(object_key)) => {
@@ -1734,13 +1753,13 @@ async fn restore(
             let dl_dir = cfg.data_dir.join("tmp");
             std::fs::create_dir_all(&dl_dir)?;
             let dl_path = dl_dir.join(format!("s3-restore-{}.tar.gz", uuid::Uuid::new_v4()));
+            _downloaded = Some(Downloaded(dl_path.clone()));
             eprintln!(
                 "downloading {object_key} from s3://{}...",
                 remote_cfg.bucket
             );
             let bytes = backup::remote::download_object(&remote_cfg, &object_key, &dl_path).await?;
             eprintln!("downloaded {bytes} bytes to {}", dl_path.display());
-            temp_download = Some(dl_path.clone());
             dl_path
         }
         (None, None) => {
@@ -1758,16 +1777,10 @@ async fn restore(
     };
     println!("{}", serde_json::to_string_pretty(&info)?);
     if dry_run {
-        if let Some(p) = temp_download {
-            let _ = std::fs::remove_file(p);
-        }
         println!("\ndry run (sandboxed test restore): no live changes made");
         return Ok(ExitCode::SUCCESS);
     }
     if !yes {
-        if let Some(p) = temp_download {
-            let _ = std::fs::remove_file(p);
-        }
         eprintln!(
             "\nRestoring replaces the live database{}. Stop rast.service first, then re-run with --yes.",
             if system {
@@ -1792,10 +1805,17 @@ async fn restore(
         .await?;
         println!("{}", serde_json::to_string_pretty(&sys_restored)?);
     }
-    if let Some(p) = temp_download {
-        let _ = std::fs::remove_file(p);
-    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// A backup fetched for a restore: as large as the backup, so it goes with
+/// the restore, however that ends.
+struct Downloaded(PathBuf);
+
+impl Drop for Downloaded {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[allow(dead_code)]

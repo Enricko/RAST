@@ -84,7 +84,7 @@ pub struct GithubUpdate {
 }
 
 /// Releases the per-package lock when an operation ends.
-struct BusyGuard {
+pub(super) struct BusyGuard {
     busy: Arc<Mutex<HashSet<String>>>,
     id: String,
 }
@@ -99,9 +99,9 @@ impl Drop for BusyGuard {
 
 pub struct PackageManager {
     config: Arc<Config>,
-    db: SqlitePool,
-    events: EventBus,
-    jobs: Arc<JobManager>,
+    pub(super) db: SqlitePool,
+    pub(super) events: EventBus,
+    pub(super) jobs: Arc<JobManager>,
     pub layout: Layout,
     pub host: HostInfo,
     keys: Vec<TrustedKey>,
@@ -123,6 +123,8 @@ pub struct PackageManager {
     /// Revokes an uninstalled app's hardware grants and leases; set once by
     /// `AppState::new`.
     hardware: std::sync::OnceLock<Arc<crate::hardware::Hardware>>,
+    /// Says which old versions containers still use; set like `hardware`.
+    pub(super) docker: std::sync::OnceLock<Arc<crate::docker::DockerManager>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +327,9 @@ pub struct Overview {
     pub packages: Vec<PackageView>,
     pub counts: BTreeMap<String, usize>,
     pub can_manage: bool,
+    /// What earlier updates left behind, for those who can remove it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_versions: Option<super::old_versions::OldVersions>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,6 +415,7 @@ impl PackageManager {
             busy: Arc::new(Mutex::new(HashSet::new())),
             check_lock: tokio::sync::Mutex::new(()),
             hardware: std::sync::OnceLock::new(),
+            docker: std::sync::OnceLock::new(),
             config,
             db,
             events,
@@ -420,6 +426,11 @@ impl PackageManager {
     /// Lets an uninstall revoke the app's hardware grants and leases.
     pub fn attach_hardware(&self, hardware: Arc<crate::hardware::Hardware>) {
         let _ = self.hardware.set(hardware);
+    }
+
+    /// Lets the clean-up of old versions leave those that containers use.
+    pub fn attach_docker(&self, docker: Arc<crate::docker::DockerManager>) {
+        let _ = self.docker.set(docker);
     }
 
     /// Shims of imported packages that an older RAST put among the official
@@ -457,6 +468,7 @@ impl PackageManager {
         self.recover_displaced().await;
         self.separate_imported_shims().await;
         self.refresh_mirror_launchers().await;
+        self.settle_old_versions().await;
         let me = self.clone();
         tokio::spawn(async move { me.refresh_system().await });
         self.watch_host();
@@ -503,7 +515,9 @@ impl PackageManager {
         tokio::spawn(async move {
             let _check = me.check_lock.lock().await;
             me.adopt_unrecorded().await;
+            me.repair_defaults().await;
         });
+        self.watch_old_versions();
         let interval = self.config.packages_check_interval_minutes;
         if interval == 0 {
             return;
@@ -701,12 +715,9 @@ impl PackageManager {
     /// default and its `current` link points at the tree, it becomes the
     /// default again, which matches what a terminal already runs.
     async fn adopt_unrecorded(&self) {
-        let Some(catalog) = self.current_catalog() else {
+        let Some(catalog) = self.valid_catalog() else {
             return;
         };
-        if catalog.expires_at_ms().is_some_and(|t| db::now_ms() > t) {
-            return;
-        }
         let layout = self.layout.clone();
         let trees = tokio::task::spawn_blocking(move || layout.version_trees())
             .await
@@ -872,6 +883,12 @@ impl PackageManager {
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|v| v.catalog.clone()))
+    }
+
+    /// The accepted catalog, unless it has expired.
+    pub(super) fn valid_catalog(&self) -> Option<Catalog> {
+        let expired = |c: &Catalog| c.expires_at_ms().is_some_and(|t| db::now_ms() > t);
+        self.current_catalog().filter(|c| !expired(c))
     }
 
     /// Look again for the runtimes and services the server has from elsewhere
@@ -1185,6 +1202,7 @@ impl PackageManager {
         let github_changed = self.check_github_sources().await;
         if error.is_none() {
             self.adopt_unrecorded().await;
+            self.repair_defaults().await;
         }
         self.refresh_system().await;
         if let Ok(mut s) = self.status.write() {
@@ -1347,6 +1365,11 @@ impl PackageManager {
             packages,
             counts,
             can_manage,
+            old_versions: if can_manage {
+                self.old_versions_to_show().await?
+            } else {
+                None
+            },
         })
     }
 
@@ -1825,7 +1848,7 @@ impl PackageManager {
     // Install / update
     // -----------------------------------------------------------------------
 
-    fn lock(&self, id: &str, label: &str) -> AppResult<BusyGuard> {
+    pub(super) fn lock(&self, id: &str, label: &str) -> AppResult<BusyGuard> {
         let mut set = self
             .busy
             .lock()
@@ -2324,7 +2347,11 @@ impl PackageManager {
     }
 
     /// Switch `current` + shims, then record the default.
-    async fn activate_version(&self, id: &str, version: &str) -> AppResult<install::Activation> {
+    pub(super) async fn activate_version(
+        &self,
+        id: &str,
+        version: &str,
+    ) -> AppResult<install::Activation> {
         let versions = store::versions(&self.db, Some(id)).await?;
         let target = versions
             .iter()

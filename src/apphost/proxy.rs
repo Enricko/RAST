@@ -133,14 +133,24 @@ fn is_the_apps_user(app: &App, stream: &UnixStream) -> bool {
     }
 }
 
+/// A server that is starting gets 15 seconds to open its socket.
+const TRIES: u32 = 100;
+const BETWEEN_TRIES: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 150 });
+/// One that keeps ending, once a request waited all that time for nothing,
+/// gets this many tries. Its window asks again by itself, and a browser has
+/// six connections for all of RAST: requests that wait take them all.
+const TRIES_WHILE_FAILING: u32 = 5;
+
 pub(crate) async fn connect(app: &App) -> AppResult<UnixStream> {
-    // A server that is starting gets a few seconds to open its socket.
     let mut last = None;
-    for _ in 0..100 {
+    for tried in 1..=TRIES {
         match UnixStream::connect(app.app_socket()).await {
             // Nothing is written before the peer is known: a socket another
             // user put in the package's place gets nothing from RAST.
-            Ok(stream) if is_the_apps_user(app, &stream) => return Ok(stream),
+            Ok(stream) if is_the_apps_user(app, &stream) => {
+                app.waited_in_vain.store(false, Ordering::Relaxed);
+                return Ok(stream);
+            }
             Ok(_) => {
                 tracing::warn!(app = %app.app_id, "the app's socket is not the app user's; not used");
                 return Err(AppError::unavailable(format!(
@@ -163,7 +173,15 @@ pub(crate) async fn connect(app: &App) -> AppResult<UnixStream> {
         if state == "stopped" || state == "none" {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if tried == TRIES {
+            app.waited_in_vain.store(true, Ordering::Relaxed);
+        } else if tried >= TRIES_WHILE_FAILING
+            && state == "restarting"
+            && app.waited_in_vain.load(Ordering::Relaxed)
+        {
+            break;
+        }
+        tokio::time::sleep(BETWEEN_TRIES).await;
     }
     tracing::warn!(app = %app.app_id, error = ?last, "the app is not answering");
     Err(AppError::unavailable(format!(
@@ -815,6 +833,37 @@ mod tests {
         app.trust_peer(me(), false);
         let stream = connect(&app).await.expect("the app's user");
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn only_the_first_request_waits_for_an_app_that_keeps_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = probe_app(
+            dir.path(),
+            crate::terminal::TerminalClient::new("/nonexistent"),
+        );
+        app.trust_peer(me(), false);
+        let all = BETWEEN_TRIES * (TRIES - 1);
+        app.set_state_for_tests("restarting");
+        let asked = std::time::Instant::now();
+        assert!(connect(&app).await.is_err());
+        assert!(asked.elapsed() >= all, "it may still come");
+
+        let asked = std::time::Instant::now();
+        assert!(connect(&app).await.is_err());
+        assert!(asked.elapsed() < all / 2, "{:?}", asked.elapsed());
+
+        // Started again: its time to open the socket is the whole one, and
+        // once it answers, so is the next restart's.
+        app.set_state_for_tests("running");
+        let (opened, at) = (BETWEEN_TRIES * (TRIES_WHILE_FAILING * 4), app.app_socket());
+        let listener = tokio::spawn(async move {
+            tokio::time::sleep(opened).await;
+            tokio::net::UnixListener::bind(at).unwrap()
+        });
+        connect(&app).await.expect("it started");
+        drop(listener.await.unwrap());
+        assert!(!app.waited_in_vain.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

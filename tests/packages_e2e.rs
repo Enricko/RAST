@@ -1778,6 +1778,58 @@ async fn install_hardware_app(server: &Server, version_text: &str) {
     .unwrap();
 }
 
+/// App Center → Installed asks an administrator once about the versions that
+/// updates left behind, and removes them on their word.
+#[tokio::test]
+async fn old_versions_wait_for_an_administrators_word() {
+    let server = Server::start().await;
+    let admin = server.login("admin", Role::Admin).await;
+    let user = server.login("budi", Role::User).await;
+    for version in ["1.0.0", "1.1.0", "2.0.0"] {
+        install_hardware_app(&server, version).await;
+        store::set_default(&server.state.db, "hwapp", Some(version))
+            .await
+            .unwrap();
+    }
+    // This server started without any: say that it did not.
+    rast::db::set_setting(&server.state.db, "packages.removeOldVersions", "0")
+        .await
+        .unwrap();
+    let (_, shown) = server
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    assert_eq!(
+        shown["oldVersions"],
+        json!({"versions": 1, "bytes": 10, "apps": ["Hardware App"]})
+    );
+    let (status, _) = server
+        .request("DELETE", "/api/packages/old-versions", None, user)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = server
+        .request("DELETE", "/api/packages/old-versions", None, admin.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["jobId"].is_string());
+    let folder = |v: &str| server.state.packages.layout.version_dir("hwapp", v);
+    for _ in 0..200 {
+        let (_, now) = server
+            .request("GET", "/api/packages", None, admin.clone())
+            .await;
+        if now["oldVersions"].is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(!folder("1.0.0").exists());
+    assert!(folder("1.1.0").is_dir() && folder("2.0.0").is_dir());
+    assert_eq!(
+        server.audit("package.remove").await,
+        vec![("success".to_string(), "hwapp".to_string())]
+    );
+}
+
 /// Removing the last version of an app package takes its hardware grants
 /// back as an uninstall does; removing another version keeps them.
 #[tokio::test]

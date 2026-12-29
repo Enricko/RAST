@@ -230,7 +230,7 @@ impl Copies {
 
     /// The thread: one file after the other until none waits.
     fn work(&self) {
-        give_way();
+        crate::quiet::give_way();
         loop {
             let job = {
                 let mut queue = self.lock();
@@ -255,15 +255,6 @@ impl Copies {
                 ),
             }
         }
-    }
-}
-
-/// This thread gets the processor's time that nobody else wants.
-fn give_way() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: setpriority changes this thread's own priority and no memory.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
     }
 }
 

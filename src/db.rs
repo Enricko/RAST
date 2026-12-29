@@ -224,6 +224,10 @@ pub async fn prune_old_rows(
         .bind(jobs_cutoff)
         .execute(pool)
         .await?;
+    // What a package's history knows of a job goes with it.
+    sqlx::query("DELETE FROM package_jobs WHERE job_id NOT IN (SELECT id FROM jobs)")
+        .execute(pool)
+        .await?;
     sqlx::query("DELETE FROM login_attempts WHERE created_at < ?")
         .bind(now - 7 * 86_400_000)
         .execute(pool)
@@ -284,6 +288,38 @@ pub fn embedded_schema_version() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_packages_history_ends_with_its_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = connect(&dir.path().join("rast.db"), 2).await.unwrap();
+        let day = 86_400_000;
+        for (id, finished) in [("old", now_ms() - 40 * day), ("new", now_ms() - day)] {
+            sqlx::query(
+                "INSERT INTO jobs (id, kind, status, created_at, finished_at)
+                 VALUES (?, 'package.update', 'done', 1, ?)",
+            )
+            .bind(id)
+            .bind(finished)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO package_jobs (job_id, package_id, action, created_at)
+                 VALUES (?, 'mail', 'update', 1)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        prune_old_rows(&pool, 90, 30).await.unwrap();
+        let left: Vec<String> = sqlx::query_scalar("SELECT job_id FROM package_jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, ["new"]);
+    }
 
     #[tokio::test]
     async fn recorded_schema_version_reads_newer_databases_without_migrating() {

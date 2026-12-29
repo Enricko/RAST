@@ -136,7 +136,8 @@ impl Storage {
     }
 
     /// Drop sessions older than their expiry, releasing reservations and
-    /// removing part files. Called opportunistically by the upload endpoints.
+    /// removing part files. Called by the upload endpoints, and by RAST's
+    /// maintenance for uploads nobody comes back to.
     pub async fn cleanup_expired_uploads(&self, pool: &SqlitePool) -> usize {
         let now = db::now_ms();
         let expired: Vec<ChunkedUpload> = {

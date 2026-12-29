@@ -23,6 +23,7 @@ pub mod chunked;
 pub mod compress;
 pub mod counted;
 pub mod extract;
+pub mod leftovers;
 pub mod links;
 pub mod marks;
 pub mod open_folder;

@@ -156,6 +156,8 @@ pub struct App {
     socket_opened: AtomicBool,
     /// RAST is stopping: an app that outlives RAST is left running.
     rast_stopping: AtomicBool,
+    /// The last request that waited for the server to start got no answer.
+    waited_in_vain: AtomicBool,
     /// The WebSockets open through the pass-through (see [`ws`]).
     sockets: ws::Sockets,
 }
@@ -212,6 +214,7 @@ impl App {
             trust: Mutex::new(Trust::default()),
             socket_opened: AtomicBool::new(false),
             rast_stopping: AtomicBool::new(false),
+            waited_in_vain: AtomicBool::new(false),
             sockets: ws::Sockets::default(),
         }
     }

@@ -175,6 +175,11 @@ pub async fn run(
     // After the server: it has migrated the database the domains read.
     restart_domains().await;
 
+    let removed = remove_old_programs(Path::new(BIN_PATH));
+    if removed > 0 {
+        println!("removed the programs of {removed} earlier updates");
+    }
+
     // App Center on the login-shell PATH (needs root, which only this
     // command has). Run by the new binary: it knows the current script.
     // Best effort: an older target release may not have the command.
@@ -449,6 +454,44 @@ fn rollback(rollback_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// How many programs of earlier updates stay, for going back.
+const KEEP_OLD_PROGRAMS: usize = 2;
+
+/// Remove what earlier updates left beside `program`, except for the newest
+/// [`KEEP_OLD_PROGRAMS`]. Each is as large as RAST itself, and those from
+/// further back cannot read today's database. Only names an update gives
+/// (`rast.rollback-1.2.3`): a copy somebody made by hand stays.
+fn remove_old_programs(program: &Path) -> usize {
+    let (Some(folder), Some(name)) = (program.parent(), program.file_name()) else {
+        return 0;
+    };
+    let beginning = format!("{}.rollback-", name.to_string_lossy());
+    let is_release = |version: &str| {
+        let numbers: Vec<&str> = version.split('.').collect();
+        let digits = |n: &&str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        numbers.len() == 3 && numbers.iter().all(digits)
+    };
+    let mut old: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let version = name.to_str().and_then(|n| n.strip_prefix(&beginning));
+            version.is_some_and(is_release)
+        })
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(fs::Metadata::is_file)?;
+            Some((meta.modified().ok()?, entry.path()))
+        })
+        .collect();
+    old.sort_by(|a, b| b.cmp(a));
+    old.iter()
+        .skip(KEEP_OLD_PROGRAMS)
+        .filter(|(_, path)| fs::remove_file(path).is_ok())
+        .count()
+}
+
 struct TempCleanup(PathBuf);
 
 impl Drop for TempCleanup {
@@ -550,6 +593,56 @@ fn _ensure_error_name(e: &AppError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_keeps_the_two_programs_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("rast");
+        let write = |name: &str, age: u64| {
+            let file = fs::File::create(dir.path().join(name)).unwrap();
+            let when = std::time::SystemTime::now() - Duration::from_secs(age);
+            file.set_modified(when).unwrap();
+        };
+        write("rast", 0);
+        // By age, not by number: 0.18.0 came before today's 0.9.2.
+        write("rast.rollback-0.18.0", 400);
+        write("rast.rollback-0.9.1", 300);
+        write("rast.rollback-0.9.2", 200);
+        write("rast.rollback-0.10.0", 100);
+        // Made by hand, or not an update's at all.
+        for name in [
+            "rast.rollback-build",
+            "rast.rollback-0.9.1-20261123-200547",
+            "rast.rollback-1.2",
+            "rast.rollback-staged-812",
+            "rasterize.rollback-0.1.0",
+        ] {
+            write(name, 9000);
+        }
+        fs::create_dir(dir.path().join("rast.rollback-0.1.0")).unwrap();
+
+        assert_eq!(remove_old_programs(&program), 2);
+        assert_eq!(remove_old_programs(&program), 0);
+        let mut left: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "rast",
+                "rast.rollback-0.1.0",
+                "rast.rollback-0.10.0",
+                "rast.rollback-0.9.1-20261123-200547",
+                "rast.rollback-0.9.2",
+                "rast.rollback-1.2",
+                "rast.rollback-build",
+                "rast.rollback-staged-812",
+                "rasterize.rollback-0.1.0",
+            ]
+        );
+    }
 
     #[test]
     fn release_versions_are_checked_before_they_reach_a_command() {

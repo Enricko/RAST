@@ -1198,18 +1198,23 @@ pub fn separate_imported_shims(layout: &Layout, ids: &[String]) -> Vec<String> {
     moved
 }
 
-/// Remove one installed version directory (moved aside first, then deleted).
-pub fn remove_version(layout: &Layout, id: &str, version: &str) -> Result<(), String> {
+/// Take a version out of App Center's folder, to `.trash`, where only
+/// RAST's next start would look; the caller deletes what comes back.
+/// Nothing comes back when its files were gone already.
+pub fn set_version_aside(
+    layout: &Layout,
+    id: &str,
+    version: &str,
+) -> Result<Option<PathBuf>, String> {
     let dir = layout.version_dir(id, version);
     if !dir.exists() {
-        return Ok(());
+        return Ok(None);
     }
     fs::create_dir_all(layout.trash()).ok();
     let aside = layout
         .trash()
         .join(format!("{id}-{version}-{}", uuid::Uuid::new_v4()));
     fs::rename(&dir, &aside).map_err(|e| format!("cannot remove {id} {version}: {e}"))?;
-    fs::remove_dir_all(&aside).map_err(|e| format!("cannot delete {id} {version}: {e}"))?;
     // Drop the package directory once nothing is left in it.
     let pkg = layout.package_dir(id);
     if let Ok(mut entries) = fs::read_dir(&pkg) {
@@ -1217,7 +1222,17 @@ pub fn remove_version(layout: &Layout, id: &str, version: &str) -> Result<(), St
             let _ = fs::remove_dir(&pkg);
         }
     }
-    Ok(())
+    Ok(Some(aside))
+}
+
+/// Remove one installed version directory (moved aside first, then deleted).
+pub fn remove_version(layout: &Layout, id: &str, version: &str) -> Result<(), String> {
+    match set_version_aside(layout, id, version)? {
+        Some(aside) => {
+            fs::remove_dir_all(aside).map_err(|e| format!("cannot delete {id} {version}: {e}"))
+        }
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

@@ -79,6 +79,8 @@ const AUTOSAVE_EVERY_MS = 1_000;
 const FONTS_EVERY_MS = 3_000;
 /** While RAST fetches its fonts, how often the window looks for more. */
 const FONTS_AGAIN_MS = 60_000;
+/** How long a closed window's page is still heard: longer than the window takes to leave the desktop. */
+const LAST_WORDS_MS = 1_000;
 /** How long the window waits for the app's own AutoSave switch before showing one in its title bar. */
 const AUTOSAVE_PLACE_MS = 6_000;
 /** How long after giving the app RAST's fonts the window looks at what it still asks for. */
@@ -950,11 +952,16 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   return {
     destroy() {
       globalThis.removeEventListener("pagehide", leaving);
-      globalThis.removeEventListener("message", onMessage);
       void storage.flush(true);
-      bridge.dispose();
       lifecycle.dispose();
-      frame.remove();
+      // The page runs on until its window has faded out: a save it began
+      // just before still arrives, and is still stored.
+      globalThis.setTimeout(() => {
+        globalThis.removeEventListener("message", onMessage);
+        void storage.flush(true);
+        bridge.dispose();
+        frame.remove();
+      }, LAST_WORDS_MS);
     },
   };
 }

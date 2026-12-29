@@ -26,6 +26,7 @@ pub mod install;
 pub mod links;
 pub mod manifest;
 pub mod net;
+pub mod old_versions;
 pub mod sandbox;
 pub mod service;
 pub mod shell;

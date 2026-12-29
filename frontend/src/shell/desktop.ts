@@ -485,7 +485,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         };
         let early: unknown[] = [];
         try {
-          await app.mount(ctx);
+          const instance = await app.mount(ctx);
+          // What the app hands back ends with its window; at once when the
+          // window was closed while the app was still loading.
+          if (instance?.destroy) mount.onDispose(() => instance.destroy?.());
         } finally {
           early = starting.get(windowId) ?? [];
           starting.delete(windowId);

@@ -318,6 +318,13 @@ the catalog, one that does not match it, or a GitHub import. Remove those with
 `sudo -u rast rm -rf /var/lib/rast/packages/runtimes/<id>/<version>`, along
 with any of their links in `/var/lib/rast/packages/bin`.
 
+A backup can also name a version of an app that RAST has removed since: App
+Center keeps the version in use and the one before it. Such an app goes on with
+the version that is there, the one `current` points to if it can, and Activity
+Logs says so (`package.activate`). An app you installed by hand gets no record
+back from the catalog: when none of its recorded versions is left, install it
+again; its data stays.
+
 ### Restoring user files from an archive
 
 `rast restore` replaces the **database** only. A `users`-scope archive also

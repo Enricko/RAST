@@ -39,6 +39,7 @@ import {
   packageIconDataUrl,
   packageOfApp,
   shortSha,
+  someOf,
   stateLabel,
   statusLine,
   suggestedVersion,
@@ -84,6 +85,7 @@ import type {
   InstalledView,
   JobEvent,
   JobHistory,
+  OldVersions,
   Overview,
   PackageDetail,
   PackageEvent,
@@ -108,6 +110,8 @@ interface LiveJob {
 
 /** How many cards a Home shelf shows before "See all". */
 const SHELF_SIZE = 6;
+/** The job that removes them, among the jobs of packages. */
+const OLD_VERSIONS = "old-versions";
 
 class PackageCenterApp {
   private readonly ctx: AppContext;
@@ -258,6 +262,10 @@ class PackageCenterApp {
         .catch(() => undefined);
     });
     // Confirmations open again only while what they are about is still so.
+    this.ctx.onDialog("package-old-versions", () => {
+      const old = this.overview?.oldVersions;
+      if (old) void this.removeOldVersions(old);
+    });
     this.ctx.onDialog("app-uninstall", (params) => {
       const appId = ((params ?? {}) as { appId?: unknown }).appId;
       const app = this.overview?.apps?.find((candidate) => candidate.id === appId);
@@ -476,7 +484,7 @@ class PackageCenterApp {
       return;
     }
     const known = this.jobs.get(id);
-    const packageId = known?.packageId ?? this.packageForJob(id);
+    const packageId = known?.packageId ?? (data.kind === "package.tidy" ? OLD_VERSIONS : this.packageForJob(id));
     if (!packageId) {
       this.sync.run();
       return;
@@ -597,9 +605,11 @@ class PackageCenterApp {
       // components (Docker Engine, LibreOffice) report theirs as jobId: without
       // them, every refresh dropped a running component install's progress.
       const active = new Set(
-        [...this.overview.packages.flatMap((p) => [p.activeJob?.jobId, p.hostJob]), ...(this.overview.components ?? []).map((c) => c.jobId)].filter(
-          Boolean,
-        ) as string[],
+        [
+          ...this.overview.packages.flatMap((p) => [p.activeJob?.jobId, p.hostJob]),
+          ...(this.overview.components ?? []).map((c) => c.jobId),
+          this.overview.oldVersions?.jobId,
+        ].filter(Boolean) as string[],
       );
       for (const id of [...this.jobs.keys()]) {
         if (!active.has(id) && !this.busy.has(id)) this.jobs.delete(id);
@@ -929,6 +939,8 @@ class PackageCenterApp {
     const s = installedSections(this.sections());
     const total = s.apps.length + s.appPackages.length + s.tools.length + s.components.length;
     content.appendChild(this.pageHead("Installed", total ? `${total} installed from App Center, plus RAST's built-in apps.` : null));
+    const old = this.overview?.oldVersions;
+    if (old && !this.readOnly) content.appendChild(h("div", { class: "ac-list" }, this.oldVersionsRow(old)));
     if (total === 0) {
       const browse = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Browse App Center");
       browse.addEventListener("click", () => this.showView("home"));
@@ -955,6 +967,49 @@ class PackageCenterApp {
         else this.openSections.delete("installed-builtin");
       });
       content.appendChild(fold);
+    }
+  }
+
+  /** What earlier updates left on the disk, until somebody decided once. */
+  private oldVersionsRow(old: OldVersions): HTMLElement {
+    const job =
+      [...this.jobs.values()].find((j) => j.packageId === OLD_VERSIONS) ??
+      (old.jobId ? { jobId: old.jobId, packageId: OLD_VERSIONS, progress: 0, total: 0, message: "Removing old versions" } : null);
+    const progress = h(
+      "div",
+      { class: `pkg-progress is-tile${job ? "" : " hidden"}`, role: "status", ariaLive: "polite", dataset: { progressFor: OLD_VERSIONS } },
+      h("div", { class: "pkg-progress-row" }, h("div", { class: "progress" }, h("div", { class: "progress-bar" }))),
+      h("div", { class: "pkg-progress-label" }, ""),
+    );
+    if (job) paintBar(progress, job);
+    const remove = this.actionButton("Remove", "secondary", () => this.removeOldVersions(old));
+    remove.dataset.actionFor = OLD_VERSIONS;
+    remove.classList.toggle("hidden", job !== null);
+    return h(
+      "div",
+      { class: "ac-row is-plain", dataset: { oldVersions: "" } },
+      h("div", { class: "pkg-icon pkg-icon-tile is-component", ariaHidden: true }, iconSvg("archive", 26)),
+      h("div", { class: "ac-row-main" }, h("div", { class: "ac-row-title" }, "Old versions"), h("div", { class: "ac-row-sub", title: old.apps.join(", ") }, `${formatBytes(old.bytes)} left behind by updates of ${someOf(old.apps)}`), progress),
+      h("div", { class: "ac-row-meta" }, old.versions === 1 ? "1 version" : `${old.versions} versions`),
+      h("div", { class: "ac-row-actions" }, remove),
+    );
+  }
+
+  private async removeOldVersions(old: OldVersions): Promise<void> {
+    const ok = await confirmDialog({
+      title: old.versions === 1 ? "Remove 1 old version?" : `Remove ${old.versions} old versions?`,
+      message: `This frees ${formatBytes(old.bytes)}. Every app keeps the version in use and the one before it. From now on RAST does this by itself, once a day.`,
+      confirmLabel: "Remove",
+      danger: true,
+      session: this.ctx.dialog("package-old-versions", {}),
+    });
+    if (!ok) return;
+    try {
+      const { jobId } = await this.ctx.api.del<{ jobId: string }>("/api/packages/old-versions");
+      if (!this.jobs.has(jobId)) this.jobs.set(jobId, { jobId, packageId: OLD_VERSIONS, progress: 0, total: 0, message: "Removing old versions" });
+      this.paintProgress(OLD_VERSIONS);
+    } catch (error) {
+      this.ctx.toast.error(errorMessage(error));
     }
   }
 

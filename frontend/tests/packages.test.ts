@@ -21,6 +21,7 @@ import {
   monogram,
   onAppTiles,
   packageOfApp,
+  someOf,
   sortForTiles,
   splitPackages,
   statusLine,
@@ -391,4 +392,12 @@ test("app packages (Code Editor, Craft apps) group with Apps while runtimes stay
   const searchSplit = splitPackages([], all, "all", "code editor");
   assert.deepEqual(searchSplit.appPackages.map((p) => p.id), ["code-editor"]);
   assert.deepEqual(searchSplit.runtimes, []);
+});
+
+test("a few names of many", () => {
+  assert.equal(someOf(["VS Code"]), "VS Code");
+  assert.equal(someOf(["VS Code", "RAST AI"]), "VS Code and RAST AI");
+  // One more fits in the room that "and 1 more" takes.
+  assert.equal(someOf(["VS Code", "RAST AI", "Mail"]), "VS Code, RAST AI and Mail");
+  assert.equal(someOf(["VS Code", "RAST AI", "Mail", "Notes"]), "VS Code, RAST AI and 2 more");
 });

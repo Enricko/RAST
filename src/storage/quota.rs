@@ -162,6 +162,25 @@ pub async fn rollback(pool: &SqlitePool, user_id: i64, reserved: i64) -> AppResu
     Ok(())
 }
 
+/// Release every reservation: for RAST's start, before the first request.
+/// Whoever made them (an upload, a zip) ended with the last RAST.
+pub async fn release_all(pool: &SqlitePool) -> AppResult<()> {
+    let released = sqlx::query(
+        "UPDATE storage_usage SET reserved_bytes = 0, updated_at = ? WHERE reserved_bytes <> 0",
+    )
+    .bind(db::now_ms())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if released > 0 {
+        tracing::info!(
+            accounts = released,
+            "released space that unfinished uploads had reserved"
+        );
+    }
+    Ok(())
+}
+
 /// Adjust the committed usage directly (e.g. after moving a file out of the
 /// home directory). Clamped at zero.
 pub async fn adjust_used(pool: &SqlitePool, user_id: i64, delta: i64) -> AppResult<()> {
@@ -309,6 +328,22 @@ mod tests {
             .unwrap();
         }
         (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn a_start_releases_what_the_last_run_reserved() {
+        let (_d, pool) = pool_with_users().await;
+        assert!(reserve(&pool, 1, 900).await.unwrap());
+        assert!(reserve(&pool, 2, 70).await.unwrap());
+        commit(&pool, 2, 70, 70).await.unwrap();
+        // RAST ends in the middle of the upload; the account has 100 left.
+        assert!(!reserve(&pool, 1, 200).await.unwrap());
+
+        release_all(&pool).await.unwrap();
+        let one = info(&pool, 1).await.unwrap();
+        assert_eq!((one.reserved_bytes, one.free_bytes()), (0, 1000));
+        assert!(reserve(&pool, 1, 200).await.unwrap());
+        assert_eq!(info(&pool, 2).await.unwrap().used_bytes, 70);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

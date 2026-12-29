@@ -339,7 +339,19 @@ export interface DockerSetup {
   error?: string;
 }
 
+/** What earlier updates of apps left behind. */
+export interface OldVersions {
+  versions: number;
+  bytes: number;
+  /** The apps' names, the largest first. */
+  apps: string[];
+  /** The job that removes them, while it runs. */
+  jobId?: string;
+}
+
 export interface Overview {
+  /** Until an administrator decided once; from then on they go by themselves. */
+  oldVersions?: OldVersions;
   /** RAST's own apps (absent on older servers). */
   apps?: AppPackage[];
   /** Server components (absent on older servers). */

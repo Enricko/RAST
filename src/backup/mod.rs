@@ -17,7 +17,7 @@
 
 use std::{
     collections::HashSet,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -139,9 +139,9 @@ pub async fn create(
     let file_name = format!("rast-{stamp}-{suffix}.{BACKUP_EXTENSION}");
     let final_path = out_dir.join(&file_name);
 
-    let mut guard = BackupLock::acquire(cfg)?;
+    let lock = BackupLock::acquire(cfg)?;
     let result = create_inner(cfg, pool, &scopes, note, &final_path, now, &progress).await;
-    guard.release();
+    drop(lock);
     let meta = result?;
 
     if let Some(pool) = pool {
@@ -587,14 +587,13 @@ pub async fn verify(path: &Path) -> AppResult<Value> {
     // Database integrity check on the extracted snapshot.
     let mut db_ok = Value::Null;
     if let Some(bytes) = db_bytes {
-        let tmp = tempfile_dir()?;
-        let db_path = tmp.join("verify.db");
+        let tmp = TempDirGuard(tempfile_dir()?);
+        let db_path = tmp.0.join("verify.db");
         std::fs::write(&db_path, &bytes)?;
         match check_sqlite_integrity(&db_path).await {
             Ok(ok) => db_ok = json!(ok),
             Err(e) => db_ok = json!({"ok": false, "error": e.to_string()}),
         }
-        let _ = std::fs::remove_dir_all(&tmp);
     }
     checks["database"] = db_ok.clone();
 
@@ -2007,37 +2006,26 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Prevents two concurrent backups from writing overlapping archives.
+/// Prevents two concurrent backups from writing overlapping archives. The
+/// operating system holds the lock on RAST's folder for temporary files and
+/// lets go of it with the process: a backup that is cut off (a restart, a
+/// power cut) leaves nothing that would stop the next one.
 struct BackupLock {
-    path: PathBuf,
+    _folder: File,
 }
 
 impl BackupLock {
     fn acquire(cfg: &Config) -> AppResult<Self> {
         let dir = cfg.data_dir.join("tmp");
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join("backup.lock");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| {
-                AppError::conflict(format!(
-                    "another backup is already running ({e}); wait for it to finish"
-                ))
-            })?;
-        let _ = file.write_all(db::now_ms().to_string().as_bytes());
-        Ok(Self { path })
-    }
-
-    fn release(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-impl Drop for BackupLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let folder = File::open(&dir)?;
+        match folder.try_lock() {
+            Ok(()) => Ok(Self { _folder: folder }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(AppError::conflict(
+                "another backup is already running; wait for it to finish",
+            )),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 }
 
@@ -2321,6 +2309,33 @@ mod tests {
         let err = create(&cfg, Some(&pool), &["db".into()], "", None, None).await;
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains("another backup"));
+    }
+
+    #[tokio::test]
+    async fn a_backup_that_was_cut_off_does_not_stop_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        cfg.ensure_dirs().unwrap();
+        let pool = db::init(&cfg).await.unwrap();
+        // RAST 0.15 left this file when it was ended during a backup, and
+        // took it for a running backup ever after.
+        let tmp = cfg.data_dir.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("backup.lock"), b"1767000000000").unwrap();
+        let backup = create(&cfg, Some(&pool), &["db".into()], "", None, None).await;
+        assert!(Path::new(&backup.unwrap().path).is_file());
+        // One ends, the next may start; nothing is left beside the uploads.
+        create(&cfg, Some(&pool), &["db".into()], "", None, None)
+            .await
+            .unwrap();
+        std::fs::remove_file(tmp.join("backup.lock")).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "uploads")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[tokio::test]

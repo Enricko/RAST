@@ -369,6 +369,11 @@ export class WindowManager {
       return () => record.resizeCallbacks.delete(cb);
     };
     const onDispose = (cb: () => void) => {
+      // An app that finished loading after its window was closed still cleans up.
+      if (handle.isClosed()) {
+        queueMicrotask(cb);
+        return () => {};
+      }
       record.closeCallbacks.add(cb);
       return () => record.closeCallbacks.delete(cb);
     };
