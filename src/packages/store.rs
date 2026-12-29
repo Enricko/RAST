@@ -1,6 +1,8 @@
 //! SQLite access for installed packages, consumers, approved sources,
 //! GitHub inspections and package job history.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
 
@@ -239,7 +241,23 @@ pub async fn record_install(pool: &SqlitePool, v: NewVersion<'_>) -> AppResult<(
     Ok(())
 }
 
+/// The settings row with the version a package's default had before.
+const BEFORE: &str = "packages.versionBefore.";
+
 pub async fn set_default(pool: &SqlitePool, id: &str, version: Option<&str>) -> AppResult<()> {
+    // The one it replaces is the one to go back to ([`versions_before`]).
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at)
+         SELECT ? || id, default_version, ? FROM packages
+         WHERE id = ? AND default_version IS NOT NULL AND default_version IS NOT ?
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(BEFORE)
+    .bind(db::now_ms())
+    .bind(id)
+    .bind(version)
+    .execute(pool)
+    .await?;
     sqlx::query("UPDATE packages SET default_version = ?, updated_at = ? WHERE id = ?")
         .bind(version)
         .bind(db::now_ms())
@@ -247,6 +265,20 @@ pub async fn set_default(pool: &SqlitePool, id: &str, version: Option<&str>) -> 
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// By package: the version that was its default before the one it has now
+/// (RAST 0.15 and older did not keep it).
+pub async fn versions_before(pool: &SqlitePool) -> AppResult<HashMap<String, String>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings WHERE key LIKE ? || '%'")
+            .bind(BEFORE)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(key, version)| Some((key.strip_prefix(BEFORE)?.to_string(), version)))
+        .collect())
 }
 
 /// Delete one version; drops the package row when it was the last one.
@@ -270,6 +302,11 @@ pub async fn delete_version(pool: &SqlitePool, id: &str, version: &str) -> AppRe
     let removed_package = left == 0;
     if removed_package {
         sqlx::query("DELETE FROM packages WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM settings WHERE key = ? || ?")
+            .bind(BEFORE)
             .bind(id)
             .execute(&mut *tx)
             .await?;

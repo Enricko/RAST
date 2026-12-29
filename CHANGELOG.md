@@ -92,12 +92,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
-- **Old versions of apps go with an update.** App Center kept every version of
+- **Old versions of apps go by themselves.** App Center kept every version of
   every app: VS Code alone is 600 MB each. Now an app has the version in use and
-  the one before it, for going back. A server that has old versions already asks
-  once: App Center → Installed shows how much they take, with **Remove**.
-  Versions that somebody's program still runs in stay, and so do developer
-  tools, of which several are used side by side.
+  the one that was in use before it, for going back; RAST looks once a day. A
+  server that has old versions already asks once: App Center → Installed shows
+  how much they take, with **Remove**. Versions that somebody's program still
+  runs in stay, and so do developer tools, of which several are used side by
+  side.
 - `rast update` keeps the two programs before the new one, where it kept all.
 - **Activity Logs in plain words**: "Budi signed in" in place of
   `auth.login`, repeated actions in one line, filters for people, apps and

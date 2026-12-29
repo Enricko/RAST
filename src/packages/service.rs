@@ -515,7 +515,9 @@ impl PackageManager {
         tokio::spawn(async move {
             let _check = me.check_lock.lock().await;
             me.adopt_unrecorded().await;
+            me.repair_defaults().await;
         });
+        self.watch_old_versions();
         let interval = self.config.packages_check_interval_minutes;
         if interval == 0 {
             return;
@@ -1197,6 +1199,7 @@ impl PackageManager {
         let github_changed = self.check_github_sources().await;
         if error.is_none() {
             self.adopt_unrecorded().await;
+            self.repair_defaults().await;
         }
         self.refresh_system().await;
         if let Ok(mut s) = self.status.write() {
@@ -1360,7 +1363,7 @@ impl PackageManager {
             counts,
             can_manage,
             old_versions: if can_manage {
-                self.old_versions_to_ask_about().await?
+                self.old_versions_to_show().await?
             } else {
                 None
             },
@@ -2197,9 +2200,6 @@ impl PackageManager {
                     "package.changed",
                     json!({"packageId": manifest.id, "version": manifest.version, "reason": "installed", "jobId": ctx.id}),
                 );
-                if became_default {
-                    self.after_update(&actor, &manifest.id);
-                }
                 if let Some(app) = manifest.app.as_ref().filter(|_| first_install) {
                     crate::appearance::app_install_changed(
                         &self.db,
@@ -2344,7 +2344,11 @@ impl PackageManager {
     }
 
     /// Switch `current` + shims, then record the default.
-    async fn activate_version(&self, id: &str, version: &str) -> AppResult<install::Activation> {
+    pub(super) async fn activate_version(
+        &self,
+        id: &str,
+        version: &str,
+    ) -> AppResult<install::Activation> {
         let versions = store::versions(&self.db, Some(id)).await?;
         let target = versions
             .iter()

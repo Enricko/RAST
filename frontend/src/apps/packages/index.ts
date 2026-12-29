@@ -605,9 +605,11 @@ class PackageCenterApp {
       // components (Docker Engine, LibreOffice) report theirs as jobId: without
       // them, every refresh dropped a running component install's progress.
       const active = new Set(
-        [...this.overview.packages.flatMap((p) => [p.activeJob?.jobId, p.hostJob]), ...(this.overview.components ?? []).map((c) => c.jobId)].filter(
-          Boolean,
-        ) as string[],
+        [
+          ...this.overview.packages.flatMap((p) => [p.activeJob?.jobId, p.hostJob]),
+          ...(this.overview.components ?? []).map((c) => c.jobId),
+          this.overview.oldVersions?.jobId,
+        ].filter(Boolean) as string[],
       );
       for (const id of [...this.jobs.keys()]) {
         if (!active.has(id) && !this.busy.has(id)) this.jobs.delete(id);
@@ -970,7 +972,9 @@ class PackageCenterApp {
 
   /** What earlier updates left on the disk, until somebody decided once. */
   private oldVersionsRow(old: OldVersions): HTMLElement {
-    const job = [...this.jobs.values()].find((j) => j.packageId === OLD_VERSIONS) ?? null;
+    const job =
+      [...this.jobs.values()].find((j) => j.packageId === OLD_VERSIONS) ??
+      (old.jobId ? { jobId: old.jobId, packageId: OLD_VERSIONS, progress: 0, total: 0, message: "Removing old versions" } : null);
     const progress = h(
       "div",
       { class: `pkg-progress is-tile${job ? "" : " hidden"}`, role: "status", ariaLive: "polite", dataset: { progressFor: OLD_VERSIONS } },
@@ -994,7 +998,7 @@ class PackageCenterApp {
   private async removeOldVersions(old: OldVersions): Promise<void> {
     const ok = await confirmDialog({
       title: old.versions === 1 ? "Remove 1 old version?" : `Remove ${old.versions} old versions?`,
-      message: `This frees ${formatBytes(old.bytes)}. Every app keeps the version in use and the one before it. From now on updates do this by themselves.`,
+      message: `This frees ${formatBytes(old.bytes)}. Every app keeps the version in use and the one before it. From now on RAST does this by itself, once a day.`,
       confirmLabel: "Remove",
       danger: true,
       session: this.ctx.dialog("package-old-versions", {}),

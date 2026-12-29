@@ -5,11 +5,14 @@
 //! keep such a connection, and what serves it, until its own next write
 //! fails, which for a quiet WebSocket is never.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use axum::serve::{ListenerExt, TapIo};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
@@ -19,8 +22,9 @@ const QUIET: Duration = Duration::from_secs(60);
 const AGAIN: Duration = Duration::from_secs(20);
 /// … this many times.
 const ASKED: u32 = 4;
-/// How long the other side of a tunnel gets once one side has closed.
-const LAST_WORDS: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+/// Once one side of a tunnel has closed, the other may go on for as long as
+/// it says something within this time.
+const LAST_WORDS: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 60_000 });
 
 /// `listener`, whose connections end when the other end is gone: within
 /// about two and a half minutes. The operating system asks for the sign of
@@ -41,34 +45,57 @@ fn ask_for_life(stream: &TcpStream) {
 }
 
 /// Carry an upgraded connection (a WebSocket) both ways until it ends. Once
-/// one side has closed, the other gets [`LAST_WORDS`]: a program that never
-/// closes its own side would keep both connections open for good.
+/// one side has closed, the other finishes what it still sends; one that
+/// only stays open ends after [`LAST_WORDS`], where a program that never
+/// closes its own side would keep both connections for good.
 pub async fn tunnel<A, B>(a: A, b: B)
 where
     A: AsyncRead + AsyncWrite,
     B: AsyncRead + AsyncWrite,
 {
-    let (mut from_a, mut to_a) = tokio::io::split(a);
-    let (mut from_b, mut to_b) = tokio::io::split(b);
-    let there = async {
-        let _ = tokio::io::copy(&mut from_a, &mut to_b).await;
-        let _ = to_b.shutdown().await;
-    };
-    let back = async {
-        let _ = tokio::io::copy(&mut from_b, &mut to_a).await;
-        let _ = to_a.shutdown().await;
-    };
+    let (from_a, to_a) = tokio::io::split(a);
+    let (from_b, to_b) = tokio::io::split(b);
+    let carried = AtomicU64::new(0);
+    let there = carry(from_a, to_b, &carried);
+    let back = carry(from_b, to_a, &carried);
     tokio::pin!(there, back);
     tokio::select! {
-        () = &mut there => { let _ = tokio::time::timeout(LAST_WORDS, back).await; }
-        () = &mut back => { let _ = tokio::time::timeout(LAST_WORDS, there).await; }
+        () = &mut there => finish(back, &carried).await,
+        () = &mut back => finish(there, &carried).await,
+    }
+}
+
+/// Everything from one side to the other, whose end it then passes on.
+async fn carry(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    carried: &AtomicU64,
+) {
+    let mut buffer = vec![0; 8 * 1024];
+    while let Ok(read @ 1..) = from.read(&mut buffer).await {
+        if to.write_all(&buffer[..read]).await.is_err() || to.flush().await.is_err() {
+            break;
+        }
+        carried.fetch_add(read as u64, Ordering::Relaxed);
+    }
+    let _ = to.shutdown().await;
+}
+
+async fn finish(rest: impl std::future::Future<Output = ()>, carried: &AtomicU64) {
+    tokio::pin!(rest);
+    loop {
+        let before = carried.load(Ordering::Relaxed);
+        if tokio::time::timeout(LAST_WORDS, &mut rest).await.is_ok()
+            || carried.load(Ordering::Relaxed) == before
+        {
+            return;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn an_accepted_connection_is_asked_for_signs_of_life() {
@@ -105,6 +132,29 @@ mod tests {
         let mut last = Vec::new();
         browser.read_to_end(&mut last).await.unwrap();
         assert_eq!(last, b"bye");
+        tunnel.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_takes_long_arrives_whole() {
+        let (mut client, a) = tokio::io::duplex(64);
+        let (mut app, b) = tokio::io::duplex(64);
+        let tunnel = tokio::spawn(tunnel(a, b));
+        client.write_all(b"all of it, please").await.unwrap();
+        client.shutdown().await.unwrap();
+        let answer = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            app.read_to_end(&mut asked).await.unwrap();
+            // Three times as long as a silence may be.
+            for _ in 0..12 {
+                tokio::time::sleep(LAST_WORDS / 4).await;
+                app.write_all(b"some more ").await.unwrap();
+            }
+        });
+        let mut heard = Vec::new();
+        client.read_to_end(&mut heard).await.unwrap();
+        assert_eq!(heard.len(), 12 * 10);
+        answer.await.unwrap();
         tunnel.await.unwrap();
     }
 
