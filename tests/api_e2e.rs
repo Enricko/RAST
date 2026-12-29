@@ -4172,6 +4172,21 @@ struct LivePage {
 }
 
 impl LivePage {
+    /// The server on a port of its own: a WebSocket needs a real connection.
+    async fn listen(server: &TestServer) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
+        address
+    }
+
     /// Open the connection and say who it is; the answer to that.
     async fn open(
         address: SocketAddr,
@@ -4258,16 +4273,7 @@ async fn pages_open_at_the_same_time_work_on_one_desktop() {
     let one = server.login("alice", USER_PASSWORD).await;
     let two = server.login("alice", USER_PASSWORD).await;
     let bob = server.login("bob", USER_PASSWORD).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let app = server.app.clone();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-    });
+    let address = LivePage::listen(&server).await;
 
     // Only RAST's own page connects, and only with its token.
     let start = |csrf: &str| json!({"t": "start", "csrf": csrf, "page": "p-x", "visible": true});
@@ -4344,6 +4350,12 @@ async fn pages_open_at_the_same_time_work_on_one_desktop() {
         .await;
     let text = first.until("text").await;
     assert_eq!((&text["ins"], &text["v"]), (&json!("tax"), &json!(1)));
+    // Numbers no text has are answered with the text as it is.
+    second
+        .say(json!({"t": "text", "n": 7, "k": "w-a/input|Search|0", "b": 1, "at": u64::MAX, "del": 2}))
+        .await;
+    let whole = second.until("whole").await;
+    assert_eq!((&whole["text"], &whole["n"]), (&json!("tax"), &json!(7)));
     // What is not valid is refused, and says what counts.
     second
         .say(json!({"t": "set", "id": 9, "changes": {"windows": [{"key": "w-a", "place": {"state": "snapped"}}]}}))
@@ -4435,6 +4447,49 @@ async fn pages_open_at_the_same_time_work_on_one_desktop() {
     while second.hears().await.is_some() {}
     assert_eq!(first.until("gone").await["p"], b);
     assert_eq!(server.state.together.connected(one.user_id), 1);
+}
+
+#[tokio::test]
+async fn a_live_desktop_is_written_later_when_the_database_would_not() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let address = LivePage::listen(&server).await;
+    let (mut page, _) = LivePage::join(address, &alice, "p-one").await;
+    let run = |statement: &'static str| sqlx::query(statement).execute(&server.state.db);
+    run("CREATE TRIGGER full BEFORE INSERT ON desktop_sessions
+         BEGIN SELECT RAISE(ABORT, 'the disk is full'); END")
+    .await
+    .unwrap();
+    page.say(
+        json!({"t": "set", "id": 1, "changes": {"windows": [{"key": "w-a", "appId": "files",
+        "place": {"state": "maximized"}}], "order": ["w-a"]}}),
+    )
+    .await;
+    page.until("ok").await;
+    // Nobody is connected any more when it could not be written.
+    drop(page);
+    let written = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM desktop_sessions")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap()
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(written().await, 0);
+    assert_eq!(server.state.together.connected(alice.user_id), 0);
+    let (_, _, body) = server
+        .request("GET", "/api/desktop/session", None, alice.headers())
+        .await;
+    assert_eq!(body["session"]["windows"][0]["key"], "w-a", "still here");
+    run("DROP TRIGGER full").await.unwrap();
+    for _ in 0..80 {
+        if written().await == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(written().await, 1);
 }
 
 /// Access decisions are cached per process; two servers in one process (as

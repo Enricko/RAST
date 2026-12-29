@@ -66,10 +66,11 @@ async function run(): Promise<void> {
   check("so does a page in its frame", document.activeElement === field("mine") && wm.focusedWindowId() === id("mine"), active());
 
   // The pointer over it: a click there is meant.
-  field("theirs").dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+  const mouse = (at: Element): boolean => at.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+  mouse(field("theirs"));
   field("theirs").focus();
   check("a window under the pointer takes the keyboard", document.activeElement === field("theirs"), active());
-  field("mine").dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+  mouse(field("mine"));
   field("mine").focus();
   check("and gives it back", document.activeElement === field("mine") && body("theirs").inert, active());
 
@@ -80,7 +81,7 @@ async function run(): Promise<void> {
 
   // Typing in a panel of the desktop: every window is behind it.
   search.id = "search";
-  search.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+  mouse(search);
   search.focus();
   field("theirs").focus();
   field("mine").focus();
@@ -89,6 +90,20 @@ async function run(): Promise<void> {
 
   wm.setStack([id("theirs"), id("mine")], id("mine"));
   field("mine").focus();
+
+  // A finger: a tap has to reach what is in the window behind, so that is not
+  // `inert`; the focus is guarded all the same.
+  const touch = (at: Element): boolean => at.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "touch" }));
+  touch(field("mine"));
+  check("a finger reaches the windows behind", !body("theirs").inert && !body("mine").inert, active());
+  field("theirs").focus();
+  check("and the keyboard stays all the same", document.activeElement === field("mine"), active());
+  touch(field("theirs"));
+  field("theirs").focus();
+  check("until it taps there", document.activeElement === field("theirs"), active());
+  touch(field("mine"));
+  field("mine").focus();
+  field("mine").dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
   const held = body("theirs").inert;
   keyboard?.stop();
   check("alone again, every window takes it", held && !body("theirs").inert && !body("mine").inert, held);

@@ -129,8 +129,11 @@ test("the window keeps its tabs within the desktop's limit, the one in view firs
   assert.ok(place.tabs!.length < 80);
   assert.deepEqual(place.tabs![place.active!], { path: "/projects/some-long-folder-name/file-70.txt" });
   assert.deepEqual(place.tabs![0], tabs[0], "the first tabs stay");
+  // Another page is told that there are more: it keeps those it has.
+  assert.equal(place.more, true);
+  assert.equal(readPlace(JSON.parse(JSON.stringify(place))).more, true);
   assert.deepEqual(placeWithin([{ path: "/a" }, { draft: "d-1" }], 1), { tabs: [{ path: "/a" }, { draft: "d-1" }], active: 1 });
-  assert.deepEqual(placeWithin([{ path: `/${"x".repeat(4000)}` }], 0), { tabs: [], active: 0 });
+  assert.deepEqual(placeWithin([{ path: `/${"x".repeat(4000)}` }], 0), { tabs: [], more: true, active: 0 });
 });
 
 test("only what Notepad knows is read back from a window's place", () => {

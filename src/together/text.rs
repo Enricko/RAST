@@ -48,6 +48,11 @@ impl Splice {
         self.at + self.del
     }
 
+    /// Whether its numbers can be about a text at all (a page may say any).
+    fn is_possible(&self) -> bool {
+        self.at <= MAX_TEXT && self.del <= MAX_TEXT
+    }
+
     fn at(&self, at: usize, del: usize) -> Self {
         Self {
             at,
@@ -152,7 +157,7 @@ impl SharedText {
             .log
             .front()
             .map_or(self.version, |(version, ..)| version - 1);
-        if base > self.version || base < oldest {
+        if base > self.version || base < oldest || !splice.is_possible() {
             return Err(Refused::Stale);
         }
         let mut splice = splice;
@@ -298,6 +303,15 @@ mod tests {
         assert_eq!(shared.edit(1, 4, splice(0, 0, "x")), Err(Refused::Stale));
         assert_eq!(shared.edit(1, 0, splice(3, 1, "x")), Err(Refused::Stale));
         assert_eq!(shared.edit(1, 0, splice(9, 0, "x")), Err(Refused::Stale));
+        // Numbers whose sum is a small one again.
+        for (at, del) in [(usize::MAX, 2), (2, usize::MAX), (usize::MAX, usize::MAX)] {
+            assert_eq!(shared.edit(1, 0, splice(at, del, "x")), Err(Refused::Stale));
+        }
+        let mut longer = SharedText::new("abc").unwrap();
+        longer.edit(1, 0, splice(0, 1, "long words")).unwrap();
+        for (at, del) in [(usize::MAX, 1), (1, usize::MAX)] {
+            assert_eq!(longer.edit(2, 0, splice(at, del, "x")), Err(Refused::Stale));
+        }
         assert_eq!(shared.text(), "abc");
         for i in 0..MAX_LOG as u64 + 5 {
             shared.edit(1, i, splice(0, 0, "x")).unwrap();

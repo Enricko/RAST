@@ -6,6 +6,9 @@
 // behind the one in front take no focus (`inert`) until the pointer is over
 // them or they come forward. A page in a frame there (VS Code) may take it
 // all the same: it goes back at once.
+//
+// A finger is over nothing before it taps, and a tap goes past what is
+// `inert`. So for fingers the focus alone is watched, and goes back.
 
 export interface KeyboardHost {
   /** The layer of the windows. */
@@ -24,8 +27,11 @@ function typedInto(el: Element | null): boolean {
 export class Keyboard {
   private running = false;
   private over: Node | null = null;
+  /** Somebody uses a finger here, and no mouse. */
+  private touch = false;
   /** What had the focus last, in a window that may. */
   private last: HTMLElement | null = null;
+  /** The windows that take no focus now. */
   private readonly quiet = new Set<HTMLElement>();
 
   constructor(private readonly host: KeyboardHost) {}
@@ -33,6 +39,7 @@ export class Keyboard {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.touch = window.matchMedia?.("(pointer: coarse)").matches ?? false;
     for (const type of ["pointerover", "dragenter"]) document.addEventListener(type, this.onOver, { capture: true, passive: true });
     document.documentElement.addEventListener("pointerleave", this.onLeave);
     document.addEventListener("focusin", this.onFocus);
@@ -54,14 +61,25 @@ export class Keyboard {
 
   /** The page in a frame took the focus: false when it was not its turn. */
   took(frame: HTMLElement): boolean {
-    if (this.running && [...this.quiet].some((content) => content.contains(frame))) {
-      const front = this.host.front();
-      const window = [...this.host.contents()].find(([id]) => id === front)?.[1].parentElement;
-      (this.last?.isConnected ? this.last : window)?.focus({ preventScroll: true });
+    if (this.running && this.isQuiet(frame)) {
+      this.giveBack();
       return false;
     }
     this.last = frame;
     return true;
+  }
+
+  private isQuiet(el: Element): boolean {
+    return [...this.quiet].some((content) => content.contains(el));
+  }
+
+  /** The focus goes back to where it was. */
+  private giveBack(): void {
+    const front = this.host.front();
+    const window = [...this.host.contents()].find(([id]) => id === front)?.[1].parentElement;
+    const to = this.last?.isConnected && !this.isQuiet(this.last) ? this.last : window;
+    if (to) to.focus({ preventScroll: true });
+    else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   }
 
   /** Another window is in front, one opened or closed, or the focus moved. */
@@ -76,17 +94,23 @@ export class Keyboard {
     for (const [id, content] of this.host.contents()) {
       open.add(content);
       // (Never the one with the focus: it would lose it.)
-      const inert = id !== front && !content.contains(active) && !(this.over && content.parentElement?.contains(this.over));
-      if (inert === this.quiet.has(content)) continue;
-      content.inert = inert;
-      if (inert) this.quiet.add(content);
+      const quiet = id !== front && !content.contains(active) && !(this.over && content.parentElement?.contains(this.over));
+      if (quiet) this.quiet.add(content);
       else this.quiet.delete(content);
+      const inert = quiet && !this.touch;
+      if (content.inert !== inert) content.inert = inert;
     }
     for (const content of this.quiet) if (!open.has(content)) this.quiet.delete(content);
   };
 
   private readonly onFocus = (event: FocusEvent): void => {
-    if (event.target instanceof HTMLElement) this.last = event.target;
+    if (event.target instanceof HTMLElement) {
+      if (this.isQuiet(event.target)) {
+        this.giveBack();
+        return;
+      }
+      this.last = event.target;
+    }
     this.look();
   };
 
@@ -94,8 +118,10 @@ export class Keyboard {
     const target = event.target as Node | null;
     const before = this.over;
     this.over = target;
+    const touch = event instanceof PointerEvent ? event.pointerType !== "mouse" : this.touch;
     // Only a pointer that comes to another window changes anything.
-    if (before && target && this.windowOf(before) === this.windowOf(target)) return;
+    if (touch === this.touch && before && target && this.windowOf(before) === this.windowOf(target)) return;
+    this.touch = touch;
     this.look();
   };
 

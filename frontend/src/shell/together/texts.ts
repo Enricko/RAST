@@ -24,8 +24,12 @@ interface Shown {
   window: string;
   field: string;
   text: SharedText;
-  /** The whole text was asked for: words wait for it. */
+  /** The number of the question that is open at the server (0: none). */
+  open: number;
+  /** It is for the whole text: words wait for the answer. */
   asked: boolean;
+  /** The number of the words sent last. */
+  n: number;
   /** An app's unsaved text was handed to the server as it is. */
   offered: boolean;
   /** The app saved it: over once the server has all that was typed. */
@@ -44,18 +48,26 @@ export const textKey = (window: string, field: string): string => `${window}/${f
 /**
  * A page has one question about a text at the server at a time: words it
  * typed (the answer is `typed`, or the `whole` text when they came too late),
- * or the whole text. So each answer is about what this page still has.
+ * or the whole text. Questions have numbers, and an answer to another one than
+ * the open one is not looked at: the text began again here since.
  */
 export class SharedTexts {
   private readonly texts = new Map<string, Shown>();
   /**
    * Texts that were asked for: this page shows the field, and somebody typed
-   * in it. (Whether an app's text had no changes here then.)
+   * in it. (`clean`: an app's text had no changes here that the others do not
+   * know of.)
    */
-  private readonly asked = new Map<string, boolean>();
+  private readonly asked = new Map<string, { n: number; clean: boolean }>();
+  /** Apps' texts that were as the others have them while the line was there. */
+  private readonly agreed = new Set<string>();
+  /** Texts whose changes were given up here, until the server says so to all: what others typed before goes too. */
+  private readonly forgetting = new Map<string, number>();
 
   /** Texts whose words go out in a moment. */
   private readonly soon = new Set<string>();
+  /** The last question's number. */
+  private questions = 0;
 
   constructor(
     private readonly fields: TextFields,
@@ -76,7 +88,7 @@ export class SharedTexts {
       // What the others have of it is on its way: these words go into that.
       if (source && this.asked.has(k)) return;
       const shown = this.show(window, field, source?.start() ?? before, null);
-      shown.asked = this.asked.delete(k);
+      this.goesOnAsking(k, shown);
     }
     // After the app had its turn: it may put the words into its own form.
     if (this.soon.has(k)) return;
@@ -98,8 +110,23 @@ export class SharedTexts {
 
   private wonder(k: string, window: string, field: string): void {
     if (this.asked.has(k)) return;
-    this.asked.set(k, !this.fields.source(window, field)?.changed());
-    this.say({ t: "whole", k });
+    this.asked.set(k, { n: this.question(k), clean: this.agreed.has(k) || !this.fields.source(window, field)?.changed() });
+  }
+
+  /** Ask for the whole text; the number of the question. */
+  private question(k: string): number {
+    this.questions += 1;
+    this.say({ t: "whole", k, n: this.questions });
+    return this.questions;
+  }
+
+  /** The answer to what was asked about the field is for this text now. */
+  private goesOnAsking(k: string, shown: Shown): void {
+    const asked = this.asked.get(k);
+    if (!asked) return;
+    this.asked.delete(k);
+    shown.asked = true;
+    shown.open = asked.n;
   }
 
   /** Whether the server has all that was typed here (a save must not overtake it). */
@@ -136,33 +163,67 @@ export class SharedTexts {
   /** The app gives up the changes of its text, for everybody. */
   dropped(window: string, field: string): void {
     const k = textKey(window, field);
-    this.asked.delete(k);
-    this.texts.delete(k);
-    this.say({ t: "end", k });
+    this.ended(window, field);
+    this.forgetting.set(k, (this.forgetting.get(k) ?? 0) + 1);
+    this.say({ t: "forget", k });
+  }
+
+  /** The app's text goes on under another name: nobody needs this one any more. */
+  moved(window: string, field: string): void {
+    this.ended(window, field);
+    this.say({ t: "end", k: textKey(window, field) });
   }
 
   /** The field of an app's text is gone from this page. */
   ended(window: string, field: string): void {
     const k = textKey(window, field);
     this.asked.delete(k);
+    this.agreed.delete(k);
     this.texts.delete(k);
   }
 
   // -------------------------------------------------- what the server says
 
-  /** The server took what was typed here. */
-  taken(k: string, version: number): void {
+  /** The server took what was typed here: the answer to question `n`. */
+  taken(k: string, n: number, version: number): void {
     const shown = this.texts.get(k);
-    if (!shown) return;
+    if (!shown || shown.open !== n) return;
+    shown.open = 0;
     this.whenStanding(shown, () => {
       shown.offered = false;
-      shown.text.taken(version);
-      this.goOn(k, shown);
+      if (shown.text.taken(version)) this.goOn(k, shown);
+      else if (this.texts.get(k) === shown) this.askAgain(k, shown);
     });
+  }
+
+  /** Somebody gave up the changes of an app's text, for everybody (`here`: on this page). */
+  forgotten(k: string, here: boolean): void {
+    if (here) {
+      const more = (this.forgetting.get(k) ?? 1) - 1;
+      if (more > 0) this.forgetting.set(k, more);
+      else this.forgetting.delete(k);
+      return;
+    }
+    const at = this.place(k);
+    const source = at && this.fields.source(at.window, at.field);
+    const shown = this.texts.get(k);
+    // Words that are on their way came after that: they stay.
+    const typing = this.soon.has(k) || shown?.text.sending;
+    if (!at || !source || (!typing && source.givenUp())) {
+      this.texts.delete(k);
+      this.asked.delete(k);
+      return;
+    }
+    // The text goes on from here, for everybody (once an open question is answered).
+    if (shown && !shown.open) {
+      shown.text.refused();
+      this.goOn(k, shown);
+    } else if (!shown && !this.asked.has(k)) this.typed(at.window, at.field, "");
   }
 
   /** Somebody else typed. (`start`: the first of them, in a text that was `of`.) */
   heard(k: string, version: number, splice: Splice, start?: string, of?: number): void {
+    if (this.forgetting.has(k)) return;
     const shown = this.texts.get(k) ?? this.begin(k, version, start);
     if (!shown) return;
     this.whenStanding(shown, () => {
@@ -174,20 +235,25 @@ export class SharedTexts {
   }
 
   /**
-   * The server's whole text (`version` null: it has none). `saved`: it was
-   * saved as it is, as `of`.
+   * The server's whole text (`version` null: it has none), the answer to
+   * question `n`. `saved`: it was saved as it is, as `of`. `has`: the number of
+   * this page's last words that are in it.
    */
-  whole(k: string, version: number | null, text: string, of?: number, saved?: boolean): void {
+  whole(k: string, n: number, version: number | null, text: string, of?: number, saved?: boolean, has?: number | null): void {
     const shown = this.texts.get(k);
     const at = this.place(k);
     const source = at && this.fields.source(at.window, at.field);
     // The app has a later one than the one that was saved there.
     if (saved && source && (of ?? 0) < source.of()) version = null;
     if (!shown) {
-      const clean = this.asked.get(k);
-      if (this.asked.delete(k)) this.take(k, version, text, of, clean);
+      const asked = this.asked.get(k);
+      if (asked?.n !== n) return;
+      this.asked.delete(k);
+      this.take(k, version, text, of, asked.clean);
       return;
     }
+    if (shown.open !== n) return;
+    shown.open = 0;
     this.whenStanding(shown, () => {
       shown.asked = false;
       if (this.gone(k, shown)) return;
@@ -195,14 +261,18 @@ export class SharedTexts {
         // The text was settled, or nobody has it any more: it begins again.
         shown.offered = false;
         shown.text.refused();
-      } else if (shown.offered) {
+      } else if (shown.offered && has !== shown.n) {
         // Somebody else handed theirs in first.
         this.texts.delete(k);
         this.take(k, version, text, of);
         return;
       } else {
-        shown.text.whole(version, text);
-        this.fields.source(shown.window, shown.field)?.taken(of ?? 0, null);
+        shown.offered = false;
+        shown.text.whole(version, text, has === shown.n);
+        const app = this.fields.source(shown.window, shown.field);
+        app?.taken(of ?? 0, null);
+        // It is what was saved here, and the server did not hear so (the line broke).
+        if (app && !saved && !app.changed() && app.of() >= (of ?? 0)) shown.settles = true;
       }
       this.goOn(k, shown);
     });
@@ -214,6 +284,7 @@ export class SharedTexts {
     const now = at && this.fields.read(at.window, at.field);
     if (!at || now === null || now === undefined) return;
     const source = this.fields.source(at.window, at.field);
+    if (source) this.agreed.add(k);
     if (version === null) {
       if (!source?.changed()) return;
       if (clean) this.push(k, this.show(at.window, at.field, source.start(), null));
@@ -236,23 +307,25 @@ export class SharedTexts {
 
   /** The line is back: what the server has of the texts here. */
   connected(): void {
+    for (const [k, { clean }] of this.asked) if (clean) this.agreed.add(k);
     this.asked.clear();
+    this.forgetting.clear();
     for (const [k, shown] of this.texts) {
       shown.text.lost();
-      shown.asked = shown.offered = false;
-      if (!this.gone(k, shown)) this.ask(k, shown);
+      if (!this.gone(k, shown)) this.askAgain(k, shown);
     }
     for (const [window, field] of this.fields.sources()) this.shared(window, field);
   }
 
   /** A window closed: its texts are gone. */
   closed(window: string): void {
-    for (const [k, shown] of this.texts) if (shown.window === window) this.texts.delete(k);
+    for (const kept of [this.texts, this.asked, this.agreed, this.forgetting]) {
+      for (const k of kept.keys()) if (this.place(k)?.window === window) kept.delete(k);
+    }
   }
 
   clear(): void {
-    this.texts.clear();
-    this.asked.clear();
+    for (const kept of [this.texts, this.asked, this.agreed, this.forgetting]) kept.clear();
   }
 
   // A key is `<window>/<field>`; windows have no slash in theirs.
@@ -266,7 +339,9 @@ export class SharedTexts {
     const shown: Shown = {
       window,
       field,
+      open: 0,
       asked: false,
+      n: 0,
       offered: false,
       settles: false,
       waiting: [],
@@ -296,10 +371,8 @@ export class SharedTexts {
       this.wonder(k, at.window, at.field);
       return null;
     }
-    // (The answer to a question about it may still come.)
-    const asked = this.asked.delete(k);
     const shown = this.show(at.window, at.field, start, version - 1);
-    shown.asked = asked;
+    this.goesOnAsking(k, shown);
     return shown;
   }
 
@@ -312,9 +385,12 @@ export class SharedTexts {
 
   /** The whole text, unless words are on their way: their answer brings it. */
   private ask(k: string, shown: Shown): void {
-    if (shown.asked || shown.text.sending) return;
+    if (!shown.asked && !shown.text.sending) this.askAgain(k, shown);
+  }
+
+  private askAgain(k: string, shown: Shown): void {
     shown.asked = true;
-    this.say({ t: "whole", k });
+    shown.open = this.question(k);
   }
 
   /** The page's question was answered: what was typed meanwhile, or saved. */
@@ -345,9 +421,11 @@ export class SharedTexts {
     }
     const { at, del, ins } = word.splice;
     const of = word.start === undefined ? undefined : this.fields.source(shown.window, shown.field)?.of();
+    shown.open = shown.n = this.questions += 1;
     this.say({
       t: "text",
       k,
+      n: shown.n,
       b: word.base,
       at,
       del,

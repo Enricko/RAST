@@ -453,16 +453,14 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser, mode: Mode)
         }
         None => {
             let name = user.username.to_ascii_lowercase();
-            match client.open(user.id, &name, cols, rows).await {
-                Ok(shell) => {
-                    let id = shell.info.id.clone();
+            let open = client.open(user.id, &name, cols, rows);
+            match shells.open(mode.as_str(), user.id, look, open, ended).await {
+                Ok((id, viewer)) => {
                     let entry = AuditLog::new("terminal.open")
                         .actor(&user)
                         .object("terminal", &id)
                         .detail(mode.as_str());
                     audit::record_with_events(&state.db, &state.events, entry.success()).await;
-                    let key = (mode.as_str(), user.id, id);
-                    let viewer = shells.opened(key, look, shell, ended).await;
                     shells_changed(&state, user.id, "opened");
                     Ok(viewer)
                 }

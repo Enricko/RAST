@@ -153,11 +153,19 @@ export class SharedText {
     return { base: null, splice: NOTHING, start: this.server };
   }
 
-  /** The server took what this page sent. */
-  taken(version: number): void {
-    if (this.sent) this.server = applySplice(this.server, this.sent);
+  /**
+   * The server took what this page sent. False: into another text than the
+   * one here, which was given up meanwhile; this page needs the whole one.
+   */
+  taken(version: number): boolean {
+    if (this.version !== null && version !== this.version + 1) {
+      this.version = null;
+      return false;
+    }
+    this.server = this.expected();
     this.sent = null;
     this.version = version;
+    return true;
   }
 
   /**
@@ -182,9 +190,11 @@ export class SharedText {
 
   /**
    * The server's whole text: this page missed something, or somebody else
-   * started the text first. What was typed here goes into it.
+   * started the text first. What was typed here goes into it. `arrived`: what
+   * this page sent last is in it (it was not told so: the line broke).
    */
-  whole(version: number, text: string): void {
+  whole(version: number, text: string, arrived = false): void {
+    if (arrived) this.server = this.expected();
     const mine = splicesBetween(this.server, this.read());
     const theirs = splicesBetween(this.server, text);
     this.server = text;
@@ -199,10 +209,8 @@ export class SharedText {
     this.version = null;
   }
 
-  /** This page connected anew: what it sent last may have come through. */
+  /** This page connected anew. Whether what it sent last came through, the whole text will tell. */
   lost(): void {
-    this.server = this.expected();
-    this.sent = null;
     this.version = null;
   }
 }

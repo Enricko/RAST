@@ -59,6 +59,12 @@ export interface TextSource {
    * `of`. `instead`: changes made here before, which gave way to theirs.
    */
   taken(of: number, instead: string | null): void;
+  /**
+   * Somebody gave the changes up, on another page, for everybody: the text is
+   * `start` again (true). Or it stays as it is, for everybody too, because
+   * somebody types in it here (false).
+   */
+  givenUp(): boolean;
 }
 
 export interface TextShare {
@@ -72,8 +78,10 @@ export interface TextShare {
   settled(): void;
   /** The app puts another text in the field (the file was read anew). */
   fresh(): void;
-  /** The changes are given up, on every page. */
+  /** The changes are given up, on every page (`TextSource.givenUp`). */
   dropped(): void;
+  /** The text goes on under another name (saved as a file): nobody needs this one any more. */
+  moved(): void;
   /** The field is taken away; the others keep the text. */
   end(): void;
 }

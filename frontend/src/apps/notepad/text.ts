@@ -310,6 +310,8 @@ export interface SavedTab {
 /** What the window keeps (`ctx.saveState`) and accepts as `params`. */
 export interface Place {
   tabs?: SavedTab[];
+  /** There are more: these are as many as fit. */
+  more?: boolean;
   /** Index of the tab in view. */
   active?: number;
   /** Open this file (File Station, RAST AI, other apps)… */
@@ -327,7 +329,7 @@ function bytes(value: unknown): number {
 
 /**
  * The window's place within `limit` bytes: the tab in view always, then as
- * many of the others as fit, in their order.
+ * many of the others as fit, in their order (`more`: that was not all).
  */
 export function placeWithin(tabs: SavedTab[], active: number, limit = MAX_PLACE_BYTES): Place {
   const kept = tabs.map((tab, index) => ({ tab, index }));
@@ -336,9 +338,9 @@ export function placeWithin(tabs: SavedTab[], active: number, limit = MAX_PLACE_
     let drop = kept.length - 1;
     if (kept[drop]?.index === active) drop--;
     kept.splice(drop, 1);
-    place = { tabs: kept.map((k) => k.tab), active: Math.max(0, kept.findIndex((k) => k.index === active)) };
+    place = { tabs: kept.map((k) => k.tab), more: true, active: Math.max(0, kept.findIndex((k) => k.index === active)) };
   }
-  if (bytes(place) > limit) place = { tabs: [], active: 0 };
+  if (bytes(place) > limit) place = { tabs: [], more: true, active: 0 };
   return place;
 }
 
@@ -365,6 +367,7 @@ export function readPlace(params: unknown): Place {
         };
       })
       .filter((tab): tab is SavedTab => tab !== null);
+    if (raw.more === true) place.more = true;
     if (typeof raw.active === "number" && Number.isInteger(raw.active)) place.active = raw.active;
   }
   return place;

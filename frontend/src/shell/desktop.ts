@@ -81,7 +81,7 @@ import { ViewTracker, type WindowView } from "./window-view";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
 import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
 import { merged, type SessionChanges, type WindowChange } from "./together/changes";
-import type { Together } from "./together";
+import type { SharedTextNews, Together } from "./together";
 
 const MAX_PINNED = 8;
 const MAX_TASKBAR_WINDOWS = 10;
@@ -533,7 +533,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           },
           shareText: (name: string, field: HTMLTextAreaElement, source: TextSource): TextShare => {
             const own = view.share(name, field, source);
-            const tell = (what: "shared" | "settled" | "fresh" | "dropped" | "ended"): void => withKey(windowId, (key) => together?.text(what, key, own.name));
+            const tell = (what: SharedTextNews): void => withKey(windowId, (key) => together?.text(what, key, own.name));
             tell("shared");
             return {
               get live() {
@@ -544,6 +544,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
               settled: () => tell("settled"),
               fresh: () => tell("fresh"),
               dropped: () => tell("dropped"),
+              moved: () => tell("moved"),
               end: () => {
                 own.stop();
                 tell("ended");
@@ -678,9 +679,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (!placement) return null;
     const kept = sessionPlaces.get(id);
     if (kept) {
-      const shown = { ...kept.shown, minimized: placement.minimized };
-      const minimized = ownScreen() ? kept.saved.minimized : placement.minimized;
-      if (samePlace(shown, placement)) return { ...kept.saved, minimized };
+      // What a phone shows beside others is its own, also once they are gone:
+      // only what somebody opens or puts away there later goes to the session.
+      if (ownScreen()) kept.shown.minimized = placement.minimized;
+      if (kept.shown.minimized !== placement.minimized) kept.shown.minimized = kept.saved.minimized = placement.minimized;
+      const minimized = kept.saved.minimized;
+      if (samePlace(kept.shown, placement)) return { ...kept.saved };
       sessionPlaces.delete(id);
       if (!ownScreen()) return placement;
       placement.minimized = minimized;

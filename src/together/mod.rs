@@ -48,6 +48,9 @@ pub const MAX_PEOPLE: usize = 24;
 pub const COLORS: u8 = 8;
 /// How long changes of connected pages wait to be written.
 pub const SAVE_AFTER: Duration = Duration::from_millis(700);
+/// How long until the next try when that failed, and how often it is tried.
+const SAVE_AGAIN: Duration = Duration::from_secs(4);
+const SAVE_TRIES: u32 = 12;
 /// Event that tells an account's pages how many of them are open.
 pub const PAGES_EVENT: &str = "desktop.pages";
 /// What may wait for one page before it counts as lost.
@@ -250,6 +253,26 @@ impl Frame {
     }
 }
 
+/// Words somebody typed, as their page says them.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Words {
+    /// The page's number of them, which the answer has too.
+    #[serde(default)]
+    pub n: u64,
+    /// The version of the text they were typed in (none: the page knows of
+    /// no such text here).
+    #[serde(default, rename = "b")]
+    pub base: Option<u64>,
+    #[serde(flatten)]
+    pub splice: Splice,
+    /// Without a version: the text they were typed in, and which one that is
+    /// (the time of the file, for a text an app keeps itself).
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub of: i64,
+}
+
 struct Person {
     who: Who,
     session: String,
@@ -265,6 +288,9 @@ struct Shared {
     /// words to put into it, still finds them here.
     saved: bool,
     touched: Instant,
+    /// The number of the last words each page has in it. A page whose
+    /// connection broke asks by that whether its last ones arrived.
+    has: HashMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -315,6 +341,14 @@ impl Inside {
             .iter()
             .find(|person| person.who.p == p)
             .map(|person| &person.out)
+    }
+
+    /// The page behind a number.
+    fn page(&self, p: u32) -> Option<String> {
+        self.people
+            .iter()
+            .find(|person| person.who.p == p)
+            .map(|person| person.who.page.clone())
     }
 
     fn let_go_of(&mut self, p: u32) {
@@ -524,37 +558,39 @@ impl Room {
         );
     }
 
-    /// A splice of the text `k`, made for its version `base`; `start` is the
-    /// text it was made for when the page knows of none here (and `of` what
-    /// that text is).
-    pub fn edit(
-        &self,
-        p: u32,
-        k: &str,
-        base: Option<u64>,
-        splice: Splice,
-        start: Option<&str>,
-        of: i64,
-    ) {
-        let mut inside = lock(&self.inside);
+    /// Words typed in the text `k`.
+    pub fn edit(&self, p: u32, k: &str, words: Words) {
+        let mut guard = lock(&self.inside);
+        let inside = &mut *guard;
+        let Some(page) = inside.page(p) else { return };
+        let Words {
+            n,
+            mut base,
+            splice,
+            start,
+            of,
+        } = words;
         let mut fresh = None;
-        let mut base = base;
         if base.is_none() {
             let known = inside.texts.get(k);
             let begins = known.is_none_or(|text| text.saved && text.of < of);
             if begins {
                 let version = inside.next_version;
-                let Some(text) = start.and_then(|start| SharedText::since(start, version)) else {
-                    Self::whole(&inside, p, k);
+                let text = start.as_deref().and_then(|s| SharedText::since(s, version));
+                let Some(text) = text else {
+                    Self::whole(inside, p, k, n);
                     return;
                 };
-                inside.texts.remove(k);
+                // What was typed in it before is in the file that this one
+                // begins with.
+                let has = inside.texts.remove(k).map(|old| old.has);
                 inside.make_room(text.len());
                 let shared = Shared {
                     text,
                     of,
                     saved: false,
                     touched: Instant::now(),
+                    has: has.unwrap_or_default(),
                 };
                 inside.texts.insert(k.to_string(), shared);
             }
@@ -564,22 +600,28 @@ impl Room {
                 || inside
                     .texts
                     .get(k)
-                    .is_some_and(|text| text.saved && start == Some(text.text.text().as_str()));
+                    .is_some_and(|text| text.saved && start == Some(text.text.text()));
             if !same {
-                Self::whole(&inside, p, k);
+                Self::whole(inside, p, k, n);
                 return;
             }
             fresh = start;
             base = inside.texts.get(k).map(|text| text.text.version());
         }
         let (Some(shared), Some(base)) = (inside.texts.get_mut(k), base) else {
-            Self::whole(&inside, p, k);
+            Self::whole(inside, p, k, n);
             return;
         };
         shared.touched = Instant::now();
         match shared.text.edit(p, base, splice) {
             Ok((version, made)) => {
                 shared.saved = false;
+                shared.has.insert(page, n);
+                if shared.has.len() > 2 * MAX_PEOPLE {
+                    let people = &inside.people;
+                    let here = |page: &String| people.iter().any(|one| one.who.page == *page);
+                    shared.has.retain(|page, _| here(page));
+                }
                 let mut news = json!({"t": "text", "p": p, "k": k, "v": version,
                                       "at": made.at, "del": made.del, "ins": made.ins});
                 if let Some(start) = fresh {
@@ -589,31 +631,46 @@ impl Room {
                 inside.next_version = inside.next_version.max(version + 1);
                 inside.tell(To::Others(p), None, &news);
                 if let Some(out) = inside.out(p) {
-                    out.say(&json!({"t": "typed", "k": k, "v": version}));
+                    out.say(&json!({"t": "typed", "k": k, "n": n, "v": version}));
                 }
             }
-            Err(Refused::Stale | Refused::TooLong) => Self::whole(&inside, p, k),
+            Err(Refused::Stale | Refused::TooLong) => Self::whole(inside, p, k, n),
         }
     }
 
-    /// A page asks for the whole text `k`.
-    pub fn read(&self, p: u32, k: &str) {
-        Self::whole(&lock(&self.inside), p, k);
+    /// Whether the page is still in the room by this number.
+    pub fn is_here(&self, p: u32) -> bool {
+        lock(&self.inside).out(p).is_some()
     }
 
-    fn whole(inside: &Inside, p: u32, k: &str) {
+    /// A page asks for the whole text `k`; `n` is its number of the question.
+    pub fn read(&self, p: u32, k: &str, n: u64) {
+        Self::whole(&lock(&self.inside), p, k, n);
+    }
+
+    fn whole(inside: &Inside, p: u32, k: &str, n: u64) {
         let Some(out) = inside.out(p) else { return };
         match inside.texts.get(k) {
-            Some(shared) => out.say(&json!({"t": "whole", "k": k, "v": shared.text.version(),
+            Some(shared) => out.say(&json!({"t": "whole", "k": k, "n": n, "v": shared.text.version(),
                                             "text": shared.text.text(), "of": shared.of,
-                                            "saved": shared.saved})),
-            None => out.say(&json!({"t": "whole", "k": k, "v": null})),
+                                            "saved": shared.saved,
+                                            "has": inside.page(p).and_then(|page| shared.has.get(&page))})),
+            None => out.say(&json!({"t": "whole", "k": k, "n": n, "v": null})),
         }
+    }
+
+    /// The changes of the text `k` are given up: everybody goes back to what
+    /// it was before them. (The page that says so hears it too: what others
+    /// typed before that goes with them.)
+    pub fn give_up(&self, p: u32, k: &str) {
+        let mut inside = lock(&self.inside);
+        inside.texts.remove(k);
+        inside.tell(To::Everyone, None, &json!({"t": "forget", "p": p, "k": k}));
     }
 
     /// The text `k` was saved as it was at `version`, at the time `of`; when
     /// somebody typed since, the rest is a change of that. Without a version
-    /// it was given up.
+    /// it goes on under another name.
     pub fn end(&self, k: &str, version: Option<u64>, of: i64) {
         let mut inside = lock(&self.inside);
         let Some(version) = version else {
@@ -1002,17 +1059,33 @@ impl Seat {
         let together = self.together.clone();
         let cell = self.doc.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(SAVE_AFTER).await;
-            let unsaved = {
-                let mut doc = cell.lock().await;
-                doc.saving = false;
-                doc.take_unsaved()
-            };
-            if let Some((session, version)) = unsaved {
+            // (While this goes on, the session stays on the shelf.)
+            let mut failed = 0;
+            loop {
+                let wait = if failed == 0 { SAVE_AFTER } else { SAVE_AGAIN };
+                tokio::time::sleep(wait).await;
+                let unsaved = {
+                    let mut doc = cell.lock().await;
+                    let unsaved = doc.take_unsaved();
+                    doc.saving = unsaved.is_some();
+                    unsaved
+                };
+                let Some((session, version)) = unsaved else {
+                    break;
+                };
                 if let Err(error) = write(&state.db, user_id, &session, version).await {
-                    tracing::warn!(user = user_id, %error, "could not keep the desktop session");
-                    cell.lock().await.unsaved = true;
-                } else if state.desk.open_pages(user_id) > together.connected(user_id) {
+                    failed += 1;
+                    tracing::warn!(user = user_id, %error, failed, "could not keep the desktop session");
+                    let mut doc = cell.lock().await;
+                    doc.unsaved = true;
+                    if failed == SAVE_TRIES {
+                        doc.saving = false;
+                        break;
+                    }
+                    continue;
+                }
+                failed = 0;
+                if state.desk.open_pages(user_id) > together.connected(user_id) {
                     publish(&state, user_id, &session, version, None);
                 }
             }
@@ -1035,6 +1108,16 @@ mod tests {
             device: "Linux".into(),
             visible: true,
             ..Arrival::default()
+        }
+    }
+
+    fn words(base: Option<u64>, splice: Splice, start: Option<&str>, of: i64) -> Words {
+        Words {
+            n: 1,
+            base,
+            splice,
+            start: start.map(str::to_string),
+            of,
         }
     }
 
@@ -1159,14 +1242,16 @@ mod tests {
         room.edit(
             a,
             "w-1/input|Name|0",
-            None,
-            Splice {
-                at: 0,
-                del: 0,
-                ins: "R".into(),
-            },
-            Some(""),
-            0,
+            words(
+                None,
+                Splice {
+                    at: 0,
+                    del: 0,
+                    ins: "R".into(),
+                },
+                Some(""),
+                0,
+            ),
         );
         let got = heard(&out).await;
         assert_eq!(kinds(&got), ["text"]);
@@ -1186,25 +1271,25 @@ mod tests {
             ins: ins.into(),
         };
         let k = "w-1/textarea|Note|0";
-        room.edit(a, k, None, typed(5, " there"), Some("Hello"), 0);
+        room.edit(a, k, words(None, typed(5, " there"), Some("Hello"), 0));
         // The other started at the same moment, without having heard.
-        room.edit(b, k, None, typed(0, "> "), Some("Hello"), 0);
+        room.edit(b, k, words(None, typed(0, "> "), Some("Hello"), 0));
         let got = heard(&out_b).await;
         assert_eq!(kinds(&got), ["text", "whole"]);
         assert_eq!(got[1]["text"], "Hello there");
         assert_eq!(got[1]["v"], 1);
-        room.edit(b, k, Some(1), typed(0, "> "), None, 0);
+        room.edit(b, k, words(Some(1), typed(0, "> "), None, 0));
         let got = heard(&out_a).await;
         assert_eq!(kinds(&got), ["typed", "text"]);
         assert_eq!(got[1]["v"], 2);
-        room.read(a, k);
+        room.read(a, k, 3);
         assert_eq!(heard(&out_a).await[0]["text"], "> Hello there");
         // The window is closed: its texts are gone, others stay.
-        room.edit(a, "w-10/x", None, typed(0, "stays"), Some(""), 0);
+        room.edit(a, "w-10/x", words(None, typed(0, "stays"), Some(""), 0));
         room.forget(&["w-1".into()]);
         heard(&out_a).await;
-        room.read(a, k);
-        room.read(a, "w-10/x");
+        room.read(a, k, 3);
+        room.read(a, "w-10/x", 3);
         let got = heard(&out_a).await;
         assert!(got[0]["v"].is_null());
         assert_eq!(got[1]["text"], "stays");
@@ -1222,7 +1307,7 @@ mod tests {
             ins: ins.into(),
         };
         let k = "w-1/+f:/a.txt";
-        room.edit(a, k, None, typed("x"), Some("old"), 5);
+        room.edit(a, k, words(None, typed("x"), Some("old"), 5));
         let got = heard(&out_b).await;
         assert_eq!(
             (&got[0]["start"], &got[0]["of"]),
@@ -1230,44 +1315,117 @@ mod tests {
         );
         // Saved as it is.
         room.end(k, Some(1), 6);
-        room.read(b, k);
+        room.read(b, k, 3);
         let got = heard(&out_b).await;
         assert_eq!((&got[0]["saved"], &got[0]["of"]), (&json!(true), &json!(6)));
         // Words made for the file as it was before go into what was saved.
-        room.edit(b, k, None, typed("b"), Some("old"), 5);
+        room.edit(b, k, words(None, typed("b"), Some("old"), 5));
         let got = heard(&out_b).await;
         assert_eq!(kinds(&got), ["whole"]);
         assert_eq!(got[0]["text"], "xold");
         // It goes on, for a page that knows it and for one that has the file.
-        room.edit(b, k, Some(1), typed("y"), None, 0);
+        room.edit(b, k, words(Some(1), typed("y"), None, 0));
         heard(&out_a).await;
-        room.read(a, k);
+        room.read(a, k, 3);
         assert_eq!(heard(&out_a).await[0]["saved"], false);
         room.end(k, Some(2), 7);
-        room.edit(a, k, None, typed("z"), Some("yxold"), 7);
+        room.edit(a, k, words(None, typed("z"), Some("yxold"), 7));
         let got = heard(&out_b).await;
         let last = got.last().unwrap();
         assert_eq!((&last["start"], &last["v"]), (&json!("yxold"), &json!(3)));
         // Saved while somebody typed: the rest is a change of that.
         room.end(k, Some(2), 8);
-        room.read(b, k);
+        room.read(b, k, 3);
         let got = heard(&out_b).await;
         assert_eq!(
             (&got[0]["text"], &got[0]["of"], &got[0]["saved"]),
             (&json!("zyxold"), &json!(8), &json!(false))
         );
-        // A later file is another text, with versions of its own.
+        // A later file is another text, with versions of its own. Whose words
+        // were saved is known in it too.
         room.end(k, Some(3), 9);
-        room.edit(a, k, None, typed("n"), Some("new"), 10);
+        room.edit(a, k, words(None, typed("n"), Some("new"), 10));
+        assert!(lock(&room.inside).texts[k].has.contains_key("p-b"));
         let got = heard(&out_b).await;
         assert_eq!((&got[0]["start"], &got[0]["v"]), (&json!("new"), &json!(5)));
-        room.edit(b, k, Some(3), typed("late"), None, 0);
+        room.edit(b, k, words(Some(3), typed("late"), None, 0));
         assert_eq!(kinds(&heard(&out_b).await), ["whole"]);
-        // Given up: gone.
+        // It goes on under another name: gone, and nobody has to do anything.
         room.end(k, None, 0);
-        room.read(b, k);
+        room.read(b, k, 3);
         assert!(heard(&out_b).await[0]["v"].is_null());
         room.end(k, Some(9), 9);
+        // Given up: the others go back to the file too.
+        room.edit(a, k, words(None, typed("z"), Some("yxold"), 7));
+        heard(&out_a).await;
+        heard(&out_b).await;
+        room.give_up(a, k);
+        let forget = json!({"t": "forget", "p": a, "k": k});
+        assert_eq!(heard(&out_b).await, [forget.clone()]);
+        room.read(a, k, 8);
+        let none = json!({"t": "whole", "k": k, "n": 8, "v": null});
+        assert_eq!(heard(&out_a).await, [forget, none]);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_comes_back_hears_which_of_its_words_arrived() {
+        let room = Room::new();
+        let (a, out_a) = room.enter(arrival("p-a")).unwrap();
+        let (b, out_b) = room.enter(arrival("p-b")).unwrap();
+        let k = "w-1/textarea|Note|0";
+        let mut one = words(None, Splice::default(), Some("Hello"), 0);
+        one.n = 41;
+        room.edit(a, k, one);
+        heard(&out_a).await;
+        // Its line breaks. What it said there last is not taken any more.
+        let (again, out) = room.enter(arrival("p-a")).unwrap();
+        assert!(!room.is_here(a) && room.is_here(again));
+        room.edit(a, k, words(Some(1), Splice::default(), None, 0));
+        room.read(again, k, 3);
+        room.read(b, k, 3);
+        let got = heard(&out).await;
+        assert_eq!((&got[0]["v"], &got[0]["n"]), (&json!(1), &json!(3)));
+        assert_eq!(got[0]["has"], 41);
+        let got = heard(&out_b).await;
+        assert!(got.last().unwrap()["has"].is_null(), "nothing of this one");
+        // Pages that are gone for good are forgotten sometime.
+        for i in 0..200 {
+            let (p, _) = room.enter(arrival(&format!("p-{i}"))).unwrap();
+            room.edit(p, k, words(Some(1), Splice::default(), None, 0));
+            let mut inside = lock(&room.inside);
+            room.remove(&mut inside, p);
+        }
+        let inside = lock(&room.inside);
+        assert!(inside.texts[k].has.len() <= 2 * MAX_PEOPLE + 1);
+        assert_eq!(inside.texts[k].has["p-a"], 41);
+    }
+
+    /// A page may say any numbers: nothing of that ends the server.
+    #[tokio::test]
+    async fn no_numbers_a_page_says_stop_the_room() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(11);
+        let room = Room::new();
+        let (a, _out_a) = room.enter(arrival("p-a")).unwrap();
+        let (b, _out_b) = room.enter(arrival("p-b")).unwrap();
+        let odd = [0, 1, 2, 5, 6, 1 << 20, 1 << 21, 1 << 31, 1 << 32, 1 << 63];
+        for _ in 0..30_000 {
+            let mut any = || match rng.random_range(0..4) {
+                0 => u64::MAX - rng.random_range(0..4u64),
+                1 => rng.random_range(0..12u64),
+                _ => odd[rng.random_range(0..odd.len())],
+            };
+            let word = json!({"n": any(), "b": (any() % 3 > 0).then(&mut any), "at": any(), "del": any(),
+                "ins": "a\u{1F600}b".repeat((any() % 3) as usize), "start": (any() % 2 > 0).then_some("Hello"),
+                "of": any() as i64});
+            let (p, v, of) = (if any() % 2 > 0 { a } else { b }, any(), any() as i64);
+            let words: Words = serde_json::from_value(word).unwrap();
+            room.edit(p, "w/x", words);
+            if v % 7 == 0 {
+                room.end("w/x", Some(v), of);
+            }
+        }
+        room.read(a, "w/x", 3);
     }
 
     #[tokio::test]
@@ -1279,10 +1437,7 @@ mod tests {
             room.edit(
                 a,
                 &format!("w-1/{i}"),
-                None,
-                Splice::default(),
-                Some(&big),
-                0,
+                words(None, Splice::default(), Some(&big), 0),
             );
         }
         assert!(lock(&room.inside).texts.len() <= 4);

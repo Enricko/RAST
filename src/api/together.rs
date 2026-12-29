@@ -14,14 +14,19 @@
 //! | `at {at}`, `off` | the same with `p`, the page's number: where it points |
 //! | `grab {w}`, `move {w, r\|s}`, `drop {w}` | the same with `p`: a window on its way (`held {w, p}` when somebody else has it) |
 //! | `set {id, changes}` | `set {p, b, v, changes}`; the page gets `ok {id, b, v}`, or `no {id, error, v, session}` |
-//! | `text {k, b, at, del, ins, start?, of?}` | `text {p, k, v, at, del, ins, start?, of?}`; the page gets `typed {k, v}`, or `whole {k, v, text, of, saved}` when it has to put its words into that first |
-//! | `whole {k}` | nothing; the page gets `whole {k, v, text, of, saved}` (`v` null: no such text) |
-//! | `end {k, v?, of}` | nothing: the text was saved as it was at `v`, as the file of the time `of` (or given up, without `v`) |
+//! | `text {k, n, b, at, del, ins, start?, of?}` | `text {p, k, v, at, del, ins, start?, of?}`; the page gets `typed {k, n, v}`, or `whole {k, n, v, text, of, saved, has}` when it has to put its words into that first |
+//! | `whole {k, n}` | nothing; the page gets `whole {k, n, v, text, of, saved, has}` (`v` null: no such text) |
+//! | `end {k, v?, of}` | nothing: the text was saved as it was at `v`, as the file of the time `of` (without `v`: it goes on under another name) |
+//! | `forget {k}` | `forget {p, k}`, and the page hears it too: the changes of the text are given up, for everybody |
 //! | `in {k}` | `in {p, k}`: the field it types in |
 //! | `me {name?, visible?, focus?, follow?}` | `who {who}` |
 //! | `say {text}` | `say {p, text}` |
 //! | `all` | nothing; the page gets `all {v, session}` |
 //! | `hi` | nothing: the answer to the server's `hi` |
+//!
+//! `n` numbers a page's questions about texts, and the answer has it too;
+//! `has` is the number of its last words that are in the text, so that it
+//! knows after a broken line whether they arrived.
 //!
 //! `gone {p}` says that a page left. `b` is the version a change came after:
 //! a page that is at another one missed something and asks for `all`.
@@ -49,7 +54,7 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
     together::{
-        changes::SessionChanges, text::Splice, Arrival, Frame, Pointer, Seat, Update, PAGES_EVENT,
+        changes::SessionChanges, Arrival, Frame, Pointer, Seat, Update, Words, PAGES_EVENT,
     },
 };
 
@@ -131,18 +136,13 @@ enum Word {
     },
     Text {
         k: String,
-        #[serde(default)]
-        b: Option<u64>,
         #[serde(flatten)]
-        splice: Splice,
-        #[serde(default)]
-        start: Option<String>,
-        /// The time of the file that `start` is, for a text an app keeps.
-        #[serde(default)]
-        of: i64,
+        words: Words,
     },
     Whole {
         k: String,
+        #[serde(default)]
+        n: u64,
     },
     End {
         k: String,
@@ -150,6 +150,9 @@ enum Word {
         v: Option<u64>,
         #[serde(default)]
         of: i64,
+    },
+    Forget {
+        k: String,
     },
     In {
         #[serde(default)]
@@ -308,6 +311,15 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
     }
     // Out of the room first, so that nothing more is put in the outbox.
     drop(seat);
+    settle(sending).await;
+}
+
+/// Let the last messages go out. (A task that is done was waited for already,
+/// and may be only once.)
+async fn settle(mut sending: tokio::task::JoinHandle<()>) {
+    if sending.is_finished() {
+        return;
+    }
     if tokio::time::timeout(Duration::from_secs(2), &mut sending)
         .await
         .is_err()
@@ -319,6 +331,10 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
 async fn take(state: &AppState, seat: &Seat, word: Word) {
     let room = &seat.room;
     let p = seat.p;
+    if !room.is_here(p) {
+        // The page connected anew: what it said here last does not count.
+        return;
+    }
     let window = |w: &str| !w.is_empty() && w.len() <= MAX_WINDOW;
     let key = |k: &str| !k.is_empty() && k.len() <= MAX_TEXT_KEY;
     match word {
@@ -328,15 +344,10 @@ async fn take(state: &AppState, seat: &Seat, word: Word) {
         Word::Move { w, frame } if window(&w) && frame.is_valid() => room.moving(p, &w, &frame),
         Word::Drop { w } if window(&w) => room.let_go(p, &w),
         Word::Set { id, changes } => seat.change(state, id, &changes).await,
-        Word::Text {
-            k,
-            b,
-            splice,
-            start,
-            of,
-        } if key(&k) => room.edit(p, &k, b, splice, start.as_deref(), of),
-        Word::Whole { k } if key(&k) => room.read(p, &k),
+        Word::Text { k, words } if key(&k) => room.edit(p, &k, words),
+        Word::Whole { k, n } if key(&k) => room.read(p, &k, n),
         Word::End { k, v, of } if key(&k) => room.end(&k, v, of),
+        Word::Forget { k } if key(&k) => room.give_up(p, &k),
         Word::In { k } if k.as_deref().is_none_or(key) => room.typing(p, k.as_deref()),
         Word::Me(mut update) => {
             update.name = update.name.map(|name| label(&name, MAX_LABEL));
@@ -359,6 +370,17 @@ async fn take(state: &AppState, seat: &Seat, word: Word) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_connection_whose_sending_ended_first_ends_quietly() {
+        let mut sending = tokio::spawn(async {});
+        tokio::select! { _ = &mut sending => {} }
+        settle(sending).await;
+        settle(tokio::spawn(async {})).await;
+        let start = Instant::now();
+        settle(tokio::spawn(std::future::pending())).await;
+        assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
     #[test]
     fn labels_are_one_short_line() {
         assert_eq!(label("  Rico \n of  Lufria ", 40), "Rico of Lufria");
@@ -380,8 +402,9 @@ mod tests {
             Ok(Word::Move { frame, .. }) if frame.r == Some([1.0, 2.0, 3.0, 4.0]) && frame.s.is_none()
         ));
         assert!(matches!(
-            read(r#"{"t":"text","k":"w-1/x","b":4,"at":2,"ins":"hi"}"#),
-            Ok(Word::Text { b: Some(4), splice, start: None, .. }) if splice.at == 2 && splice.del == 0
+            read(r#"{"t":"text","k":"w-1/x","n":9,"b":4,"at":2,"ins":"hi"}"#),
+            Ok(Word::Text { words: Words { n: 9, base: Some(4), splice, start: None, of: 0 }, .. })
+                if splice.at == 2 && splice.del == 0
         ));
         assert!(matches!(
             read(r#"{"t":"me","focus":null,"visible":false}"#),

@@ -51,8 +51,9 @@ export type Heard =
   | { t: "no"; id: number; error: string; v: number | null; session: SavedSession | null }
   | { t: "all"; v: number | null; session: SavedSession | null }
   | { t: "text"; p: number; k: string; v: number; at: number; del: number; ins: string; start?: string; of?: number }
-  | { t: "typed"; k: string; v: number }
-  | { t: "whole"; k: string; v: number | null; text?: string; of?: number; saved?: boolean }
+  | { t: "typed"; k: string; n: number; v: number }
+  | { t: "whole"; k: string; n: number; v: number | null; text?: string; of?: number; saved?: boolean; has?: number | null }
+  | { t: "forget"; p: number; k: string }
   | { t: "in"; p: number; k: string | null }
   | { t: "say"; p: number; text: string }
   | { t: "hi" }

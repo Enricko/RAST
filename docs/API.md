@@ -1160,9 +1160,10 @@ JSON objects named by `t`:
 | `at {at}`, `off` | the others hear where it points: `at` is `{i: [x, y, w, h], w?, e?, o?, d?, touch?}`, a place in the window `w` (or the desktop) and in the element `e` under the pointer |
 | `grab {w}`, `move {w, r\|s}`, `drop {w}` | a window on its way; `held {w, p}` answers when somebody else has it |
 | `set {id, changes}` | changes of the session, as above; `ok {id, b, v}` or `no {id, error, v, session}` answers, and the others hear `set {p, b, v, changes}` |
-| `text {k, b, at, del, ins, start?, of?}` | `del` UTF-16 units at `at` of the text `k` (`<window>/<field>`) give way to `ins`, made for version `b` (`null`: for `start`, which nobody shared yet). `typed {k, v}` answers, or `whole {k, v, text, of, saved}` when the page has to put its words into that first; the others hear `text {p, k, v, at, del, ins, start?, of?}` |
-| `whole {k}` | `whole {k, v, text, of, saved}` answers (`v` is `null` without such a text) |
-| `end {k, v?, of}` | the text was saved as it was at `v`, as the file of the time `of`; without `v` its changes were given up |
+| `text {k, n, b, at, del, ins, start?, of?}` | `del` UTF-16 units at `at` of the text `k` (`<window>/<field>`) give way to `ins`, made for version `b` (`null`: for `start`, which nobody shared yet). `typed {k, n, v}` answers, or `whole {k, n, v, text, of, saved, has}` when the page has to put its words into that first; the others hear `text {p, k, v, at, del, ins, start?, of?}` |
+| `whole {k, n}` | `whole {k, n, v, text, of, saved, has}` answers (`v` is `null` without such a text). `n` numbers the page's questions; `has` is the number of its last words that are in the text, so that it knows after a broken line whether they arrived |
+| `end {k, v?, of}` | the text was saved as it was at `v`, as the file of the time `of`; without `v` it goes on under another name |
+| `forget {k}` | the changes of the text are given up: all pages, this one too, hear `forget {p, k}` |
 | `in {k}` | the field it types in |
 | `me {name?, visible?, focus?, follow?}` | the others hear `who {who}` |
 | `say {text}` | a few words beside its pointer (at most 280 letters) |

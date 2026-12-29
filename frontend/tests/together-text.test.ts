@@ -156,23 +156,34 @@ test("pages that type at once end with one text", () => {
   }
 });
 
-test("after the connection was lost, what was typed meanwhile goes into the server's text", () => {
-  const page = new Page("Shopping: milk");
-  const shared = page.open("Shopping: milk");
-  page.field = "Shopping: milk, eggs";
-  assert.deepEqual(shared.next(), { base: null, splice: { at: 14, del: 0, ins: ", eggs" }, start: "Shopping: milk" });
-  assert.equal(shared.next(), null, "one at a time");
-  // The answer never came; another page typed in front.
-  shared.lost();
-  page.field = "Shopping: milk, eggs, tea";
-  assert.equal(shared.next()?.base, null);
-  shared.whole(7, "My shopping: milk, eggs");
-  assert.equal(page.field, "My shopping: milk, eggs, tea");
+test("after the connection was lost, what was typed goes into the server's text once", () => {
+  // The answer never came, and another page typed in front: did the server
+  // have the words?
+  const back = (arrived: boolean, text: string): [Page, SharedText] => {
+    const page = new Page("Shopping: milk");
+    const shared = page.open("Shopping: milk");
+    page.field = "Shopping: milk, eggs";
+    assert.deepEqual(shared.next(), { base: null, splice: { at: 14, del: 0, ins: ", eggs" }, start: "Shopping: milk" });
+    assert.equal(shared.next(), null, "one at a time");
+    shared.lost();
+    page.field = "Shopping: milk, eggs, tea";
+    assert.equal(shared.next(), null, "nothing before that is known");
+    shared.whole(7, text, arrived);
+    assert.equal(page.field, "My shopping: milk, eggs, tea");
+    return [page, shared];
+  };
+  const [, late] = back(false, "My shopping: milk");
+  assert.deepEqual(late.next(), { base: 7, splice: { at: 17, del: 0, ins: ", eggs, tea" } });
+  const [page, shared] = back(true, "My shopping: milk, eggs");
   assert.deepEqual(shared.next(), { base: 7, splice: { at: 23, del: 0, ins: ", tea" } });
-  shared.taken(8);
+  assert.ok(shared.taken(8));
   assert.equal(shared.next(), null);
   // One that this page did not hear of is noticed.
   assert.equal(shared.heard(10, { at: 0, del: 0, ins: "x" }), false);
   assert.equal(shared.heard(9, { at: 0, del: 3, ins: "" }), true);
   assert.equal(page.field, "shopping: milk, eggs, tea");
+  // Words that went into another text than this one: the whole is needed.
+  page.field = "shopping: milk, eggs, tea!";
+  assert.equal(shared.next()?.base, 9);
+  assert.equal(shared.taken(14), false);
 });

@@ -35,6 +35,8 @@ const WAITING: usize = 64;
 const LEAD_WAITS: Duration = Duration::from_secs(10);
 /// The same while others look at the shell too.
 const LEAD_WAITS_BESIDE: Duration = Duration::from_secs(1);
+/// How long a page on a slow line may take for what is left when a shell ends.
+const LAST_WORDS: Duration = Duration::from_secs(30);
 /// A page that joins sets the size when nobody typed for this long.
 const LEAD_RESTS: Duration = Duration::from_secs(30);
 
@@ -150,10 +152,19 @@ type Place = Arc<tokio::sync::Mutex<Option<Hub>>>;
 #[derive(Default)]
 pub struct Shells {
     hubs: Mutex<HashMap<ShellKey, Place>>,
+    /// Held while a new shell of a person starts: another page may hear of it
+    /// before it has its hub, and waits.
+    starting: Mutex<HashMap<(&'static str, i64), Arc<tokio::sync::Mutex<()>>>>,
     next: AtomicU64,
 }
 
 impl Shells {
+    fn gate(&self, mode: &'static str, user_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.starting.lock().unwrap_or_else(PoisonError::into_inner);
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        gates.entry((mode, user_id)).or_default().clone()
+    }
+
     fn place(&self, key: &ShellKey) -> Place {
         let mut hubs = self.hubs.lock().unwrap_or_else(PoisonError::into_inner);
         // Shells nobody looks at any more.
@@ -198,14 +209,13 @@ impl Shells {
         F: Future<Output = Result<HostSession, TerminalError>>,
     {
         let place = self.place(&key);
+        if let Some(viewer) = self.enter(place.lock().await.as_ref(), look).await {
+            return Ok(viewer);
+        }
+        drop(self.gate(key.0, key.1).lock().await);
         let mut hub = place.lock().await;
-        if let Some(hub) = hub.as_ref() {
-            let (page, viewer) = self.page(look, hub);
-            let (inside, joined) = oneshot::channel();
-            let word = Word::Join(page, look.visible, inside);
-            if hub.words.send(word).is_ok() && joined.await.is_ok() {
-                return Ok(viewer);
-            }
+        if let Some(viewer) = self.enter(hub.as_ref(), look).await {
+            return Ok(viewer);
         }
         let session = attach.await?;
         let (started, viewer) = self.start(session, look, false, ended);
@@ -213,8 +223,39 @@ impl Shells {
         Ok(viewer)
     }
 
-    /// A shell that was just opened, on the page that opened it.
-    pub async fn opened(
+    /// One more page for a shell that is shown (none: it is not any more).
+    async fn enter(&self, hub: Option<&Hub>, look: Look) -> Option<Viewer> {
+        let hub = hub?;
+        let (page, viewer) = self.page(look, hub);
+        let (inside, joined) = oneshot::channel();
+        hub.words
+            .send(Word::Join(page, look.visible, inside))
+            .ok()?;
+        joined.await.ok()?;
+        Some(viewer)
+    }
+
+    /// Start a new shell with `open`, and show it on the page that did.
+    pub async fn open<F>(
+        &self,
+        mode: &'static str,
+        user_id: i64,
+        look: Look,
+        open: F,
+        ended: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(String, Viewer), TerminalError>
+    where
+        F: Future<Output = Result<HostSession, TerminalError>>,
+    {
+        let gate = self.gate(mode, user_id);
+        let _starting = gate.lock().await;
+        let session = open.await?;
+        let id = session.info.id.clone();
+        let key = (mode, user_id, id.clone());
+        Ok((id, self.opened(key, look, session, ended).await))
+    }
+
+    async fn opened(
         &self,
         key: ShellKey,
         look: Look,
@@ -437,25 +478,39 @@ impl Shown {
         }
     }
 
-    /// A page that fell behind starts again with what is shown now.
-    fn catch_up(&mut self, p: u64) {
+    /// What was shown lately, for a page that starts again.
+    fn afresh(&mut self) -> Message {
         let mut recent = b"\x1bc".to_vec();
         recent.extend(self.recent.all());
+        Message::Binary(Bytes::from(recent))
+    }
+
+    /// A page that fell behind starts again with what is shown now.
+    fn catch_up(&mut self, p: u64) {
+        let recent = self.afresh();
         self.tell_size();
         if let Some(page) = self.pages.iter().find(|page| page.p == p) {
-            if page
-                .out
-                .try_send(Message::Binary(Bytes::from(recent)))
-                .is_err()
-            {
+            if page.out.try_send(recent).is_err() {
                 page.behind.store(true, Ordering::Release);
             }
         }
     }
 
-    fn tell_all(&self, value: &Value) {
-        for page in &self.pages {
-            page.say(value);
+    /// The last word: every page gets it, one on a slow line in its time and
+    /// after the output it missed.
+    fn farewell(&mut self, value: &Value) {
+        let last = Message::Text(value.to_string().into());
+        for page in std::mem::take(&mut self.pages) {
+            let missed = page.behind.load(Ordering::Acquire);
+            let missed = missed.then(|| self.afresh());
+            let left = missed.into_iter().chain([last.clone()]);
+            tokio::spawn(tokio::time::timeout(LAST_WORDS, async move {
+                for message in left {
+                    if page.out.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            }));
         }
     }
 }
@@ -534,7 +589,7 @@ async fn run(
                     Vec::new()
                 }
                 Some(Frame::Detached) => {
-                    shown.tell_all(&json!({"type": "detached"}));
+                    shown.farewell(&json!({"type": "detached"}));
                     break;
                 }
                 frame => {
@@ -542,7 +597,7 @@ async fn run(
                         Some(Frame::Exit(code)) => Some(code),
                         _ => None,
                     };
-                    shown.tell_all(&json!({"type": "exit", "code": code}));
+                    shown.farewell(&json!({"type": "exit", "code": code}));
                     ended();
                     break;
                 }
@@ -767,6 +822,66 @@ mod tests {
             assert!(matches!(frame, Ok(Ok(Some(Frame::Data(_))))));
         }
         typing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_page_that_hears_of_a_new_shell_early_shows_it_too() {
+        let shells = Shells::default();
+        let (session, _helper) = shell();
+        let (mode, user_id, id) = key();
+        // The helper lists the shell already while it is still on its way here.
+        let open = async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Ok(session)
+        };
+        let early = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            shells.join(key(), look(90, 30), never(), || {}).await
+        };
+        let started = shells.open(mode, user_id, look(80, 24), open, || {});
+        let (one, two) = tokio::join!(started, early);
+        let (found, mut one) = one.unwrap();
+        assert_eq!(found, id);
+        assert_eq!(word(&mut one).await["created"], true);
+        assert_eq!(word(&mut two.unwrap()).await["created"], false);
+        assert!(shells.starting.lock().unwrap().len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_ends_after_much_output_says_so_on_a_slow_page() {
+        for lines in [WAITING - 2, WAITING + 40] {
+            let shells = Shells::default();
+            let (session, mut helper) = shell();
+            let mut one = shells.opened(key(), look(80, 24), session, || {}).await;
+            let mut two = shells
+                .join(key(), look(80, 24), never(), || {})
+                .await
+                .unwrap();
+            // Nobody reads yet.
+            for line in 0..lines {
+                let text = format!("line {line}\r\n").into_bytes();
+                write_frame(&mut helper, &Frame::Data(text)).await.unwrap();
+            }
+            write_frame(&mut helper, &Frame::Exit(3)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            for viewer in [&mut one, &mut two] {
+                let mut shown = Vec::new();
+                let mut last = Value::Null;
+                while let Some(message) = viewer.next().await {
+                    match message {
+                        Message::Binary(bytes) => shown.extend_from_slice(&bytes),
+                        Message::Text(text) => last = serde_json::from_str(text.as_str()).unwrap(),
+                        _ => {}
+                    }
+                }
+                assert_eq!(last, json!({"type": "exit", "code": 3}));
+                let shown = String::from_utf8(shown).unwrap();
+                assert!(
+                    shown.ends_with(&format!("line {}\r\n", lines - 1)),
+                    "{lines}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

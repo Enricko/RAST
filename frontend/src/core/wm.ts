@@ -1723,11 +1723,22 @@ export class WindowManager {
       record.el.classList.add("is-resizing");
       held = divider ? divider.map((member) => member.id) : [record.id];
       record.cancelMove = () => {
+        const [others, windows] = [divider?.filter((member) => member.id !== record.id) ?? [], held];
         active = null;
         origin = null;
         divider = null;
+        held = [];
         record.el.classList.remove("is-resizing");
         record.cancelMove = null;
+        // The windows beside it go back too, and are free again for everybody.
+        for (const { id, rect } of others) {
+          const member = this.records.get(id);
+          if (!member?.snap) continue;
+          member.snap.rect = rect;
+          this.placeSnapped(member);
+          this.options.onFrame?.(id, { slot: rect });
+        }
+        for (const id of windows) this.options.onRelease?.(id);
       };
       for (const id of held) this.options.onGrab?.(id);
       event.preventDefault();
@@ -1751,7 +1762,8 @@ export class WindowManager {
         }
         for (const next of members) {
           const member = this.records.get(next.id);
-          if (!member?.snap) continue;
+          // (One that somebody else moves right now is theirs.)
+          if (!member?.snap || member.heldElsewhere) continue;
           member.snap.rect = next.rect;
           this.placeSnapped(member);
           this.options.onFrame?.(member.id, { slot: next.rect });

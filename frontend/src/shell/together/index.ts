@@ -49,6 +49,9 @@ export interface TogetherHost {
   live(on: boolean): void;
 }
 
+/** What an app says about a text it keeps itself: it is on this page, was saved, read anew, given up, goes on under another name, or is gone from here. */
+export type SharedTextNews = "shared" | "settled" | "fresh" | "dropped" | "moved" | "ended";
+
 export interface Together {
   /** Another page of the account is open. */
   meet(): void;
@@ -72,8 +75,7 @@ export interface Together {
   typed(key: string, field: string, before: string): void;
   entered(key: string, field: string | null): void;
   composed(key: string, field: string): void;
-  /** A text an app keeps itself is on this page, was saved, read anew, is given up, or is gone from here. */
-  text(what: "shared" | "settled" | "fresh" | "dropped" | "ended", key: string, field: string): void;
+  text(what: SharedTextNews, key: string, field: string): void;
   shares(key: string, field: string): boolean;
   /** The server has all that was typed in an app's text, or a moment passed. */
   sent(key: string, field: string): Promise<void>;
@@ -325,10 +327,13 @@ export function startTogether(host: TogetherHost): Together {
         pointers.kick();
         return;
       case "typed":
-        texts.taken(word.k, word.v);
+        texts.taken(word.k, word.n, word.v);
         return;
       case "whole":
-        texts.whole(word.k, word.v, word.text ?? "", word.of, word.saved);
+        texts.whole(word.k, word.n, word.v, word.text ?? "", word.of, word.saved, word.has);
+        return;
+      case "forget":
+        texts.forgotten(word.k, word.p === you);
         return;
     }
   }
@@ -675,7 +680,9 @@ export function startTogether(host: TogetherHost): Together {
     },
     composed: (key, field) => texts.composed(key, field),
     text(what, key, field) {
-      if (line.connected || what === "ended" || what === "fresh") texts[what](key, field);
+      if (line.connected || what === "fresh") texts[what](key, field);
+      // (Given up while the line is away: the others go on with it.)
+      else if (what === "dropped" || what === "moved" || what === "ended") texts.ended(key, field);
     },
     shares: (key, field) => line.connected && texts.shares(key, field),
     sent: (key, field) =>
