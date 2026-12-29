@@ -574,9 +574,10 @@ async fn bridge(
 }
 
 /// The browser session behind a shell is still signed in.
-async fn session_valid(state: &AppState, user: &AuthUser) -> bool {
+pub(crate) async fn session_valid(state: &AppState, user: &AuthUser) -> bool {
     let found: Result<Option<i64>, _> = sqlx::query_scalar(
-        "SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?",
+        "SELECT 1 FROM sessions JOIN users ON users.id = sessions.user_id
+         WHERE sessions.id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ? AND active",
     )
     .bind(&user.session_id)
     .bind(user.id)

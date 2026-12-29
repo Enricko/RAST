@@ -1,0 +1,389 @@
+//! `GET /api/desktop/live`: the connection between the pages an account has
+//! open at the same time (see [`crate::together`] for what they share).
+//!
+//! A page connects once it hears that another page of the account is open
+//! (`pages` in the event stream's `hello`, then `desktop.pages` events), and
+//! leaves when it is alone again. Messages are JSON objects named by `t`.
+//!
+//! The page starts with `start {csrf, page, version, name, device, color,
+//! visible}` and gets `hello {you, people, v, held, session?}`: `session` when
+//! the page's `version` is not the newest. From then on:
+//!
+//! | The page says | The others hear |
+//! | --- | --- |
+//! | `at {at}`, `off` | the same with `p`, the page's number: where it points |
+//! | `grab {w}`, `move {w, r\|s}`, `drop {w}` | the same with `p`: a window on its way (`held {w, p}` when somebody else has it) |
+//! | `set {id, changes}` | `set {p, b, v, changes}`; the page gets `ok {id, b, v}`, or `no {id, error, v, session}` |
+//! | `text {k, b, at, del, ins, start?}` | `text {p, k, v, at, del, ins, start?}`; the page gets `typed {k, v}`, or `whole {k, v, text}` when it has to put its words into that first |
+//! | `whole {k}` | nothing; the page gets `whole {k, v, text}` (`v` null: no such text) |
+//! | `in {k}` | `in {p, k}`: the field it types in |
+//! | `me {name?, visible?, focus?, follow?}` | `who {who}` |
+//! | `say {text}` | `say {p, text}` |
+//! | `all` | nothing; the page gets `all {v, session}` |
+//! | `hi` | nothing: the answer to the server's `hi` |
+//!
+//! `gone {p}` says that a page left. `b` is the version a change came after:
+//! a page that is at another one missed something and asks for `all`.
+
+use std::time::{Duration, Instant};
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::HeaderMap,
+    response::Response,
+    routing::get,
+    Router,
+};
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::{
+    api::{desktop_requests::page_id, host_terminal::session_valid, terminal::same_origin},
+    auth::{csrf, AuthUser},
+    error::{AppError, AppResult},
+    state::AppState,
+    together::{
+        changes::SessionChanges, text::Splice, Arrival, Frame, Pointer, Seat, Update, PAGES_EVENT,
+    },
+};
+
+/// How long a connection may take to say who it is.
+const START_LIMIT: Duration = Duration::from_secs(10);
+/// How often the sign-in behind a connection is checked, as the event
+/// stream's is. (At once when the account or its sessions change.)
+const SESSION_CHECK: Duration = Duration::from_secs(20);
+/// How often the server says `hi`, so that nothing on the way takes the
+/// connection for idle; a page silent for longer than [`SILENCE`] is gone.
+const HI_EVERY: Duration = Duration::from_secs(25);
+const SILENCE: Duration = Duration::from_secs(80);
+/// How long one message may take to go out.
+const SEND_LIMIT: Duration = Duration::from_secs(20);
+/// The largest message: a long text a page starts to share.
+const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+/// Messages taken from one page in a second; more wait.
+const MAX_A_SECOND: u32 = 400;
+/// A name of a person, a device, a window, a text; a few words said.
+const MAX_LABEL: usize = 40;
+const MAX_WINDOW: usize = 64;
+const MAX_TEXT_KEY: usize = 1200;
+const MAX_WORDS: usize = 280;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/desktop/live", get(connect))
+}
+
+/// Tell the account's pages that several are open: those not connected yet
+/// connect.
+pub fn announce_pages(state: &AppState, user_id: i64) {
+    let open = state.desk.open_pages(user_id);
+    if open > 1 && open > state.together.connected(user_id) {
+        state
+            .events
+            .publish_user(PAGES_EVENT, user_id, json!({ "open": open }));
+    }
+}
+
+/// GET /api/desktop/live — WebSocket upgrade.
+async fn connect(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> AppResult<Response> {
+    if !same_origin(&headers, &state.config) {
+        return Err(AppError::Forbidden(
+            "desktops connect only from the RAST page itself",
+        ));
+    }
+    Ok(upgrade
+        .max_message_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| run(socket, state, user)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "camelCase")]
+enum Word {
+    Start(Start),
+    At {
+        at: Pointer,
+    },
+    Off,
+    Grab {
+        w: String,
+    },
+    Move {
+        w: String,
+        #[serde(flatten)]
+        frame: Frame,
+    },
+    Drop {
+        w: String,
+    },
+    Set {
+        id: u32,
+        changes: Box<SessionChanges>,
+    },
+    Text {
+        k: String,
+        #[serde(default)]
+        b: Option<u64>,
+        #[serde(flatten)]
+        splice: Splice,
+        #[serde(default)]
+        start: Option<String>,
+    },
+    Whole {
+        k: String,
+    },
+    In {
+        #[serde(default)]
+        k: Option<String>,
+    },
+    Me(Update),
+    Say {
+        text: String,
+    },
+    All,
+    Hi,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Start {
+    csrf: String,
+    page: String,
+    #[serde(default)]
+    version: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    color: Option<u8>,
+    #[serde(default)]
+    visible: bool,
+}
+
+/// Something a person wrote that others see: one line, at most `max` long.
+fn label(text: &str, max: usize) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    line.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+async fn close(mut socket: WebSocket, why: &str) {
+    let _ = socket
+        .send(Message::Text(
+            json!({"t": "bye", "why": why}).to_string().into(),
+        ))
+        .await;
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
+    let first = tokio::time::timeout(START_LIMIT, socket.recv()).await;
+    let start = match first {
+        Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str(text.as_str()) {
+            Ok(Word::Start(start)) => start,
+            _ => return close(socket, "start").await,
+        },
+        _ => return close(socket, "start").await,
+    };
+    if !csrf::verify_token(&start.csrf, &state.secrets, &user.session_id) || !page_id(&start.page) {
+        return close(socket, "session").await;
+    }
+    let arrival = Arrival {
+        page: start.page,
+        session: user.session_id.clone(),
+        name: label(&start.name, MAX_LABEL),
+        device: label(&start.device, MAX_LABEL),
+        color: start.color,
+        visible: start.visible,
+    };
+    let Some(seat) = state.together.enter(user.id, arrival) else {
+        return close(socket, "full").await;
+    };
+    if let Err(error) = seat.hello(&state.db, start.version).await {
+        tracing::warn!(user = user.id, %error, "could not read the desktop session");
+        return close(socket, "session").await;
+    }
+    announce_pages(&state, user.id);
+
+    let (mut sink, mut stream) = socket.split();
+    let out = seat.out.clone();
+    let mut sending = tokio::spawn(async move {
+        while let Some(messages) = out.next().await {
+            for message in messages {
+                let sent =
+                    tokio::time::timeout(SEND_LIMIT, sink.send(Message::Text(message))).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    return;
+                }
+            }
+        }
+        let _ = tokio::time::timeout(SEND_LIMIT, sink.send(Message::Close(None))).await;
+    });
+
+    let mut stopping = state.events.shutdown_receiver();
+    let mut events = state.events.subscribe();
+    let mut session_check = tokio::time::interval(SESSION_CHECK);
+    session_check.tick().await;
+    let mut hi = tokio::time::interval(HI_EVERY);
+    hi.tick().await;
+    let mut heard = Instant::now();
+    let (mut second, mut taken) = (Instant::now(), 0u32);
+    loop {
+        tokio::select! {
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    heard = Instant::now();
+                    if second.elapsed() >= Duration::from_secs(1) {
+                        (second, taken) = (Instant::now(), 0);
+                    }
+                    taken += 1;
+                    if taken > MAX_A_SECOND {
+                        tokio::time::sleep(Duration::from_secs(1).saturating_sub(second.elapsed())).await;
+                    }
+                    match serde_json::from_str(text.as_str()) {
+                        Ok(word) => take(&state, &seat, word).await,
+                        // A newer page's word, or none: the rest goes on.
+                        Err(error) => tracing::debug!(user = user.id, %error, "not a word of the live desktop"),
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => heard = Instant::now(),
+            },
+            _ = &mut sending => break,
+            _ = hi.tick() => {
+                if heard.elapsed() > SILENCE {
+                    break;
+                }
+                seat.out.say(&json!({"t": "hi"}));
+            }
+            event = events.recv() => {
+                let about_sessions = match event {
+                    Ok(event) => {
+                        super::events::RECHECK_KINDS.contains(&event.kind.as_str())
+                            && event.scope.allows(user.id, user.is_admin())
+                    }
+                    Err(RecvError::Lagged(_)) => true,
+                    Err(RecvError::Closed) => break,
+                };
+                if about_sessions && !session_valid(&state, &user).await {
+                    break;
+                }
+            }
+            _ = session_check.tick() => {
+                if !session_valid(&state, &user).await {
+                    break;
+                }
+            }
+            _ = stopping.changed() => break,
+        }
+    }
+    // Out of the room first, so that nothing more is put in the outbox.
+    drop(seat);
+    if tokio::time::timeout(Duration::from_secs(2), &mut sending)
+        .await
+        .is_err()
+    {
+        sending.abort();
+    }
+}
+
+async fn take(state: &AppState, seat: &Seat, word: Word) {
+    let room = &seat.room;
+    let p = seat.p;
+    let window = |w: &str| !w.is_empty() && w.len() <= MAX_WINDOW;
+    let key = |k: &str| !k.is_empty() && k.len() <= MAX_TEXT_KEY;
+    match word {
+        Word::At { at } if at.is_valid() => room.point(p, &at),
+        Word::Off => room.stop_pointing(p),
+        Word::Grab { w } if window(&w) => room.grab(p, w),
+        Word::Move { w, frame } if window(&w) && frame.is_valid() => room.moving(p, &w, &frame),
+        Word::Drop { w } if window(&w) => room.let_go(p, &w),
+        Word::Set { id, changes } => seat.change(state, id, &changes).await,
+        Word::Text {
+            k,
+            b,
+            splice,
+            start,
+        } if key(&k) => room.edit(p, &k, b, splice, start.as_deref()),
+        Word::Whole { k } if key(&k) => room.read(p, &k),
+        Word::In { k } if k.as_deref().is_none_or(key) => room.typing(p, k.as_deref()),
+        Word::Me(mut update) => {
+            update.name = update.name.map(|name| label(&name, MAX_LABEL));
+            update.focus = update.focus.map(|w| w.filter(|w| window(w)));
+            room.update(p, update);
+        }
+        Word::Say { text } => {
+            let text = label(&text, MAX_WORDS);
+            if !text.is_empty() {
+                room.speak(p, &text);
+            }
+        }
+        Word::All => seat.all(&state.db).await,
+        // Said once, or not valid.
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_are_one_short_line() {
+        assert_eq!(label("  Rico \n of  Lufria ", 40), "Rico of Lufria");
+        assert_eq!(label("ab cd", 3), "ab");
+        assert_eq!(label("\u{1b}[31mred", 40), "[31mred");
+        assert_eq!(label("ééé", 2), "éé");
+    }
+
+    #[test]
+    fn words_are_read_as_pages_say_them() {
+        let read = |json: &str| serde_json::from_str::<Word>(json);
+        assert!(matches!(
+            read(r#"{"t":"at","at":{"w":"w-1","i":[1,2,300,200],"e":"div.app","o":[1,1,10,10],"d":true}}"#),
+            Ok(Word::At { at }) if at.is_valid() && at.d && !at.touch
+        ));
+        assert!(matches!(read(r#"{"t":"off"}"#), Ok(Word::Off)));
+        assert!(matches!(
+            read(r#"{"t":"move","w":"w-1","r":[1,2,3,4]}"#),
+            Ok(Word::Move { frame, .. }) if frame.r == Some([1.0, 2.0, 3.0, 4.0]) && frame.s.is_none()
+        ));
+        assert!(matches!(
+            read(r#"{"t":"text","k":"w-1/x","b":4,"at":2,"ins":"hi"}"#),
+            Ok(Word::Text { b: Some(4), splice, start: None, .. }) if splice.at == 2 && splice.del == 0
+        ));
+        assert!(matches!(
+            read(r#"{"t":"me","focus":null,"visible":false}"#),
+            Ok(Word::Me(update)) if update.focus == Some(None) && update.visible == Some(false)
+                && update.follow.is_none()
+        ));
+        assert!(matches!(
+            read(r#"{"t":"set","id":3,"changes":{"closed":["w-1"]}}"#),
+            Ok(Word::Set { id: 3, changes }) if changes.closed == ["w-1"]
+        ));
+        assert!(read(r#"{"t":"dance"}"#).is_err());
+        let far = Pointer {
+            i: [f64::INFINITY, 0.0, 1.0, 1.0],
+            ..Pointer::default()
+        };
+        assert!(!far.is_valid());
+    }
+}

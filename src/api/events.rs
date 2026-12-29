@@ -76,7 +76,7 @@ pub struct StreamQuery {
 
 /// Events after which the session is checked at once rather than at the
 /// next interval: the account, its rights or its sessions changed.
-const RECHECK_KINDS: &[&str] = &["session.changed", "user.changed", "access.changed"];
+pub(crate) const RECHECK_KINDS: &[&str] = &["session.changed", "user.changed", "access.changed"];
 
 /// GET /api/events
 pub async fn stream(
@@ -92,6 +92,9 @@ pub async fn stream(
         (None, Some(page)) => state.desk.connect(user.id, &page),
         _ => None,
     };
+    if page.is_some() {
+        super::together::announce_pages(&state, user.id);
+    }
     if window.is_none() {
         // The desktop shows the files in its folder for as long as it is open,
         // and does not ask for them again when RAST was started anew.
@@ -123,6 +126,9 @@ pub async fn stream(
                     "userId": user.id,
                     "admin": user.is_admin(),
                     "sessionId": user.session_id,
+                    // How many of its desktop pages are open, this one too:
+                    // more than one connect with each other.
+                    "pages": state.desk.open_pages(user.id),
                     "version": crate::VERSION,
                 })
                 .to_string(),

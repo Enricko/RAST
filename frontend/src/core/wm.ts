@@ -143,12 +143,27 @@ interface WindowRecord {
   resizeCallbacks: Set<() => void>;
   closeCallbacks: Set<() => void>;
   cleanup: Array<() => void>;
+  /** Somebody at another device drags or resizes it: it moves with them. */
+  heldElsewhere: boolean;
+  /** Ends the drag or resize that is going on here. */
+  cancelMove: (() => void) | null;
+}
+
+/** Where a window is while it is dragged or resized: its place, or its slot in a snap group. */
+export interface WindowFrame {
+  rect?: WindowRect;
+  slot?: SnapRect;
 }
 
 export interface WindowManagerOptions {
   /** Height reserved at the bottom (taskbar) when the host spans the viewport. */
   taskbarHeight?: number;
   onChange?: (windows: WindowInfo[]) => void;
+  /** Somebody here starts to drag or resize a window, and lets go of it. */
+  onGrab?: (id: string) => void;
+  onRelease?: (id: string) => void;
+  /** The window moved while it is held (at every step of the pointer). */
+  onFrame?: (id: string, frame: WindowFrame) => void;
 }
 
 const MOBILE_BREAKPOINT = 820;
@@ -251,12 +266,17 @@ export class WindowManager {
       onResize: (cb: () => void) => () => void;
       onDispose: (cb: () => void) => () => void;
     }) => void | Promise<void>,
-    options: { singleton?: boolean; placement?: WindowPlacement } = {},
+    options: {
+      singleton?: boolean;
+      placement?: WindowPlacement;
+      /** Opened on another device: it comes on top here too, and the focus stays where it is. */
+      background?: boolean;
+    } = {},
   ): WindowHandle {
     if (options.singleton) {
       const existing = this.findByApp(app.id);
       if (existing) {
-        this.reveal(existing.id);
+        if (!options.background) this.reveal(existing.id);
         return this.handle(existing);
       }
     }
@@ -316,6 +336,8 @@ export class WindowManager {
       resizeCallbacks: new Set(),
       closeCallbacks: new Set(),
       cleanup: [],
+      heldElsewhere: false,
+      cancelMove: null,
     };
     this.records.set(id, record);
     this.host.appendChild(el);
@@ -378,7 +400,7 @@ export class WindowManager {
       return () => record.closeCallbacks.delete(cb);
     };
 
-    if (record.minimized) {
+    if (record.minimized || options.background) {
       this.zCounter += 1;
       el.style.zIndex = String(this.zCounter);
     } else {
@@ -810,6 +832,45 @@ export class WindowManager {
     if (active instanceof HTMLIFrameElement && !record.el.contains(active)) record.el.focus({ preventScroll: true });
   }
 
+  /**
+   * Somebody at another device holds a window (`held`), or let go of it: it
+   * is theirs to move meanwhile, and a drag of it that began here ends.
+   */
+  holdElsewhere(id: string, held: boolean): void {
+    const record = this.records.get(id);
+    if (!record || record.heldElsewhere === held) return;
+    record.heldElsewhere = held;
+    record.el.classList.toggle("is-held", held);
+    if (held) record.cancelMove?.();
+  }
+
+  /**
+   * Show a window where somebody at another device has it while they move it.
+   * Their screen may be larger: it stays within reach here. (Where it ends
+   * comes with `arrange`.)
+   */
+  showFrame(id: string, frame: WindowFrame): void {
+    const record = this.records.get(id);
+    if (!record || this.isMobile || record.maximized || record.cancelMove) return;
+    if (frame.slot && record.snap) {
+      record.snap.rect = frame.slot;
+      this.placeSnapped(record);
+    } else if (frame.rect && !record.snap) {
+      this.setRect(record, this.reachable(frame.rect));
+    }
+  }
+
+  /** The window's element (null: closed). */
+  element(id: string): HTMLElement | null {
+    return this.records.get(id)?.el ?? null;
+  }
+
+  /** The window an element is in. */
+  windowOf(el: Element): string | null {
+    const id = el.closest<HTMLElement>(".window")?.dataset.windowId;
+    return id && this.records.has(id) ? id : null;
+  }
+
   /** A window is being dragged or resized. */
   isInteracting(): boolean {
     for (const record of this.records.values()) {
@@ -903,15 +964,22 @@ export class WindowManager {
       return;
     }
     // Keep windows reachable after a viewport resize.
-    const bounds = this.bounds();
     const rect = this.rectOf(record);
+    const next = this.reachable(rect);
+    if (next.x !== rect.x || next.y !== rect.y || next.w !== rect.w || next.h !== rect.h) this.setRect(record, next);
+  }
+
+  /** A window's place on this screen: as large as fits, its title bar within reach. */
+  private reachable(rect: WindowRect): WindowRect {
+    const bounds = this.bounds();
     const w = Math.min(rect.w, bounds.w - 16);
     const h = Math.min(rect.h, bounds.h - 16);
-    const x = Math.min(Math.max(rect.x, -w + 140), Math.max(8, bounds.w - w - 8));
-    const y = Math.min(Math.max(rect.y, 0), Math.max(8, bounds.h - h - 8));
-    if (x !== rect.x || y !== rect.y || w !== rect.w || h !== rect.h) {
-      this.setRect(record, { x, y, w, h });
-    }
+    return {
+      x: Math.min(Math.max(rect.x, -w + 140), Math.max(8, bounds.w - w - 8)),
+      y: Math.min(Math.max(rect.y, 0), Math.max(8, bounds.h - h - 8)),
+      w,
+      h,
+    };
   }
 
   private bounds(): { w: number; h: number } {
@@ -1486,7 +1554,7 @@ export class WindowManager {
     let originY = 0;
 
     const onPointerDown = (event: PointerEvent) => {
-      if (this.isMobile) return;
+      if (this.isMobile || record.heldElsewhere) return;
       if (onTitleControl(event.target)) return;
       if (event.button !== 0) return;
       dragging = true;
@@ -1533,6 +1601,14 @@ export class WindowManager {
       if (!moved && Math.abs(event.clientX - startX) + Math.abs(event.clientY - startY) < 4) return;
       if (!moved) {
         moved = true;
+        record.cancelMove = () => {
+          dragging = false;
+          moved = false;
+          this.hideSnapPreview();
+          record.el.classList.remove("is-dragging");
+          record.cancelMove = null;
+        };
+        this.options.onGrab?.(record.id);
         record.el.classList.add("is-dragging");
         this.closeAssist();
         this.hideFlyout(true);
@@ -1552,11 +1628,13 @@ export class WindowManager {
       const y = Math.min(Math.max(originY + (event.clientY - startY) / f, 0), maxY);
       record.el.style.left = `${Math.round(x)}px`;
       record.el.style.top = `${Math.round(y)}px`;
+      this.options.onFrame?.(record.id, { rect: this.rectOf(record) });
     };
 
     const onPointerUp = (event: PointerEvent) => {
       if (!dragging) return;
       dragging = false;
+      record.cancelMove = null;
       record.el.classList.remove("is-dragging");
       if (record.titlebar.hasPointerCapture(event.pointerId)) {
         record.titlebar.releasePointerCapture(event.pointerId);
@@ -1568,16 +1646,20 @@ export class WindowManager {
         this.emitChange();
       }
       this.hideSnapPreview();
+      if (moved) this.options.onRelease?.(record.id);
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (!dragging) return;
       if (event.key === "Escape") {
+        const held = moved;
         dragging = false;
         moved = false;
+        record.cancelMove = null;
         this.hideSnapPreview();
         record.el.classList.remove("is-dragging");
         this.emitChange();
+        if (held) this.options.onRelease?.(record.id);
       }
     };
 
@@ -1602,13 +1684,15 @@ export class WindowManager {
     let origin: WindowRect | null = null;
     /** Resizing a snap group member moves the line it shares with its neighbours. */
     let divider: { id: string; rect: SnapRect }[] | null = null;
+    /** The windows this resize moves. */
+    let held: string[] = [];
     const minW = app.minSize?.w ?? MIN_SIZE.w;
     const minH = app.minSize?.h ?? MIN_SIZE.h;
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement;
       if (!target.classList.contains("win-resize")) return;
-      if (this.isMobile || record.maximized || event.button !== 0) return;
+      if (this.isMobile || record.maximized || record.heldElsewhere || event.button !== 0) return;
       active = target.dataset.dir ?? null;
       if (!active) return;
       startX = event.clientX;
@@ -1628,6 +1712,15 @@ export class WindowManager {
       this.closeAssist();
       target.setPointerCapture(event.pointerId);
       record.el.classList.add("is-resizing");
+      held = divider ? divider.map((member) => member.id) : [record.id];
+      record.cancelMove = () => {
+        active = null;
+        origin = null;
+        divider = null;
+        record.el.classList.remove("is-resizing");
+        record.cancelMove = null;
+      };
+      for (const id of held) this.options.onGrab?.(id);
       event.preventDefault();
       event.stopPropagation();
     };
@@ -1652,6 +1745,7 @@ export class WindowManager {
           if (!member?.snap) continue;
           member.snap.rect = next.rect;
           this.placeSnapped(member);
+          this.options.onFrame?.(member.id, { slot: next.rect });
         }
         return;
       }
@@ -1667,6 +1761,7 @@ export class WindowManager {
         y = origin.y + (origin.h - h);
       }
       this.setRect(record, { x, y, w, h });
+      this.options.onFrame?.(record.id, { rect: this.rectOf(record) });
     };
     const finish = (event: PointerEvent) => {
       if (!active) return;
@@ -1674,6 +1769,7 @@ export class WindowManager {
       if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
       active = null;
       origin = null;
+      record.cancelMove = null;
       record.el.classList.remove("is-resizing");
       if (divider) {
         for (const member of divider) {
@@ -1684,6 +1780,8 @@ export class WindowManager {
       }
       record.resizeCallbacks.forEach((cb) => cb());
       this.emitChange();
+      for (const id of held) this.options.onRelease?.(id);
+      held = [];
     };
 
     record.el.addEventListener("pointerdown", onPointerDown);

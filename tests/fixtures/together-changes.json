@@ -1,0 +1,63 @@
+[
+  {
+    "name": "a window opened, one moved, one closed",
+    "session": { "version": 1, "focused": "w-b", "windows": [
+      { "key": "w-a", "appId": "files", "params": { "path": "/Documents" }, "rect": { "x": 40, "y": 30, "w": 900, "h": 600 }, "state": "normal", "minimized": false },
+      { "key": "w-b", "appId": "monitor", "rect": null, "state": "maximized", "minimized": false }
+    ] },
+    "changes": { "closed": ["w-b"], "order": ["w-c", "w-a"], "focused": "w-c", "windows": [
+      { "key": "w-a", "place": { "rect": { "x": 90, "y": 30, "w": 900, "h": 600 }, "state": "normal", "minimized": false } },
+      { "key": "w-c", "appId": "logs", "place": { "rect": null, "state": "normal", "minimized": true }, "params": { "q": "x" } }
+    ] },
+    "merged": { "version": 1, "focused": "w-c", "windows": [
+      { "key": "w-c", "appId": "logs", "params": { "q": "x" }, "rect": null, "state": "normal", "minimized": true },
+      { "key": "w-a", "appId": "files", "params": { "path": "/Documents" }, "rect": { "x": 90, "y": 30, "w": 900, "h": 600 }, "state": "normal", "minimized": false }
+    ] }
+  },
+  {
+    "name": "what is inside a window, piece by piece",
+    "session": { "version": 1, "focused": null, "windows": [
+      { "key": "w-a", "appId": "files", "params": { "path": "/" }, "rect": null, "state": "normal", "minimized": false,
+        "view": { "scroll": [{ "path": "a", "x": 0, "y": 10, "ratio": 0.1, "width": 800 }, { "path": "b", "x": 0, "y": 20, "ratio": 0.2, "width": 800 }],
+                  "fields": [{ "field": "f", "value": "one" }] } }
+    ] },
+    "changes": { "windows": [
+      { "key": "w-a", "params": null,
+        "scroll": [{ "path": "a", "x": 0, "y": 0, "ratio": 0, "width": 800 }, { "path": "c", "x": 0, "y": 30, "ratio": 0.3, "width": 800 }],
+        "fields": [{ "field": "f", "value": null }, { "field": "g", "value": "two" }],
+        "dialogs": [{ "name": "new-folder", "params": { "folder": "/" } }] }
+    ] },
+    "merged": { "version": 1, "focused": null, "windows": [
+      { "key": "w-a", "appId": "files", "rect": null, "state": "normal", "minimized": false,
+        "view": { "scroll": [{ "path": "b", "x": 0, "y": 20, "ratio": 0.2, "width": 800 }, { "path": "c", "x": 0, "y": 30, "ratio": 0.3, "width": 800 }],
+                  "fields": [{ "field": "g", "value": "two" }] },
+        "dialogs": [{ "name": "new-folder", "params": { "folder": "/" } }] }
+    ] }
+  },
+  {
+    "name": "a window closed elsewhere stays closed, and a new one is on top",
+    "session": { "version": 1, "focused": null, "windows": [
+      { "key": "w-n", "appId": "files", "rect": null, "state": "normal", "minimized": false },
+      { "key": "w-a", "appId": "files", "rect": null, "state": "normal", "minimized": false }
+    ] },
+    "changes": { "order": ["w-b", "w-a"], "focused": "w-b", "windows": [
+      { "key": "w-b", "place": { "rect": null, "state": "maximized", "minimized": false } }
+    ] },
+    "merged": { "version": 1, "focused": null, "windows": [
+      { "key": "w-a", "appId": "files", "rect": null, "state": "normal", "minimized": false },
+      { "key": "w-n", "appId": "files", "rect": null, "state": "normal", "minimized": false }
+    ] }
+  },
+  {
+    "name": "snapped side by side, dialogs of the desktop, its size",
+    "session": { "version": 1, "focused": "w-a", "stage": { "w": 1280, "h": 700 }, "windows": [
+      { "key": "w-a", "appId": "files", "rect": { "x": 1, "y": 2, "w": 500, "h": 400 }, "state": "normal", "minimized": false }
+    ] },
+    "changes": { "stage": { "w": 1920, "h": 1022 }, "dialogs": [{ "name": "sign-out" }], "focused": null, "windows": [
+      { "key": "w-a", "place": { "rect": { "x": 1, "y": 2, "w": 500, "h": 400 }, "state": "snapped", "snap": { "x": 0, "y": 0, "w": 0.5, "h": 1, "group": "g-1" }, "minimized": false } }
+    ] },
+    "merged": { "version": 1, "focused": null, "stage": { "w": 1920, "h": 1022 }, "dialogs": [{ "name": "sign-out" }], "windows": [
+      { "key": "w-a", "appId": "files", "rect": { "x": 1, "y": 2, "w": 500, "h": 400 }, "state": "snapped", "snap": { "x": 0, "y": 0, "w": 0.5, "h": 1, "group": "g-1" }, "minimized": false }
+    ] }
+  }
+]

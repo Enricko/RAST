@@ -1,0 +1,16 @@
+[
+  { "name": "apart, the second further on", "text": "one two", "first": { "at": 0, "ins": "A" }, "second": { "at": 7, "ins": "B" }, "both": "Aone twoB" },
+  { "name": "apart, the second before", "text": "one two", "first": { "at": 7, "ins": "A" }, "second": { "at": 0, "del": 3, "ins": "B" }, "both": "B twoA" },
+  { "name": "typed at the same place", "text": "ab", "first": { "at": 1, "ins": "X" }, "second": { "at": 1, "ins": "Y" }, "both": "aXYb" },
+  { "name": "replaced the same words", "text": "abc", "first": { "at": 1, "del": 1, "ins": "X" }, "second": { "at": 1, "del": 1, "ins": "Y" }, "both": "aXYc" },
+  { "name": "deleted the same words", "text": "abc", "first": { "at": 1, "del": 1 }, "second": { "at": 1, "del": 1 }, "both": "ac" },
+  { "name": "the second typed before the words the first replaced", "text": "abcd", "first": { "at": 1, "del": 2, "ins": "X" }, "second": { "at": 1, "ins": "Y" }, "both": "aYXd" },
+  { "name": "the second typed after the words the first replaced", "text": "abcd", "first": { "at": 1, "del": 2, "ins": "X" }, "second": { "at": 3, "ins": "Y" }, "both": "aXYd" },
+  { "name": "the first typed before the words the second replaced", "text": "abcd", "first": { "at": 1, "ins": "X" }, "second": { "at": 1, "del": 2, "ins": "Y" }, "both": "aXYd" },
+  { "name": "the first typed inside the words the second replaced", "text": "abcd", "first": { "at": 2, "ins": "X" }, "second": { "at": 1, "del": 2, "ins": "Y" }, "both": "aYd" },
+  { "name": "the second typed inside the words the first replaced", "text": "abcd", "first": { "at": 1, "del": 2, "ins": "X" }, "second": { "at": 2, "ins": "Y" }, "both": "aXd" },
+  { "name": "overlapping, the first further left", "text": "abcdef", "first": { "at": 1, "del": 3, "ins": "X" }, "second": { "at": 2, "del": 3, "ins": "Y" }, "both": "aXYf" },
+  { "name": "overlapping, the second further left", "text": "abcdef", "first": { "at": 2, "del": 3, "ins": "X" }, "second": { "at": 1, "del": 3, "ins": "Y" }, "both": "aYXf" },
+  { "name": "the second replaced more, from the same place", "text": "abcdef", "first": { "at": 1, "del": 2, "ins": "X" }, "second": { "at": 1, "del": 4, "ins": "Y" }, "both": "aYf" },
+  { "name": "beyond the letters of one unit", "text": "😀 a", "first": { "at": 0, "del": 2, "ins": "😁" }, "second": { "at": 4, "ins": "é😀" }, "both": "😁 aé😀" }
+]

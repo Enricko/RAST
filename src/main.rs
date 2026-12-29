@@ -1275,6 +1275,7 @@ async fn serve(
         apps.abort();
     }
 
+    state.together.flush(&state.db).await;
     tracing::info!("shutting down; ending browser sessions");
     state.sessions.shutdown().await;
     tracing::info!("shutting down; ending hardware leases");

@@ -7,10 +7,13 @@
 // app's DOM is the same everywhere; only the screen differs). A scroll
 // position is kept in pixels for a window of the same width and as a share
 // of the way down for other widths. Only text the user typed is kept (not
-// what the app filled in), never password, one-time-code or card fields,
-// and nothing (typed or scrolled) in an element marked `data-sync="off"`,
-// such as the Terminal (its shell keeps what was typed and shown). Text in a field the user is typing
-// in on this page is never replaced by another page's.
+// what the app filled in) and only positions the user scrolled to (not a chat
+// that follows its last line by itself), never password, one-time-code or card
+// fields, and nothing (typed or scrolled) in an element marked
+// `data-sync="off"`, such as the Terminal (its shell keeps what was typed and
+// shown). Text in a field the user is typing in on this page is never replaced
+// by another page's; pages that are connected with each other share the text
+// while it is typed (`FieldTexts`, shell/together).
 
 export interface ScrollPosition {
   path: string;
@@ -44,6 +47,12 @@ const PENDING_MS = 10_000;
 const PENDING_POLL_MS = 200;
 /** A field typed in this recently here keeps its text over another page's. */
 const TYPING_MS = 4_000;
+/** A window used this recently here stays where it is scrolled to. */
+const USED_MS = 4_000;
+/** A scroll this soon after a click, a key or the wheel is the user's. */
+const GESTURE_MS = 1_200;
+/** And so is one that goes on from the user's (a page that glides on). */
+const GLIDE_MS = 300;
 
 const TEXT_TYPES = new Set(["text", "search", "email", "url", "tel", "number"]);
 /** Classes that tell state, not what an element is (ignored in names). */
@@ -51,7 +60,23 @@ const STATE_CLASS =
   /^(is-|has-)|^(active|selected|hidden|loading|open|focused|disabled|entering|closing|dragging|dirty|error|empty|busy)$/;
 const SECRET_AUTOCOMPLETE = /password|one-time-code|cc-/i;
 
-type TextField = HTMLInputElement | HTMLTextAreaElement;
+export type TextField = HTMLInputElement | HTMLTextAreaElement;
+
+/** Other pages that type in the same fields (shell/together). */
+export interface FieldTexts {
+  /** Somebody typed in the field `name` here; `before` is what stood in it. */
+  typed(name: string, before: string): void;
+  /** The field somebody works in here (null: none). */
+  entered(name: string | null): void;
+  /** The connected pages have the field's text from each other. */
+  shares(name: string): boolean;
+}
+
+/** Pieces of a view that changed on another page (see shell/together/changes.ts). */
+export interface ViewChanges {
+  scroll?: ScrollPosition[] | undefined;
+  fields?: Array<{ field: string; value: string | null }> | undefined;
+}
 
 function signature(el: Element): string {
   const stable = Array.from(el.classList).find((name) => !STATE_CLASS.test(name) && !/[>~\s]/.test(name));
@@ -197,56 +222,120 @@ export class ViewTracker {
   private pendingScroll = new Map<string, ScrollPosition>();
   private pendingFields = new Map<string, string>();
   private pendingLive = false;
+  /**
+   * Saved here and not shown: this page has no such area or field (another
+   * layout, another place in the app), or the user went on before it came.
+   * It stays as it is until another page says something else.
+   */
+  private readonly elsewhere = new Map<string, ScrollPosition>();
+  private readonly elsewhereFields = new Map<string, string>();
   private poll: number | undefined;
   private deadline = 0;
   private disposed = false;
   private readonly cleanup: Array<() => void> = [];
+  /** When the user last did something here, and scrolled each area. */
+  private usedAt = 0;
+  private gestureAt = 0;
+  private grabbed: EventTarget | null = null;
+  private readonly glideAt = new WeakMap<Element, number>();
+  /** What stood in a field before the last key. */
+  private readonly before = new WeakMap<Element, string>();
 
   constructor(
     private readonly root: HTMLElement,
-    private readonly onChange: () => void,
+    private readonly onChange: (what: "scroll" | "text") => void,
+    private readonly texts?: FieldTexts,
   ) {
-    const listen = (type: string, handler: (event: Event) => void, options: AddEventListenerOptions): void => {
+    const listen = (type: string, handler: (event: Event) => void, options: AddEventListenerOptions = { capture: true, passive: true }): void => {
       root.addEventListener(type, handler, options);
       this.cleanup.push(() => root.removeEventListener(type, handler, options));
     };
-    listen(
-      "scroll",
-      (event) => {
-        const target = event.target;
-        if (!(target instanceof Element) || !root.contains(target)) return;
-        if (target.closest('[data-sync="off"]')) return;
-        this.scrolled.add(target);
-        this.onChange();
-      },
-      { capture: true, passive: true },
-    );
+    listen("scroll", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element) || !root.contains(target)) return;
+      if (target.closest('[data-sync="off"]')) return;
+      const now = Date.now();
+      const users = now - this.gestureAt < GESTURE_MS || now - (this.glideAt.get(target) ?? 0) < GLIDE_MS || this.grabbed === target;
+      // What the app scrolls by itself, it scrolls on every page.
+      if (!users) return;
+      this.glideAt.set(target, now);
+      this.scrolled.add(target);
+      this.onChange("scroll");
+    });
+    const gesture = (event: Event): void => {
+      this.usedAt = this.gestureAt = Date.now();
+      this.grabbed = event.type === "pointerdown" ? event.target : null;
+    };
     // The user scrolls or clicks: do not jump to a saved position after that.
-    const userScrolls = (): void => this.pendingScroll.clear();
-    for (const type of ["wheel", "touchstart", "pointerdown"]) listen(type, userScrolls, { capture: true, passive: true });
-    listen(
-      "keydown",
-      (event) => {
-        const key = (event as KeyboardEvent).key;
-        if (/^(Page(Up|Down)|Arrow(Up|Down)|Home|End| )$/.test(key)) userScrolls();
-      },
-      { capture: true, passive: true },
-    );
-    listen(
-      "input",
-      (event) => {
-        if (!event.isTrusted || !syncableField(event.target)) return;
-        const field = event.target;
-        this.edited.add(field);
-        this.typedAt.set(field, Date.now());
-        if (this.pendingFields.size) {
-          const name = fieldName(field, root);
-          if (name) this.pendingFields.delete(name);
+    const userScrolls = (event: Event): void => {
+      gesture(event);
+      for (const [path, position] of this.pendingScroll) this.elsewhere.set(path, position);
+      this.pendingScroll.clear();
+    };
+    for (const type of ["wheel", "touchstart", "pointerdown"]) listen(type, userScrolls);
+    listen("touchmove", gesture);
+    listen("pointermove", () => (this.usedAt = Date.now()));
+    listen("keydown", (event) => {
+      if (/^(Page(Up|Down)|Arrow(Up|Down)|Home|End| )$/.test((event as KeyboardEvent).key)) userScrolls(event);
+      else gesture(event);
+    });
+    listen("beforeinput", (event) => {
+      if (event.isTrusted && syncableField(event.target)) this.before.set(event.target, event.target.value);
+    });
+    listen("input", (event) => {
+      if (!event.isTrusted || !syncableField(event.target)) return;
+      const field = event.target;
+      this.edited.add(field);
+      this.typedAt.set(field, Date.now());
+      const before = this.before.get(field) ?? "";
+      this.before.set(field, field.value);
+      if (this.pendingFields.size || this.elsewhereFields.size || this.texts) {
+        const name = fieldName(field, root);
+        if (name) {
+          this.pendingFields.delete(name);
+          this.elsewhereFields.delete(name);
+          this.texts?.typed(name, before);
         }
-        this.onChange();
-      },
-      { capture: true, passive: true },
-    );
+      }
+      this.onChange("text");
+    });
+    if (texts) {
+      listen("focusin", (event) => texts.entered(syncableField(event.target) ? fieldName(event.target, root) : null));
+      listen("focusout", () => texts.entered(null));
+    }
+  }
+
+  /** Somebody uses the window here right now. */
+  inUse(): boolean {
+    return Date.now() - this.usedAt < USED_MS;
+  }
+
+  /** What stands in a field (null: this page has no such field). */
+  read(name: string): string | null {
+    return this.disposed ? null : (findField(this.root, name)?.value ?? null);
+  }
+
+  /** The field `name` on this page. */
+  field(name: string): TextField | null {
+    return this.disposed ? null : findField(this.root, name);
+  }
+
+  /** Another page typed: `del` units at `at` of a field give way to `ins`. */
+  type(name: string, at: number, del: number, ins: string): void {
+    const field = this.field(name);
+    if (!field) return;
+    this.edited.add(field);
+    this.pendingFields.delete(name);
+    try {
+      // The cursor and the selection stay where they are in the text.
+      field.setRangeText(ins, at, at + del, "preserve");
+    } catch {
+      // A field without a cursor of its own (a number, an address).
+      field.value = field.value.slice(0, at) + ins + field.value.slice(at + del);
+    }
+    this.before.set(field, field.value);
+    // Let the app react as to typing (filter a list, enable Save).
+    field.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
   /** What is scrolled and typed in the window (undefined: nothing). */
@@ -260,6 +349,7 @@ export class ViewTracker {
       }
       const path = pathOf(el, this.root);
       if (path === null || path.length > MAX_NAME) continue;
+      this.elsewhere.delete(path);
       const x = Math.max(0, Math.round(el.scrollLeft));
       const y = Math.max(0, Math.round(el.scrollTop));
       const kept = this.kept.get(path);
@@ -278,7 +368,9 @@ export class ViewTracker {
         width: Math.round(el.clientWidth),
       });
     }
-    for (const [path, position] of this.pendingScroll) if (!scroll.has(path)) scroll.set(path, position);
+    for (const waiting of [this.pendingScroll, this.elsewhere]) {
+      for (const [path, position] of waiting) if (!scroll.has(path)) scroll.set(path, position);
+    }
 
     const fields = new Map<string, string>();
     for (const field of this.edited) {
@@ -289,7 +381,9 @@ export class ViewTracker {
       const name = fieldName(field, this.root);
       if (name && name.length <= MAX_NAME) fields.set(name, field.value);
     }
-    for (const [name, value] of this.pendingFields) if (!fields.has(name)) fields.set(name, value);
+    for (const waiting of [this.pendingFields, this.elsewhereFields]) {
+      for (const [name, value] of waiting) if (!fields.has(name)) fields.set(name, value);
+    }
 
     const byName = <T>(entries: Array<[string, T]>): Array<[string, T]> =>
       entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -307,6 +401,8 @@ export class ViewTracker {
   apply(value: WindowView | undefined, live: boolean): void {
     if (this.disposed) return;
     const view = readableView(value);
+    this.elsewhere.clear();
+    this.elsewhereFields.clear();
     this.pendingScroll = new Map(view.scroll.map((position) => [position.path, position]));
     if (live) {
       for (const el of this.scrolled) {
@@ -317,6 +413,46 @@ export class ViewTracker {
       }
     }
     this.pendingFields = new Map(view.fields.map((field) => [field.field, field.value]));
+    this.show(live);
+  }
+
+  /**
+   * Show what changed on another page, and leave the rest. `beside`:
+   * somebody is at that page now, so what this page's own user looks at stays
+   * where it is. Returns the fields that keep this page's words, because the
+   * user types in them.
+   */
+  follow(changes: ViewChanges, beside: boolean): Array<{ field: string; value: string | null }> {
+    if (this.disposed) return [];
+    const kept: Array<{ field: string; value: string | null }> = [];
+    if (!beside || !this.inUse()) {
+      for (const position of changes.scroll ?? []) {
+        const { path } = position;
+        this.elsewhere.delete(path);
+        if (position.x || position.y) {
+          this.pendingScroll.set(path, position);
+          continue;
+        }
+        this.pendingScroll.delete(path);
+        this.kept.delete(path);
+        const el = findByPath(this.root, path);
+        if (el && this.scrolled.has(el)) el.scrollTo({ top: 0, left: 0 });
+      }
+    }
+    for (const { field: name, value } of changes.fields ?? []) {
+      this.elsewhereFields.delete(name);
+      this.pendingFields.delete(name);
+      if (this.texts?.shares(name)) continue;
+      const field = findField(this.root, name);
+      if (field && this.typing(field)) kept.push({ field: name, value });
+      else if (value !== null) this.pendingFields.set(name, value);
+      else if (field) this.edited.delete(field);
+    }
+    this.show(true);
+    return kept;
+  }
+
+  private show(live: boolean): void {
     this.pendingLive = live;
     this.deadline = Date.now() + PENDING_MS;
     this.tryPending(false);
@@ -327,6 +463,10 @@ export class ViewTracker {
         if (expired || !this.hasPending()) this.stopPending();
       }, PENDING_POLL_MS);
     }
+  }
+
+  private typing(field: TextField): boolean {
+    return field === document.activeElement && Date.now() - (this.typedAt.get(field) ?? 0) < TYPING_MS;
   }
 
   dispose(): void {
@@ -345,6 +485,8 @@ export class ViewTracker {
   private stopPending(): void {
     if (this.poll !== undefined) window.clearInterval(this.poll);
     this.poll = undefined;
+    for (const [path, position] of this.pendingScroll) this.elsewhere.set(path, position);
+    for (const [name, value] of this.pendingFields) this.elsewhereFields.set(name, value);
     this.pendingScroll.clear();
     this.pendingFields.clear();
   }
@@ -374,14 +516,11 @@ export class ViewTracker {
       const field = findField(this.root, name);
       if (!field) continue;
       this.pendingFields.delete(name);
-      const typing =
-        this.pendingLive &&
-        field === document.activeElement &&
-        Date.now() - (this.typedAt.get(field) ?? 0) < TYPING_MS;
-      if (typing) continue; // the user here is typing in it: theirs is newer
+      if (this.pendingLive && this.typing(field)) continue; // the user here is typing in it: theirs is newer
       this.edited.add(field);
       if (field.value === value) continue;
       field.value = value;
+      this.before.set(field, value);
       // Let the app react as to typing (filter a list, enable Save).
       field.dispatchEvent(new Event("input", { bubbles: true }));
     }
