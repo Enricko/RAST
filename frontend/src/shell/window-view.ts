@@ -68,8 +68,12 @@ export interface FieldTexts {
   typed(name: string, before: string): void;
   /** The field somebody works in here (null: none). */
   entered(name: string | null): void;
+  /** A letter that was being composed stands. */
+  composed(name: string): void;
   /** The connected pages have the field's text from each other. */
   shares(name: string): boolean;
+  /** Other pages are there to hear it. */
+  live(): boolean;
 }
 
 /** Pieces of a view that changed on another page (see shell/together/changes.ts). */
@@ -240,6 +244,8 @@ export class ViewTracker {
   private readonly glideAt = new WeakMap<Element, number>();
   /** What stood in a field before the last key. */
   private readonly before = new WeakMap<Element, string>();
+  /** A letter is being composed in this field (Chinese, Japanese). */
+  private composed: EventTarget | null = null;
 
   constructor(
     private readonly root: HTMLElement,
@@ -289,7 +295,7 @@ export class ViewTracker {
       this.typedAt.set(field, Date.now());
       const before = this.before.get(field) ?? "";
       this.before.set(field, field.value);
-      if (this.pendingFields.size || this.elsewhereFields.size || this.texts) {
+      if (this.pendingFields.size || this.elsewhereFields.size || this.texts?.live()) {
         const name = fieldName(field, root);
         if (name) {
           this.pendingFields.delete(name);
@@ -301,13 +307,39 @@ export class ViewTracker {
     });
     if (texts) {
       listen("focusin", (event) => texts.entered(syncableField(event.target) ? fieldName(event.target, root) : null));
-      listen("focusout", () => texts.entered(null));
+      listen("focusout", () => {
+        this.composed = null;
+        texts.entered(null);
+      });
+      listen("compositionstart", (event) => (this.composed = event.target));
+      listen("compositionend", (event) => {
+        this.composed = null;
+        const name = syncableField(event.target) ? fieldName(event.target, root) : null;
+        // (Its last input event comes after this in some browsers.)
+        if (name) window.setTimeout(() => !this.disposed && texts.composed(name), 0);
+      });
     }
   }
 
-  /** Somebody uses the window here right now. */
-  inUse(): boolean {
-    return Date.now() - this.usedAt < USED_MS;
+  /** Somebody uses the window here right now, or did within `ms`. */
+  inUse(ms = USED_MS): boolean {
+    return Date.now() - this.usedAt < ms;
+  }
+
+  /** Somebody uses it where this page sees nothing of it (a frame in the window). */
+  used(): void {
+    this.usedAt = Date.now();
+  }
+
+  /** The user composes a letter in the field `name`. */
+  composing(name: string): boolean {
+    return this.composed !== null && this.composed === this.field(name);
+  }
+
+  /** The words in the field `name` were typed (here or by another page), not filled in by the app. */
+  typedIn(name: string): boolean {
+    const field = this.field(name);
+    return field !== null && this.edited.has(field);
   }
 
   /** What stands in a field (null: this page has no such field). */

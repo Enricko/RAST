@@ -860,6 +860,12 @@ export class WindowManager {
     }
   }
 
+  /** Where a window is right now, in the desktop's pixels. */
+  rect(id: string): WindowRect | null {
+    const record = this.records.get(id);
+    return record ? this.rectOf(record) : null;
+  }
+
   /** The window's element (null: closed). */
   element(id: string): HTMLElement | null {
     return this.records.get(id)?.el ?? null;

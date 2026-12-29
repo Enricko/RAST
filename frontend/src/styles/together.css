@@ -1,0 +1,370 @@
+/* ==========================================================================
+   Others on the same desktop (shell/together): their pointers, the field
+   each one types in, their circles in the taskbar and the panel behind them.
+   Eight colors, one per person, each with white text at 4.5:1 or better.
+   ========================================================================== */
+
+[data-color="0"],
+[data-held-by="0"] {
+  --who: #2563eb;
+}
+
+[data-color="1"],
+[data-held-by="1"] {
+  --who: #c2410c;
+}
+
+[data-color="2"],
+[data-held-by="2"] {
+  --who: #15803d;
+}
+
+[data-color="3"],
+[data-held-by="3"] {
+  --who: #7c3aed;
+}
+
+[data-color="4"],
+[data-held-by="4"] {
+  --who: #be185d;
+}
+
+[data-color="5"],
+[data-held-by="5"] {
+  --who: #0f766e;
+}
+
+[data-color="6"],
+[data-held-by="6"] {
+  --who: #a16207;
+}
+
+[data-color="7"],
+[data-held-by="7"] {
+  --who: #b91c1c;
+}
+
+/* ---------------------------------------------------------------- pointers */
+
+.together-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 650;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.together-layer[hidden],
+.together-pointer[hidden],
+.together-ring[hidden],
+.together-said[hidden],
+.together-follow[hidden] {
+  display: none;
+}
+
+.together-pointer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  will-change: transform;
+  transition: opacity 0.2s ease;
+}
+
+.together-pointer svg {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  overflow: visible;
+  fill: var(--who);
+  stroke: #fff;
+  stroke-width: 1.4px;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35));
+}
+
+.together-dot {
+  display: none;
+  position: absolute;
+  top: -13px;
+  left: -13px;
+  width: 26px;
+  height: 26px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--who) 55%, transparent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.together-pointer.is-touch svg {
+  display: none;
+}
+
+.together-pointer.is-touch .together-dot {
+  display: block;
+}
+
+.together-name,
+.together-said {
+  position: absolute;
+  left: 14px;
+  width: max-content;
+  color: #fff;
+  background: var(--who);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.together-name {
+  top: 17px;
+  max-width: 150px;
+  padding: 2px 8px;
+  overflow: hidden;
+  border-radius: 4px 9px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.together-said {
+  top: 41px;
+  max-width: 240px;
+  padding: 7px 11px;
+  border-radius: 4px 12px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* Near the right or the lower edge the name goes to the other side. */
+.together-pointer.is-left .together-name,
+.together-pointer.is-left .together-said {
+  right: 2px;
+  left: auto;
+  border-radius: 9px 4px 9px 9px;
+}
+
+.together-pointer.is-up .together-name {
+  top: -26px;
+}
+
+.together-pointer.is-up .together-said {
+  top: auto;
+  bottom: 30px;
+}
+
+/* Over something a window of this screen covers; or still for a while. */
+.together-pointer.is-behind,
+.together-pointer.is-still {
+  opacity: 0.45;
+}
+
+.together-press {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  border: 2px solid var(--who);
+  border-radius: 50%;
+  animation: together-press 0.45s ease-out forwards;
+}
+
+@keyframes together-press {
+  from {
+    opacity: 0.9;
+    transform: scale(0.2);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+.together-ring {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 6px;
+  box-shadow: 0 0 0 2px var(--who);
+}
+
+/* A window somebody else moves. */
+.window.is-held {
+  transition: none;
+  outline: 2px solid var(--who, var(--accent));
+  outline-offset: 0;
+}
+
+.window.is-held .win-titlebar {
+  cursor: default;
+}
+
+/* ------------------------------------------------------ circles and panel */
+
+.together-button {
+  display: flex;
+  width: auto;
+  min-width: 34px;
+  padding: 0 5px;
+}
+
+.together-button[hidden] {
+  display: none;
+}
+
+.together-circle {
+  display: inline-grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--who, var(--chrome-2));
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.together-button .together-circle {
+  box-shadow: 0 0 0 2px var(--taskbar-bg, var(--chrome));
+}
+
+.together-button .together-circle + .together-circle {
+  margin-left: -6px;
+}
+
+.together-circle.is-away {
+  opacity: 0.45;
+}
+
+.together-panel {
+  width: 320px;
+  gap: 12px;
+}
+
+.together-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.together-person {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.together-person .together-circle {
+  width: 30px;
+  height: 30px;
+  font-size: 12px;
+}
+
+.together-mine {
+  display: inline-grid;
+}
+
+.together-who {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.together-who > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.together-label {
+  font-weight: 600;
+}
+
+.together-rename {
+  width: 100%;
+}
+
+.together-say {
+  margin: 0;
+}
+
+.together-say .input {
+  width: 100%;
+}
+
+/* --------------------------------------------------------------- following */
+
+.together-follow {
+  position: absolute;
+  inset: 0;
+  z-index: 640;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  border: 3px solid var(--who);
+  pointer-events: none;
+}
+
+.together-follow-name,
+.together-follow-stop {
+  height: 26px;
+  padding: 0 10px;
+  color: #fff;
+  background: var(--who);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.together-follow-name {
+  border-radius: 0 0 0 9px;
+}
+
+.together-follow-stop {
+  border: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 0 0 9px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.together-follow-stop:hover {
+  text-decoration: underline;
+}
+
+.together-follow-stop:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -4px;
+}
+
+@container rast-stage (max-width: 600px) {
+  .together-button {
+    height: 44px;
+    min-width: 44px;
+    justify-content: center;
+  }
+
+  .together-button .together-circle:nth-child(n + 2) {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .together-pointer {
+    transition: none;
+  }
+
+  .together-press {
+    display: none;
+  }
+}

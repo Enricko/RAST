@@ -19,6 +19,8 @@
 //   craft-web-api) runs in same-document host mode (`data-host="page"` on
 //   its canvas): it takes documents from RAST and hands it what it saves, in
 //   place of the browser's file dialogs and downloads;
+// - pointers: while somebody else is on the same desktop, the page's pointer
+//   is told to RAST, which shows it to them;
 // - its page command API (`window.<app>.request`) answers RAST's requests,
 //   so other apps (RAST AI) can work in it (RAST opens the page with
 //   `?control`, which turns it on in the apps that wait for it).
@@ -686,6 +688,8 @@
       picked(message);
     } else if (message.kind === "fonts-list" || message.kind === "font-bytes") {
       fontAnswer(message);
+    } else if (message.kind === "pointers") {
+      pointers(message.on === true);
     } else if (!canvas) {
       // The rest is for an app that follows the contract.
     } else if (message.kind === "open") {
@@ -735,6 +739,41 @@
   };
   addEventListener("pointerdown", activity, { capture: true, passive: true });
   addEventListener("keydown", activity, { capture: true, passive: true });
+
+  // Somebody else is on the person's desktop (another device): RAST's page
+  // asks where the pointer is in here (`pointers`), to show it to them, and
+  // hears it at most 30 times a second (`pointer`).
+  let pointing = null;
+  let pointed = 0;
+  const point = (event) => {
+    if (!event.isTrusted) return;
+    const waiting = pointing !== null;
+    pointing = {
+      kind: "pointer",
+      x: event.clientX,
+      y: event.clientY,
+      w: innerWidth,
+      h: innerHeight,
+      d: (event.buttons & 1) === 1,
+      touch: event.pointerType === "touch",
+    };
+    if (waiting) return;
+    setTimeout(
+      () => {
+        const at = pointing;
+        pointing = null;
+        pointed = Date.now();
+        post(at);
+      },
+      Math.max(0, pointed + 33 - Date.now()),
+    );
+  };
+  const pointers = (on) => {
+    for (const type of ["pointermove", "pointerdown", "pointerup"]) {
+      if (on) addEventListener(type, point, { capture: true, passive: true });
+      else removeEventListener(type, point, { capture: true });
+    }
+  };
 
   if (!canvas) return;
   // Say at once that an app that follows the contract is starting (the

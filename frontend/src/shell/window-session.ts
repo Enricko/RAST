@@ -176,6 +176,8 @@ export interface SessionSaver {
   heard(before: number | null, version: number, changes: SessionChanges, origin?: string | null): void;
   /** The whole session. */
   whole(version: number | null, session: SavedSession | null): void;
+  /** The words of a field as the server has them, or will in a moment (undefined: none). */
+  saved(key: string, field: string): string | undefined;
   /** Words another page typed stand in this page's field: nothing to save back. */
   adopt(key: string, field: string, value: string): void;
   /** Save and show nothing more (before the desktop closes its windows). */
@@ -543,6 +545,10 @@ export function createSessionSaver(
       if (stopped || (next !== null && version !== null && next < version)) return;
       whole(next, session);
     },
+    saved: (key, field) =>
+      expected()
+        .windows.find((window) => window.key === key)
+        ?.view?.fields?.find((text) => text.field === field)?.value,
     adopt(key, field, value) {
       agreed = merged(agreed, { windows: [{ key, fields: [{ field, value }] }] });
     },
