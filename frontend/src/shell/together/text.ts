@@ -399,6 +399,11 @@ export class SharedText {
     return this.sent !== null;
   }
 
+  /** Nothing stands in it for all, as far as is known here. */
+  get empty(): boolean {
+    return this.server === "";
+  }
+
   /** Nothing typed here is on its way, or waits for it. */
   get still(): boolean {
     return this.sent === null && this.server === this.host.read();

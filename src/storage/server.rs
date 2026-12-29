@@ -294,8 +294,56 @@ pub fn entry(folder: &str, stat: FileStat) -> EntryDto {
     }
 }
 
-/// One server entry.
+/// One server entry. A link has the time of the file it leads to, since a
+/// save goes through it.
 pub async fn stat(user: &AuthUser, server: &str) -> AppResult<EntryDto> {
+    let entry = own_stat(user, server).await?;
+    let (mut modified_at, mut path, mut link) =
+        (entry.modified_at, server.to_string(), leads(&entry));
+    for _ in 0..MAX_LINKS {
+        let Some(next) = link.and_then(|link| led_to(&path, &link)) else {
+            break;
+        };
+        let Ok(there) = own_stat(user, &next).await else {
+            break;
+        };
+        (modified_at, path, link) = (there.modified_at, next, leads(&there));
+    }
+    Ok(EntryDto {
+        modified_at,
+        ..entry
+    })
+}
+
+/// How many links are followed one after the other.
+const MAX_LINKS: usize = 8;
+
+fn leads(entry: &EntryDto) -> Option<String> {
+    entry.server.as_ref().and_then(|meta| meta.link.clone())
+}
+
+/// Where the link at `path` leads (None: above the server's root).
+fn led_to(path: &str, link: &str) -> Option<String> {
+    let mut parts: Vec<&str> = if link.starts_with('/') {
+        Vec::new()
+    } else {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        folder.split('/').filter(|part| !part.is_empty()).collect()
+    };
+    for part in link.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// The entry at `server` itself, as the root helper says.
+async fn own_stat(user: &AuthUser, server: &str) -> AppResult<EntryDto> {
     let answer = ask(
         user,
         FileAction::Stat {
@@ -464,10 +512,15 @@ pub async fn check_upload(
     }
 }
 
+/// The entry `name` in `folder`.
+pub async fn at(user: &AuthUser, folder: &str, name: &str) -> AppResult<EntryDto> {
+    stat(user, &child(folder, name)?).await
+}
+
 /// Refuse when `folder`/`name` is no longer the file of the time `was` (see
 /// `ops::unchanged_since`).
 pub async fn unchanged_since(user: &AuthUser, folder: &str, name: &str, was: i64) -> AppResult<()> {
-    match stat(user, &child(folder, name)?).await {
+    match at(user, folder, name).await {
         Ok(entry) if entry.modified_at == was => Ok(()),
         Ok(_) => Err(AppError::Changed),
         Err(AppError::NotFound(_)) => Ok(()),
@@ -843,6 +896,20 @@ mod tests {
         assert!(involved(&["/server/etc/hosts".into()], Some("/Docs")));
         assert!(involved(&["/Docs/a".into()], Some("/server/tmp")));
         assert!(!involved(&["/Docs/a".into()], Some("/Music")));
+    }
+
+    #[test]
+    fn links_lead_where_they_say() {
+        let led = |path: &str, link: &str| led_to(path, link);
+        assert_eq!(led("/srv/plan", "/data/a").as_deref(), Some("/data/a"));
+        assert_eq!(led("/srv/plan", "real").as_deref(), Some("/srv/real"));
+        assert_eq!(
+            led("/srv/docs/plan", ".././/data/a").as_deref(),
+            Some("/srv/data/a")
+        );
+        assert_eq!(led("/plan", "data/a").as_deref(), Some("/data/a"));
+        assert_eq!(led("/srv/plan", "/").as_deref(), Some("/"));
+        assert_eq!(led("/srv/plan", "../../a"), None);
     }
 
     #[test]

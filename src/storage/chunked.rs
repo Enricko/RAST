@@ -713,6 +713,7 @@ async fn finalize_temp_file(temp: &Path, target: &Path) -> AppResult<()> {
     let file = tokio::fs::OpenOptions::new().write(true).open(temp).await?;
     file.sync_all().await?;
     drop(file);
+    let _turn = ops::replacing(target).await;
     match tokio::fs::rename(temp, target).await {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(EXDEV) => {

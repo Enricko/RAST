@@ -95,6 +95,8 @@ const ALONE_MS = 25_000;
 /** Places of a window on its way, told in a second. */
 const FRAME_MS = 33;
 const SAID_MS = 8_000;
+/** How often a page looks whether an app emptied a field that others have, too. */
+const LOOK_MS = 250;
 /** What was typed is at the server within this long, or the line is slow. */
 const SENT_MS = 1_500;
 
@@ -146,6 +148,7 @@ export function startTogether(host: TogetherHost): Together {
   /** Puts the first-time note away. */
   let putNoteAway: (() => void) | null = null;
   let aloneTimer: number | undefined;
+  let looking: number | undefined;
   let hiddenTimer: number | undefined;
   /** Another page was there when this one was last looked at. */
   let wanted = false;
@@ -253,6 +256,7 @@ export function startTogether(host: TogetherHost): Together {
       },
       composing: (key, field) => host.view(key)?.composing(field) ?? false,
       source: (key, field) => host.view(key)?.source(field) ?? null,
+      emptied: (key, field) => host.view(key)?.emptied(field) ?? false,
       *sources() {
         for (const { id } of wm.list()) {
           const key = host.keyOf(id);
@@ -417,6 +421,9 @@ export function startTogether(host: TogetherHost): Together {
     if (beside()) {
       hand.start();
       keyboard.start();
+      looking ??= window.setInterval(() => {
+        for (const [key] of texts.look()) host.view(key)?.changed();
+      }, LOOK_MS);
       tellFocus();
       tellField();
       if (!kept(MET)) {
@@ -432,6 +439,8 @@ export function startTogether(host: TogetherHost): Together {
     } else {
       hand.stop();
       keyboard.stop();
+      window.clearInterval(looking);
+      looking = undefined;
     }
     panel?.refresh();
   }
@@ -748,6 +757,7 @@ export function startTogether(host: TogetherHost): Together {
       pointers.dispose();
       texts.clear();
       for (const timer of [aloneTimer, hiddenTimer, frameTimer]) window.clearTimeout(timer);
+      window.clearInterval(looking);
       if (animation) window.cancelAnimationFrame(animation);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onOnline);

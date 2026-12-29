@@ -34,7 +34,7 @@ export async function until(so: () => boolean, ms = 8_000): Promise<boolean> {
 const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponent(`<script>
   const engine = ${engine};
   const say = (message, bytes) => parent.postMessage({ rastWeb: 1, ...message }, "*", bytes || []);
-  let documents = [], front = null, next = 1, handed = [];
+  let documents = [], front = null, next = 1, handed = [], slowly = 0, dialog = false;
   const lines = () => front.text.split("\\n");
   const told = () => say({ kind: "dirty", dirty: Boolean(front && front.dirty) });
   const list = () => documents.map((doc) => engine
@@ -42,6 +42,7 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
     : { doc: doc.id, name: doc.name, path: null, dirty: doc.dirty, active: doc === front });
   const save = () => {
     const bytes = new TextEncoder().encode(front.text).buffer;
+    front.name = front.name || "new.txt";
     say({ kind: "save", name: front.name, bytes }, [bytes]);
     front.dirty = false; // As they do: handed over is saved.
     told();
@@ -53,7 +54,8 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
   };
   const open = (name, bytes) => {
     const text = new TextDecoder().decode(bytes);
-    const same = documents.find((doc) => doc.name === name && doc.text === text);
+    // (PdfCraft opens the same one again.)
+    const same = engine && documents.find((doc) => doc.name === name && doc.text === text);
     const fresh = same || { id: next++, name, text, dirty: false, line: 0, off: 0, scroll: 0, scale: 1 };
     if (!same) documents.push(fresh);
     // (PdfCraft shows a second one behind the first.)
@@ -66,6 +68,7 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
     const doc = documents.find((doc) => doc.id === params.id);
     switch (command) {
       case "file.save": return save();
+      case "file.new": documents.push(front = { id: next++, name: null, text: "", dirty: false, line: 0, off: 0, scroll: 0, scale: 1 }); return told();
       case "file.open": return open(params.path, Uint8Array.from(atob(params.data), (c) => c.charCodeAt(0)));
       case "file.closeDocument": return close(doc);
       case "view.switchWindows": front = doc; return told();
@@ -82,11 +85,11 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
     ...(engine ? {
       "engine.commands": () => [],
       "engine.execute": ({ command, params }) => engineCommand(command, params || {}),
-      "ui.inspect": () => ({ documents: list(), scale: front ? front.scale : 1, canvasRect: [0, 0, 400, 300],
+      "ui.inspect": () => ({ documents: list(), focused: !dialog, scale: front ? front.scale : 1, canvasRect: [0, 0, 400, 300],
         caret: front && { y: 20 * front.line - front.scroll } }),
     } : {
       "ui.commands": () => [{ id: "file.save" }],
-      "ui.state": () => ({ documents: list(), active: front && { viewport: [0, 0, 400, 300],
+      "ui.state": () => ({ documents: list(), dialog: dialog ? "file.properties" : null, active: front && { viewport: [0, 0, 400, 300],
         pages_on_screen: [Math.floor(front.scroll / 500), Math.floor(front.scroll / 500) + 1]
           .map((page) => ({ page: page + 1, rect: [0, page * 500 - front.scroll, 400, page * 500 + 500 - front.scroll] })) } }),
       "ui.command": ({ id }) => {
@@ -97,7 +100,26 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
       },
     }),
   };
+  const answer = (data) => {
+    try {
+      const method = methods[data.method];
+      if (!method) throw new Error("unknown method " + data.method);
+      say({ kind: "reply", id: data.id, ok: true, result: method(data.params) ?? null });
+    } catch (error) {
+      say({ kind: "reply", id: data.id, ok: false, error: error.message });
+    }
+  };
   onmessage = ({ data }) => {
+    if (data.slowly !== undefined) { slowly = data.slowly; return; }
+    if (data.dialog !== undefined) { dialog = data.dialog; return; }
+    if (data.go !== undefined) {
+      // The person saves what they see (Ctrl+S), or not, and goes to another document.
+      say({ kind: "activity" });
+      if (data.saving) save();
+      if (data.closing && !front.dirty && documents.length > 1) close(front);
+      if (documents.length) front = documents[data.go % documents.length];
+      return told();
+    }
     if (data.type !== undefined) {
       // The person: words into a line, or a place to look at.
       if (data.at !== undefined) { front.line = data.at; front.off = 1; front.scroll = data.scroll; front.scale = data.scale || 1; return; }
@@ -114,15 +136,11 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
     if (data.kind === "open") {
       // WordCraft reads a handed document at its next drawing: when somebody does something in it.
       if (engine && front) handed.push(data);
+      else if (slowly) setTimeout(() => open(data.name, data.bytes), slowly);
       else open(data.name, data.bytes);
     } else if (data.kind === "request") {
-      try {
-        const method = methods[data.method];
-        if (!method) throw new Error("unknown method " + data.method);
-        say({ kind: "reply", id: data.id, ok: true, result: method(data.params) ?? null });
-      } catch (error) {
-        say({ kind: "reply", id: data.id, ok: false, error: error.message });
-      }
+      if (slowly && data.params?.command === "file.open") setTimeout(answer, slowly, data);
+      else answer(data);
     }
   };
   say({ kind: "hello", started: true, documents: true, commands: true });
@@ -131,7 +149,7 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
 
 export interface AppDocument {
   id: number;
-  name: string;
+  name: string | null;
   text: string;
   dirty: boolean;
   line: number;
@@ -145,6 +163,8 @@ export class Files {
   readonly buses = new Set<(kind: string, data: unknown) => void>();
   /** The next saves fail so. */
   broken: Error | null = null;
+  /** They arrive, and their answers do not. */
+  lost = false;
   /** Reading a file takes this long. */
   slow = 0;
   private clock = 1_000;
@@ -164,7 +184,9 @@ export class Files {
     const there = this.all.get(path);
     if (there && !options.overwrite) throw new ApiError(409, "conflict", "a file with that name already exists");
     if (there && options.was !== undefined && there.at !== options.was) throw new ApiError(409, "changed", "the file was changed since it was read");
-    return { path, modifiedAt: this.put(path, text) };
+    const modifiedAt = this.put(path, text);
+    if (this.lost) throw new ApiError(0, "network_error", "Upload connection failed");
+    return { path, modifiedAt };
   }
 }
 
@@ -174,6 +196,8 @@ export class Screen {
   readonly said: string[] = [];
   readonly states: { path?: string }[] = [];
   readonly writing: boolean[] = [];
+  /** Who is signed in here. */
+  user: { id: number } | null = { id: 1 };
   private place: (params: unknown) => void = () => undefined;
   private reopen: (params: unknown) => void = () => undefined;
   /** RAST AI's way into the window. */
@@ -215,7 +239,7 @@ export class Screen {
         setTitle: (next: string) => (this.title = next),
         notify: (item: { title: string }) => tell(`notify: ${item.title}`),
         desktop: { apps: () => [] },
-        store: { get: () => ({ user: null }) },
+        store: { get: () => ({ user: this.user }) },
         toast: { error: tell, warning: tell, success: tell, info: tell },
         api: {
           get: async (url: string, query: { path: string }) => {
@@ -250,6 +274,22 @@ export class Screen {
   /** Look at a place: the line with the caret, how far down, how large. */
   look(at: number, scroll: number, scale = 1): void {
     this.send({ type: "", at, scroll, scale });
+  }
+
+  /** They go to another of the app's documents (the first is 0), and save and close the one they leave when `saving` and `closing`. */
+  go(to: number, saving = false, closing = false): void {
+    this.send({ go: to, saving, closing });
+  }
+
+  /** The app takes `ms` to open a document from now on. */
+  opensIn(ms: number): void {
+    this.send({ slowly: ms });
+  }
+
+  /** One of the app's dialogs is open, or closed again. */
+  dialog(open: boolean): void {
+    this.root.querySelector("iframe")?.focus();
+    this.send({ dialog: open });
   }
 
   /** The person opens `path` in this window. */

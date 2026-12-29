@@ -1,6 +1,6 @@
 // One document of a web app (WordCraft, PdfCraft) open on two screens, in a
 // real browser: each follows what the other saves where its person is in it,
-// and what both write at once is all kept. (Virtual time: 180000 ms)
+// and what both write at once is all kept. (Virtual time: 900000 ms)
 import { ApiError } from "../../src/core/api";
 import { check, finish } from "./harness";
 import { pair, until, wait, wm } from "./web-app";
@@ -178,6 +178,175 @@ async function run(): Promise<void> {
       const after = (await one.request("rast.state", {})) as { saved?: string[]; path?: string };
       check("and that it is in a file of its own when somebody else was first", after.saved?.join() === "/letter (2).txt" && after.path === "/letter (2).txt" && files.all.get("/letter.txt")!.text === "theirs", JSON.stringify(after));
     }
+    await done();
+  }
+
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, other, done } = await pair(engine);
+    // The app needs long for a document, and its person goes on in the one they have.
+    other.opensIn(9_000);
+    one.type("from one, ");
+    await until(() => files.all.get("/letter.txt")!.text.includes("from one"));
+    await wait(3_000);
+    if (!engine) {
+      other.type("from the other, ", 5);
+      await until(() => files.all.size === 2, 12_000);
+      check(`${name}: words written while the app opens the newer one are kept beside`, Boolean(files.all.get("/letter (2).txt")?.text.includes("from the other")), [...files.all.keys()]);
+    } else {
+      check(`${name}: the newer one shows when the app has it`, await other.shows("from one", 12_000));
+    }
+    check(`${name}: and the first one's stay in the file`, files.all.get("/letter.txt")!.text.startsWith("from one, "), files.all.get("/letter.txt")!.text.slice(0, 40));
+    await done();
+  }
+
+  {
+    const { files, one, other, done } = await pair(false);
+    other.opensIn(9_000);
+    one.type("from one, ");
+    check("one that comes late still takes the place of the older one", await other.shows("from one", 30_000));
+    await wait(2_000);
+    const { documents } = await other.app();
+    check("which is closed", documents.length === 1 && files.all.size === 1, documents.map((doc) => doc.id));
+    await done();
+  }
+
+  {
+    const { files, one, done } = await pair(false);
+    files.put("/other.txt", "another document");
+    one.opensIn(9_000);
+    one.open("/other.txt");
+    await wait(7_000);
+    check("the window says what is in front while the app opens another file", one.title === "letter.txt — WordCraft" && (await one.app()).front.name === "letter.txt", one.title);
+    check("which comes to the front when it is there", (await one.shows("another document", 10_000)) && (await until(() => one.title === "other.txt — WordCraft")), one.title);
+    await done();
+  }
+
+  {
+    const { files, one, other, done } = await pair();
+    // The answers of saves do not come: the window finds its own save again.
+    files.lost = true;
+    one.type("first, ");
+    await until(() => files.all.get("/letter.txt")!.text.includes("first"));
+    one.type("second, ");
+    await wait(6_000);
+    files.lost = false;
+    check("a save whose answer was lost is no other's", await until(() => files.all.get("/letter.txt")!.text.startsWith("second, first, "), 60_000), files.all.get("/letter.txt")!.text.slice(0, 40));
+    await wait(1_500);
+    check("the window goes on in its file", files.all.size === 1 && one.title === "letter.txt — WordCraft" && !one.note(), [one.title, [...files.all.keys()].join()]);
+    check("and the other one follows", await other.shows("second, first, "));
+    await done();
+  }
+
+  {
+    const { files, one, other, done } = await pair();
+    // The connection is down, and somebody else signs in on this page.
+    files.broken = new ApiError(0, "network_error", "Upload connection failed");
+    one.type("mine alone, ");
+    await until(() => one.said.length > 0);
+    other.close();
+    one.user = null;
+    one.close();
+    files.broken = null;
+    one.user = { id: 2 };
+    await wait(60_000);
+    check("what waits is not saved into another account", files.all.get("/letter.txt")!.text.startsWith("line 1") && files.all.size === 1, files.all.get("/letter.txt")!.text.slice(0, 40));
+    one.user = { id: 1 };
+    check("it is once its person is back", await until(() => files.all.get("/letter.txt")!.text.startsWith("mine alone, "), 60_000));
+    check("who is told", one.said.at(-1) === "Saved letter.txt", one.said);
+    await done();
+  }
+
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, done } = await pair(engine);
+    files.put("/other.txt", "another document");
+    one.open("/other.txt");
+    await one.shows("another document");
+    await wait(1_000);
+    // Two documents, and the keyboard is quicker than the line.
+    one.type("in the other, ");
+    one.go(0, true);
+    await wait(100);
+    one.type("in the letter, ");
+    one.go(1, true);
+    await until(() => files.all.get("/letter.txt")!.text.startsWith("in the letter") && files.all.get("/other.txt")!.text.startsWith("in the other"));
+    check(`${name}: a save goes to the file of its document, also when another one is in front by then`, files.all.get("/letter.txt")!.text.startsWith("in the letter, line 1") && files.all.get("/other.txt")!.text === "in the other, another document" && files.all.size === 2, [...files.all].map(([path, file]) => `${path}: ${file.text.slice(0, 30)}`));
+    // Saved and closed in one go.
+    one.type("and closed, ");
+    one.go(0, true, true);
+    check(`${name}: also when it is closed right after`, await until(() => files.all.get("/other.txt")!.text.startsWith("and closed, in the other, "), 5_000), files.all.get("/other.txt")!.text.slice(0, 40));
+    check(`${name}: which asks nobody`, one.said.length === 0 && files.all.size === 2 && (await one.app()).documents.length === 1, one.said);
+    one.open("/other.txt");
+    await one.shows("and closed, ");
+    await wait(1_000);
+    // Left with changes: it is saved from behind the one they went to.
+    one.type("left so, ");
+    await wait(50);
+    one.go(0);
+    check(`${name}: a document that was left with changes is saved too`, await until(() => files.all.get("/other.txt")!.text.startsWith("left so, "), 10_000));
+    await wait(800);
+    const { front } = await one.app();
+    check(`${name}: behind the one they are in`, front.name === "letter.txt" && !front.dirty, front.name);
+    await done();
+  }
+
+  {
+    const { files, one, other, done } = await pair();
+    // RAST AI handed over a letter that is in no file yet, and its person opens the letter.
+    files.broken = new ApiError(0, "network_error", "Upload connection failed");
+    await one.request("rast.open", { name: "letter.txt", path: "/letter.txt", bytes: btoa("by RAST AI"), unsaved: true });
+    one.open("/letter.txt");
+    await wait(2_000);
+    check("a document that is in no file yet is not closed for the file's", (await one.app()).documents.some((doc) => doc.text === "by RAST AI") && (await one.app()).front.text === "by RAST AI");
+    files.broken = null;
+    check("it is saved", await until(() => files.all.get("/letter.txt")!.text === "by RAST AI", 60_000));
+    // The person goes on in it: it saves itself as before.
+    one.type("and me, ");
+    check("and saves itself from then on", await until(() => files.all.get("/letter.txt")!.text === "and me, by RAST AI"), files.all.get("/letter.txt")!.text.slice(0, 40));
+    check("also on the other screen", await other.shows("and me, by RAST AI"));
+    await done();
+  }
+
+  {
+    const { files, one, other, done } = await pair();
+    // A new document, whose first save fails while somebody else makes a file of that name.
+    await one.request("engine.execute", { command: "file.new" });
+    one.type("mine");
+    await wait(50);
+    files.broken = new ApiError(0, "network_error", "Upload connection failed");
+    await one.request("engine.execute", { command: "file.save" });
+    await until(() => one.said.length > 0);
+    files.put("/new.txt", "theirs");
+    files.broken = null;
+    check("a new document does not take the place of a file that came meanwhile", await until(() => files.all.get("/new (2).txt")?.text === "mine", 60_000) && files.all.get("/new.txt")!.text === "theirs", [...files.all.keys()]);
+    // One that is nowhere (its dialog was closed) leaves the others alone.
+    await wait(5_000);
+    await one.request("engine.execute", { command: "file.new" });
+    await wait(4_000);
+    one.go(9, true);
+    await wait(500);
+    one.go(0);
+    await wait(500);
+    const files0 = files.all.size;
+    check("one that is in no file is marked", one.title.startsWith("• "), one.title);
+    other.type("from the other, ");
+    check("and the letter behind it follows all the same", await one.shows("from the other"));
+    await wait(5_000);
+    check("without a version of its own", files.all.size === files0, [...files.all.keys()]);
+    await done();
+  }
+
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, other, done } = await pair(engine);
+    other.dialog(true);
+    one.type("written, ");
+    await until(() => files.all.get("/letter.txt")!.text.startsWith("written, "));
+    await wait(4_000);
+    check(`${name}: the document stays while a dialog of the app is open over it`, (await other.app()).front.text.startsWith("line 1"));
+    other.dialog(false);
+    check(`${name}: and is read again after it`, await other.shows("written, "));
     await done();
   }
 

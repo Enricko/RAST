@@ -973,13 +973,16 @@ pub struct UploadPlan {
     pub was: Option<i64>,
 }
 
-/// One such replacement at a time: of two saves that began from the same
-/// file only the first may take its place.
-static REPLACING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Files that uploads replace, one after the other: nothing comes between the
+/// look at a file and the new one in its place.
+static REPLACING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
 
-/// The turn to look at a file and replace it (see `UploadPlan::was`).
-pub async fn replacing() -> tokio::sync::MutexGuard<'static, ()> {
-    REPLACING.lock().await
+/// The turn to replace `target` (see `UploadPlan::was`).
+pub async fn replacing(target: &Path) -> tokio::sync::MutexGuard<'static, ()> {
+    let mut hash = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(target, &mut hash);
+    let turn = std::hash::Hasher::finish(&hash) as usize % REPLACING.len();
+    REPLACING[turn].lock().await
 }
 
 /// Refuse when `target` is no longer the file of the time `was`. One that is
@@ -993,10 +996,16 @@ pub async fn unchanged_since(target: &Path, was: i64) -> AppResult<()> {
     }
 }
 
-async fn replace_unchanged(temp: &Path, target: &Path, was: i64) -> AppResult<()> {
-    let _turn = replacing().await;
-    unchanged_since(target, was).await?;
-    Ok(tokio::fs::rename(temp, target).await?)
+/// Put an uploaded file in its place, with `was` only in the one of the file
+/// of that time. Its time is returned: somebody else may be next.
+async fn put_in_place(temp: &Path, target: &Path, was: Option<i64>) -> AppResult<i64> {
+    let modified = modified_ms(&tokio::fs::metadata(temp).await?);
+    let _turn = replacing(target).await;
+    if let Some(was) = was {
+        unchanged_since(target, was).await?;
+    }
+    tokio::fs::rename(temp, target).await?;
+    Ok(modified)
 }
 
 /// Validate an upload target and reserve the quota needed for it.
@@ -1102,26 +1111,27 @@ pub async fn commit_upload(
         return Err(error.into());
     }
     drop(file);
-    let moved = match was {
-        Some(was) => replace_unchanged(&temp_path, &target_path, was).await,
-        None => tokio::fs::rename(&temp_path, &target_path)
-            .await
-            .map_err(AppError::from),
-    };
-    if let Err(error) = moved {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        if reserved > 0 {
-            let _ = quota::rollback(pool, user.id, reserved).await;
+    let modified_at = match put_in_place(&temp_path, &target_path, was).await {
+        Ok(modified_at) => modified_at,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            if reserved > 0 {
+                let _ = quota::rollback(pool, user.id, reserved).await;
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
     if in_home {
         let used_delta = written as i64 - old_size;
         quota::commit(pool, user.id, reserved, used_delta).await?;
     }
     let writable = true;
     let _ = storage;
-    entry_for_path(&logical, &target_path, writable).await
+    let entry = entry_for_path(&logical, &target_path, writable).await?;
+    Ok(EntryDto {
+        modified_at,
+        ..entry
+    })
 }
 
 /// Abort an upload, removing the temporary file and releasing the reservation.

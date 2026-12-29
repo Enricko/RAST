@@ -594,14 +594,9 @@ pub async fn upload(
         content_length,
     )
     .await?;
+    // (Looked at once all of it is here: a browser that is still sending may
+    // see an early answer as a broken connection only.)
     plan.was = query.was;
-    if let Some(was) = query.was {
-        // Said before the bytes are sent; the last look is at the end.
-        if let Err(error) = ops::unchanged_since(&plan.target_path, was).await {
-            ops::abort_upload(&state.db, &user, plan).await;
-            return Err(error);
-        }
-    }
 
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
@@ -725,17 +720,19 @@ async fn upload_to_server(
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error);
     }
-    let _turn = match was {
-        Some(_) => Some(ops::replacing().await),
-        None => None,
-    };
+    let _turn = ops::replacing(&std::path::Path::new(folder).join(name)).await;
     if let Some(was) = was {
         if let Err(error) = server::unchanged_since(user, folder, name, was).await {
             let _ = tokio::fs::remove_file(&temp).await;
             return Err(error);
         }
     }
-    server::put(user, &temp, folder, name, overwrite).await
+    let mut entry = server::put(user, &temp, folder, name, overwrite).await?;
+    if was.is_some() {
+        // As the next save will be asked, also through a link.
+        entry.modified_at = server::at(user, folder, name).await?.modified_at;
+    }
+    Ok(entry)
 }
 
 // ---------------------------------------------------------------------------

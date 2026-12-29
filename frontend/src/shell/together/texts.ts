@@ -21,6 +21,8 @@ export interface TextFields {
   source(window: string, field: string): TextSource | null;
   /** The fields of such texts on this page. */
   sources(): Iterable<readonly [window: string, field: string]>;
+  /** The app emptied the field after its person did something here (it sent what stood in it). */
+  emptied?(window: string, field: string): boolean;
 }
 
 interface Shown {
@@ -106,6 +108,21 @@ export class SharedTexts {
       const now = this.texts.get(k);
       if (now) this.push(k, now);
     });
+  }
+
+  /**
+   * Fields the app emptied, as a chat does once the words are sent, are empty
+   * for all; the ones it emptied are returned. (What else an app writes into
+   * a field by itself it writes on every page.)
+   */
+  look(): Array<readonly [window: string, field: string]> {
+    if (!this.line.connected || !this.fields.emptied) return [];
+    const emptied = [...this.texts].filter(([k, { window, field, open, text }]) => {
+      if (open || this.soon.has(k) || text.empty || this.fields.source(window, field) || this.fields.composing(window, field)) return false;
+      return this.fields.emptied?.(window, field) === true;
+    });
+    for (const [k, shown] of emptied) this.push(k, shown);
+    return emptied.map(([, { window, field }]) => [window, field] as const);
   }
 
   // ------------------------------------------------ texts an app keeps itself

@@ -16,20 +16,20 @@ test("a paragraph is looked for where the lines went", () => {
 
 /** WordCraft's answers: lines of 20 pixels, a caret, and what is asked. */
 function word(lines: string[], line: number, scroll: number) {
-  const doc = { lines, line, off: 2, scroll, scale: 1 };
+  const doc = { lines, line, off: 2, from: line, scroll, scale: 1 };
   const asked: string[] = [];
   const ask = async (method: string, params: Record<string, unknown>): Promise<unknown> => {
     const command = String(params.command ?? "");
-    const given = (params.params ?? {}) as { path?: number[]; focus?: { path: number[]; off: number }; value?: number };
+    const given = (params.params ?? {}) as { path?: number[]; anchor?: { path: number[] }; focus?: { path: number[]; off: number }; value?: number };
     asked.push(command || method);
     const spot = { off: doc.off, path: [doc.line], story: "body" };
     if (method === "ui.inspect") return { caret: { y: 20 * doc.line - doc.scroll }, scale: doc.scale, canvasRect: [0, 100, 400, 300] };
     if (method === "ui.wheel") return void (doc.scroll -= Number(params.dy));
-    if (command === "document.selection") return { anchor: spot, focus: spot };
+    if (command === "document.selection") return { anchor: { ...spot, path: [doc.from] }, focus: spot };
     if (command === "document.text") return { text: doc.lines.join("\n") };
     if (command === "document.paragraph") return { paragraph: { text: doc.lines[given.path?.[0] ?? 0] } };
     if (command === "view.zoom") return void (doc.scale = Number(given.value) / 100);
-    if (command === "select.range") [doc.line, doc.off] = [given.focus!.path[0]!, given.focus!.off];
+    if (command === "select.range") [doc.from, doc.line, doc.off] = [given.anchor!.path[0]!, given.focus!.path[0]!, given.focus!.off];
     return null;
   };
   return { doc, ask, asked };
@@ -41,13 +41,16 @@ test("the caret stays in its words, and they where they stood", async () => {
   doc.scale = 1.25;
   const place = await placeInWord(ask);
   // It is read again: at its top, in its own size, with two lines more above.
-  Object.assign(doc, { lines: ["one", "two", ...lines], line: 0, off: 0, scroll: 0, scale: 1 });
+  Object.assign(doc, { lines: ["one", "two", ...lines], line: 0, from: 0, off: 0, scroll: 0, scale: 1 });
   asked.length = 0;
-  await place.near();
-  assert.deepEqual(asked, ["view.zoom", "select.range"]);
+  const near = place.near();
+  // All of it is said at once, right behind the document.
+  assert.deepEqual(asked, ["view.zoom", "select.range", "document.text"]);
   assert.equal(doc.line, 30);
+  await near;
   await place.exact();
   assert.equal(doc.lines[doc.line], "line 30");
+  assert.equal(doc.from, doc.line);
   assert.equal(doc.off, 2);
   assert.equal(20 * doc.line - doc.scroll, 20 * 30 - 450);
   assert.equal(doc.scale, 1.25);
@@ -56,10 +59,40 @@ test("the caret stays in its words, and they where they stood", async () => {
 test("a paragraph that was rewritten keeps the caret's place", async () => {
   const { doc, ask } = word(["a", "b", "c"], 1, 0);
   const place = await placeInWord(ask);
-  Object.assign(doc, { lines: ["a", "other words", "c"], line: 0, off: 0 });
+  Object.assign(doc, { lines: ["a", "other words", "c"], line: 0, from: 0, off: 0 });
   await place.near();
   await place.exact();
   assert.equal(doc.line, 1);
+});
+
+test("what was selected is selected again only when it is still there", async () => {
+  const { doc, ask } = word(["a", "b", "c", "d"], 3, 0);
+  doc.from = 1;
+  const place = await placeInWord(ask);
+  Object.assign(doc, { lines: ["new", "a", "b", "c", "d"], line: 0, from: 0, off: 0 });
+  await place.near();
+  assert.deepEqual([doc.from, doc.line], [2, 4]);
+  // Somebody rewrote its beginning: a caret at its end, so that the next key replaces nothing.
+  Object.assign(doc, { lines: ["new", "a", "rewritten", "c", "d"], line: 0, from: 0, off: 0 });
+  await place.near();
+  assert.deepEqual([doc.from, doc.line], [4, 4]);
+  // And its end: a caret where that was.
+  Object.assign(doc, { lines: ["new", "a", "b", "c", "rewritten"], line: 0, from: 0, off: 0 });
+  await place.near();
+  assert.deepEqual([doc.from, doc.line], [3, 3]);
+});
+
+test("nothing moves once the person is at it again", async () => {
+  const { doc, ask, asked } = word(["a", "b", "c"], 2, 0);
+  let quiet = true;
+  const place = await placeInWord(ask, () => quiet);
+  Object.assign(doc, { lines: ["new", "a", "b", "c"], line: 0, from: 0, off: 0, scroll: 0 });
+  const near = place.near();
+  quiet = false;
+  asked.length = 0;
+  await near;
+  await place.exact();
+  assert.ok(!asked.includes("select.range") && !asked.includes("ui.wheel"), asked.join());
 });
 
 test("the page on the screen comes back to its height", async () => {

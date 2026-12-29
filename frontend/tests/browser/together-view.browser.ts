@@ -62,6 +62,20 @@ async function run(): Promise<void> {
   check("somebody else's words go in", search.value === "my tax 2026" && heard === search.value, search.value);
   check("with the selection where it was in the text", search.selectionStart === 6 && search.selectionEnd === 11, `${search.selectionStart} ${search.selectionEnd}`);
 
+  // The app sends the words, and empties the field.
+  search.value = "";
+  check("a field its app emptied by itself is not told as typed", !view.emptied("input|search|0"));
+  search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  check("one that is empty after somebody did something is", view.emptied("input|search|0"));
+  told.length = 0;
+  view.changed();
+  check("and it is kept so", told.join() === "save" && JSON.stringify(view.capture()?.fields) === '[{"field":"input|search|0","value":""}]', JSON.stringify(view.capture()));
+  const again = search.cloneNode() as HTMLInputElement;
+  search.replaceWith(again);
+  check("a field that was made anew is empty for another reason", again.value === "" && !view.emptied("input|search|0"));
+  again.replaceWith(search);
+  search.value = "my tax 2026";
+
   // A text its app keeps: shared by its name, saved by nobody else.
   told.length = 0;
   const theirs: unknown[] = [];

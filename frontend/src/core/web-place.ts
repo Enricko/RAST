@@ -6,11 +6,18 @@
 /** One request to the app's page command API. */
 export type AskApp = (method: string, params: Record<string, unknown>) => Promise<unknown>;
 
-/** A person's place, to bring them back to in the document as it was read again. */
+/**
+ * A person's place, to bring them back to in the document as it was read
+ * again. It is given with `quiet`, which says whether they have left the
+ * page alone since: when they have not, nothing moves under their hands.
+ */
 export interface AppPlace {
-  /** Said right behind the document, so that already its first picture shows about the place. */
+  /**
+   * Said right behind the document, so that already its first picture shows
+   * about the place; then the caret goes into the words it was in.
+   */
   near(): Promise<unknown>;
-  /** Exactly there, once the document is open. */
+  /** What was on the screen is there again, once the document is the one shown. */
   exact(): Promise<void>;
 }
 
@@ -56,7 +63,7 @@ export function candidates(index: number, change: { from: number; by: number }):
 }
 
 /** A person's place in WordCraft. */
-export async function placeInWord(ask: AskApp): Promise<AppPlace> {
+export async function placeInWord(ask: AskApp, quiet: () => boolean = () => true): Promise<AppPlace> {
   const run = (command: string, params: Record<string, unknown> = {}): Promise<unknown> => ask("engine.execute", { command, params });
   const lines = async (): Promise<string[]> => String(record(await run("document.text")).text ?? "").split("\n");
   const paragraph = (path: number[]): Promise<string | null> =>
@@ -80,25 +87,31 @@ export async function placeInWord(ask: AskApp): Promise<AppPlace> {
   const words = await Promise.all(ends.map((spot) => (spot?.story === "body" ? paragraph(spot.path) : null)));
 
   const [anchor, focus] = ends;
-  const near = async (): Promise<unknown> =>
-    Promise.all([
-      Math.abs(scale - 1) > 0.001 ? run("view.zoom", { value: Math.round(scale * 100) }) : null,
-      anchor && focus ? run("select.range", { anchor, focus }) : null,
-    ]);
+  /** Where the words of `spot` are now (null: they are others now). */
+  const found = async (spot: Spot, text: string | null, change: { from: number; by: number }): Promise<Spot | null> => {
+    const [first = 0, ...rest] = spot.path;
+    const paths = candidates(first, change).map((index) => [index, ...rest]);
+    const texts = await Promise.all(paths.map(paragraph));
+    const path = text === null ? undefined : paths.find((_, index) => texts[index] === text);
+    return path ? { ...spot, path } : null;
+  };
+  let moving: Promise<unknown> = Promise.resolve();
+  const near = (): Promise<unknown> => {
+    moving = (async () => {
+      if (Math.abs(scale - 1) > 0.001) void run("view.zoom", { value: Math.round(scale * 100) }).catch(() => undefined);
+      if (!anchor || !focus) return;
+      // A caret alone: what is selected at the old place may be other words now, which the next key would replace.
+      void run("select.range", { anchor: focus, focus }).catch(() => undefined);
+      // The paragraph it was in may stand further down or up now.
+      const change = moved(before, await lines());
+      const [from, to] = await Promise.all([found(anchor, words[0] ?? null, change), found(focus, words[1] ?? null, change)]);
+      const [is, was] = [JSON.stringify([from ?? to, to]), JSON.stringify([focus, focus])];
+      if (to && is !== was && quiet()) await run("select.range", { anchor: from ?? to, focus: to });
+    })();
+    return moving;
+  };
   const exact = async (): Promise<void> => {
-    if (!anchor || !focus) return;
-    // The paragraph the caret was in may stand further down or up now.
-    const change = moved(before, await lines());
-    const now = async (spot: Spot, text: string | null): Promise<Spot> => {
-      const [first = 0, ...rest] = spot.path;
-      for (const index of candidates(first, change)) {
-        const path = [index, ...rest];
-        if (text !== null && (await paragraph(path)) === text) return { ...spot, path };
-      }
-      return spot;
-    };
-    const there = [await now(anchor, words[0] ?? null), await now(focus, words[1] ?? null)];
-    if (JSON.stringify(there) !== JSON.stringify(ends)) await run("select.range", { anchor: there[0], focus: there[1] });
+    await moving.catch(() => undefined);
     if (caret === null) return;
     // What was on the screen is there again, as far from the caret as before.
     let last: number | null = null;
@@ -109,7 +122,7 @@ export async function placeInWord(ask: AskApp): Promise<AppPlace> {
       if (y === last) break;
       last = y;
     }
-    if (last !== null && Math.abs(caret - last) > NEAR) await wheel(ask, middle, caret - last);
+    if (last !== null && Math.abs(caret - last) > NEAR && quiet()) await wheel(ask, middle, caret - last);
   };
   return { near, exact };
 }
@@ -134,13 +147,13 @@ function pageOn(state: unknown, page?: number): PageSpot | null {
 }
 
 /** A person's place in PdfCraft. */
-export async function placeInPdf(ask: AskApp): Promise<AppPlace> {
+export async function placeInPdf(ask: AskApp, quiet: () => boolean = () => true): Promise<AppPlace> {
   const at = pageOn(await ask("ui.state", {}));
   const exact = async (): Promise<void> => {
     if (!at) return;
     for (let look = 0; look < LOOKS; look += 1) {
       const now = pageOn(await ask("ui.state", {}), at.page);
-      if (!now) return;
+      if (!now || !quiet()) return;
       // On another page: about as many pages on as it is away.
       const by = at.top - now.top - (at.page - now.page) * now.height;
       if (Math.abs(by) <= NEAR) return;
