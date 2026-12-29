@@ -52,3 +52,11 @@ export function maybeText(name: string, mime: string): boolean {
   if (dot <= 0 || dot === name.length - 1) return true;
   return !NOT_TEXT.has(name.slice(dot + 1).toLowerCase());
 }
+
+/** As many as one look takes in. */
+const RECENT_SHOWN = 12;
+
+/** Of the files opened last, those that Notepad opens. */
+export function recentTexts<T extends { name: string; mime: string; kind: string }>(files: readonly T[]): T[] {
+  return files.filter((file) => file.kind !== "dir" && maybeText(file.name, file.mime)).slice(0, RECENT_SHOWN);
+}

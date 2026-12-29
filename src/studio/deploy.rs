@@ -1421,12 +1421,61 @@ pub(crate) async fn start_and_check(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    let last = studio.logs(id, number, 15).await.join("\n");
+    let last = last_words(&studio.logs(id, number, LAST_LINES).await);
     Err(if last.trim().is_empty() {
         why
     } else {
         format!("{why}. It printed:\n{last}")
     })
+}
+
+/// How much of a program's output is read for what it said last, and how
+/// many lines of that are told.
+const LAST_LINES: u32 = 80;
+const TOLD_LINES: usize = 15;
+
+/// What a program said before it ended: its last lines without what
+/// Node.js says of its own code, which would push the error out of them.
+/// When they still begin in the middle of a stack, the error's own lines go
+/// first.
+fn last_words(lines: &[String]) -> String {
+    let frame = |line: &str| line.starts_with([' ', '\t']) && line.trim_start().starts_with("at ");
+    // "node:internal/modules/cjs/loader:1433", "  throw err;", "  ^" and an
+    // empty line stand before the error.
+    let mut own_code = false;
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(|line| line.trim_end())
+        .filter(|line| {
+            own_code = (own_code && !line.is_empty()) || line.starts_with("node:internal/");
+            !own_code && !(frame(line) && line.contains("node:internal/") && !line.ends_with('{'))
+        })
+        .skip_while(|line| line.is_empty())
+        .collect();
+    let from = lines.len().saturating_sub(TOLD_LINES);
+    let mut told: Vec<&str> = lines[from..]
+        .iter()
+        .skip_while(|line| line.is_empty())
+        .copied()
+        .collect();
+    if told.first().is_some_and(|first| frame(first)) {
+        let own = |line: &&&str| !line.trim().is_empty() && !frame(line);
+        let before = &lines[..from];
+        let above = before.iter().rev().take_while(|line| frame(line)).count();
+        let mut head: Vec<&str> = before[..before.len() - above]
+            .iter()
+            .rev()
+            .take_while(own)
+            .take(4)
+            .copied()
+            .collect();
+        if !head.is_empty() {
+            head.reverse();
+            head.push("    …");
+            told.splice(..head.len().min(told.len()), head);
+        }
+    }
+    told.join("\n")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2529,6 +2578,47 @@ mod tests {
             }
         }
         builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn what_a_program_said_last_begins_with_its_error() {
+        let lines = |text: &str| -> Vec<String> { text.lines().map(String::from).collect() };
+        // As Node.js 22 prints it: 21 lines, the package's name in the fifth.
+        let node = lines(
+            "> node server.js\n\nnode:internal/modules/cjs/loader:1433\n  throw err;\n  ^\n\n\
+             Error: Cannot find module 'nodemailer'\nRequire stack:\n- /app/server.js\n\
+             \u{20}   at Function._resolveFilename (node:internal/modules/cjs/loader:1430:15)\n\
+             \u{20}   at defaultResolveImpl (node:internal/modules/cjs/loader:1040:19)\n\
+             \u{20}   at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1045:22)\n\
+             \u{20}   at Function._load (node:internal/modules/cjs/loader:1216:25)\n\
+             \u{20}   at wrapModuleLoad (node:internal/modules/cjs/loader:254:19)\n\
+             \u{20}   at Module.require (node:internal/modules/cjs/loader:1527:12)\n\
+             \u{20}   at require (node:internal/modules/helpers:147:16)\n\
+             \u{20}   at Object.<anonymous> (/app/server.js:1:1)\n\
+             \u{20}   at Module._compile (node:internal/modules/cjs/loader:1781:14)\n\
+             \u{20}   at Object..js (node:internal/modules/cjs/loader:1913:10) {\n\
+             \u{20} code: 'MODULE_NOT_FOUND',\n  requireStack: [ '/app/server.js' ]\n}\n\nNode.js v22.21.1",
+        );
+        let said = last_words(&node);
+        assert!(said.contains("Error: Cannot find module 'nodemailer'"), "{said}");
+        assert!(said.contains("at Object.<anonymous> (/app/server.js:1:1)"), "{said}");
+        assert!(!said.contains("_resolveFilename"), "{said}");
+        assert!(!said.contains("throw err;"), "{said}");
+        assert!(said.lines().count() <= TOLD_LINES);
+
+        // A stack longer than what is told: the error first, then its end.
+        let mut java = lines("Starting\n\nException in thread \"main\" java.lang.IllegalStateException: no DataSource");
+        java.extend((1..40).map(|n| format!("\tat com.shop.Step{n}.run(Step.java:{n})")));
+        let said = last_words(&java);
+        assert!(said.starts_with("Exception in thread"), "{said}");
+        assert!(said.ends_with("Step39.run(Step.java:39)"), "{said}");
+        assert_eq!(said.lines().count(), TOLD_LINES);
+
+        // Short or plain output stays as it is.
+        assert_eq!(last_words(&lines("one\ntwo")), "one\ntwo");
+        assert_eq!(last_words(&[]), "");
+        let plain: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+        assert_eq!(last_words(&plain).lines().next(), Some("line 16"));
     }
 
     #[test]
