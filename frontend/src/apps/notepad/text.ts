@@ -298,8 +298,13 @@ export function timeAndDate(at: Date, locale?: string): string {
 export interface SavedTab {
   /** A file's path. */
   path?: string;
+  /** The file's time when this window saved it last. */
+  at?: number;
   /** An unsaved new document: its draft's id in this browser. */
   draft?: string;
+  /** Its number ("Untitled 2"), and the name it came with. */
+  n?: number;
+  name?: string;
 }
 
 /** What the window keeps (`ctx.saveState`) and accepts as `params`. */
@@ -349,9 +354,15 @@ export function readPlace(params: unknown): Place {
       .map((tab): SavedTab | null => {
         if (!tab || typeof tab !== "object") return null;
         const t = tab as Record<string, unknown>;
-        if (typeof t.path === "string" && t.path !== "") return { path: t.path };
-        if (typeof t.draft === "string" && /^[A-Za-z0-9-]{1,64}$/.test(t.draft)) return { draft: t.draft };
-        return null;
+        if (typeof t.path === "string" && t.path !== "") {
+          return { path: t.path, ...(typeof t.at === "number" && t.at > 0 ? { at: t.at } : {}) };
+        }
+        if (typeof t.draft !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(t.draft)) return null;
+        return {
+          draft: t.draft,
+          ...(typeof t.n === "number" && Number.isInteger(t.n) && t.n > 0 && t.n < 1000 ? { n: t.n } : {}),
+          ...(typeof t.name === "string" && t.name.trim() !== "" ? { name: t.name.slice(0, 120) } : {}),
+        };
       })
       .filter((tab): tab is SavedTab => tab !== null);
     if (typeof raw.active === "number" && Number.isInteger(raw.active)) place.active = raw.active;

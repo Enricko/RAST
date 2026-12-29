@@ -44,6 +44,40 @@ export type NewWindowPlace = { at: { clientX: number; clientY: number } } | { be
 /** A window's answer to another app's request (see `DesktopActions.request`). */
 export type AppRequestHandler = (method: string, params: unknown) => Promise<unknown>;
 
+/** A text that an app keeps itself (a document), as others may type in it too: see `AppContext.shareText`. */
+export interface TextSource {
+  /** The text without the changes made here: the file as it was read or saved. */
+  start(): string;
+  /** Which one `start` is, a later one having a higher number (the file's time). */
+  of(): number;
+  /** There are changes that are not saved. */
+  changed(): boolean;
+  /** Somebody else's words go into the field next: `del` characters at `at` give way to `ins`. */
+  theirs(splice: { at: number; del: number; ins: string }): void;
+  /**
+   * The field shows the text as the others have it, with their changes of
+   * `of`. `instead`: changes made here before, which gave way to theirs.
+   */
+  taken(of: number, instead: string | null): void;
+}
+
+export interface TextShare {
+  /** Other pages have the text as it stands here. */
+  readonly live: boolean;
+  /** The app changed the field for the person here (undo): tell the others. */
+  typed(): void;
+  /** The others have (within a moment) all that was typed here: before a save, so that it does not overtake its words. */
+  sent(): Promise<void>;
+  /** The text was saved, and `TextSource` says what it is a change of now. */
+  settled(): void;
+  /** The app puts another text in the field (the file was read anew). */
+  fresh(): void;
+  /** The changes are given up, on every page. */
+  dropped(): void;
+  /** The field is taken away; the others keep the text. */
+  end(): void;
+}
+
 export interface AppContext {
   api: ApiClient;
   store: Store;
@@ -118,6 +152,18 @@ export interface AppContext {
   onDialog(name: string, reopen: (params: unknown) => void | Promise<unknown>): () => void;
   /** Answer other apps' requests to this window (see `DesktopActions.request`). */
   onRequest(handler: AppRequestHandler): void;
+  /**
+   * Whether others are on this desktop now (another of the account's pages
+   * is open): said at once, and when it changes.
+   */
+  onLive?(callback: (live: boolean) => void): () => void;
+  /**
+   * Several people may type in `field` at once, which holds a text the app
+   * keeps itself: what is typed here goes to the pages that share `name` in
+   * this window, and theirs into the field with an `input` event. (Fields the
+   * desktop keeps, those without `data-sync="off"`, are shared as they are.)
+   */
+  shareText?(name: string, field: HTMLTextAreaElement, source: TextSource): TextShare;
 }
 
 export interface AppInstance {

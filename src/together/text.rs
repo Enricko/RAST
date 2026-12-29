@@ -114,10 +114,16 @@ pub struct SharedText {
 
 impl SharedText {
     pub fn new(text: &str) -> Option<Self> {
+        Self::since(text, 0)
+    }
+
+    /// A text that begins with `version`: when one begins again, its versions
+    /// go on, so that a page's word about the old one is told from the new.
+    pub fn since(text: &str, version: u64) -> Option<Self> {
         let text: Vec<u16> = text.encode_utf16().collect();
         (text.len() <= MAX_TEXT).then_some(Self {
             text,
-            version: 0,
+            version,
             log: VecDeque::new(),
         })
     }

@@ -45,6 +45,8 @@ export interface TogetherHost {
   lead(key: string): void;
   openPanel(build: () => { el: HTMLElement; dispose(): void }, anchor: HTMLElement): void;
   closePanel(): void;
+  /** Whether others are on this desktop changed. */
+  live(on: boolean): void;
 }
 
 export interface Together {
@@ -70,7 +72,11 @@ export interface Together {
   typed(key: string, field: string, before: string): void;
   entered(key: string, field: string | null): void;
   composed(key: string, field: string): void;
+  /** A text an app keeps itself is on this page, was saved, read anew, is given up, or is gone from here. */
+  text(what: "shared" | "settled" | "fresh" | "dropped" | "ended", key: string, field: string): void;
   shares(key: string, field: string): boolean;
+  /** The server has all that was typed in an app's text, or a moment passed. */
+  sent(key: string, field: string): Promise<void>;
   live(): boolean;
   dispose(): void;
 }
@@ -80,6 +86,8 @@ const ALONE_MS = 25_000;
 /** Places of a window on its way, told in a second. */
 const FRAME_MS = 33;
 const SAID_MS = 8_000;
+/** What was typed is at the server within this long, or the line is slow. */
+const SENT_MS = 1_500;
 
 const NAME = "rast.desktop.name";
 const COLOR = "rast.desktop.color";
@@ -218,6 +226,10 @@ export function startTogether(host: TogetherHost): Together {
       write: (key, field, splice) => {
         const view = host.view(key);
         if (!view) return;
+        if (view.source(field)) {
+          view.type(field, splice.at, splice.del, splice.ins);
+          return;
+        }
         // Words typed here and not saved yet go with the next save, all of
         // them; otherwise the one who typed saves them.
         const own = view.typedIn(field) && saver.saved(key, field) !== view.read(field);
@@ -226,6 +238,13 @@ export function startTogether(host: TogetherHost): Together {
         if (!own && now !== null) saver.adopt(key, field, now);
       },
       composing: (key, field) => host.view(key)?.composing(field) ?? false,
+      source: (key, field) => host.view(key)?.source(field) ?? null,
+      *sources() {
+        for (const { id } of wm.list()) {
+          const key = host.keyOf(id);
+          for (const field of (key && host.view(key)?.sources()) || []) yield [key as string, field] as const;
+        }
+      },
     },
     say,
   );
@@ -302,14 +321,14 @@ export function startTogether(host: TogetherHost): Together {
         pointers.kick();
         return;
       case "text":
-        texts.heard(word.k, word.v, { at: word.at, del: word.del, ins: word.ins }, word.start);
+        texts.heard(word.k, word.v, { at: word.at, del: word.del, ins: word.ins }, word.start, word.of);
         pointers.kick();
         return;
       case "typed":
         texts.taken(word.k, word.v);
         return;
       case "whole":
-        texts.whole(word.k, word.v, word.text ?? "");
+        texts.whole(word.k, word.v, word.text ?? "", word.of, word.saved);
         return;
     }
   }
@@ -345,7 +364,12 @@ export function startTogether(host: TogetherHost): Together {
 
   // ----------------------------------------------------------- the people
 
+  let toldLive = false;
   function peopleChanged(): void {
+    if (toldLive !== others().length > 0) {
+      toldLive = !toldLive;
+      host.live(toldLive);
+    }
     const list = others().sort((a, b) => Number(b.visible) - Number(a.visible) || a.p - b.p);
     const labels = labelsOf(list);
     for (const who of list) {
@@ -650,7 +674,19 @@ export function startTogether(host: TogetherHost): Together {
       tellField();
     },
     composed: (key, field) => texts.composed(key, field),
+    text(what, key, field) {
+      if (line.connected || what === "ended" || what === "fresh") texts[what](key, field);
+    },
     shares: (key, field) => line.connected && texts.shares(key, field),
+    sent: (key, field) =>
+      new Promise((resolve) => {
+        const until = Date.now() + SENT_MS;
+        const look = (): void => {
+          if (!line.connected || texts.sent(key, field) || Date.now() > until) resolve();
+          else window.setTimeout(look, 15);
+        };
+        look();
+      }),
     live: () => line.connected,
     dispose() {
       disposed = true;

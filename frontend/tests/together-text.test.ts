@@ -113,7 +113,7 @@ class Server {
             // Not typed in here yet: it was the text the first splice was for.
             other.open(version === 1 ? start : other.field);
           }
-          if (other.shared?.heard(version, splice) === false) other.shared.whole(this.version, this.text ?? "");
+          if (other.shared?.heard(version, splice, version === 1 ? start : undefined) === false) other.shared.whole(this.version, this.text ?? "");
         });
     }
   }

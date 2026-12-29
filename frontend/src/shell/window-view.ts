@@ -13,7 +13,10 @@
 // `data-sync="off"`, such as the Terminal (its shell keeps what was typed and
 // shown). Text in a field the user is typing in on this page is never replaced
 // by another page's; pages that are connected with each other share the text
-// while it is typed (`FieldTexts`, shell/together).
+// while it is typed (`FieldTexts`, shell/together). A document's text, which
+// its app keeps, is shared that way too when the app says so (`share`).
+
+import type { TextSource } from "../core/app";
 
 export interface ScrollPosition {
   path: string;
@@ -42,6 +45,8 @@ export const MAX_FIELD_CHARS = 16_000;
 /** All of one window's view, as JSON. */
 export const MAX_VIEW_CHARS = 48_000;
 const MAX_NAME = 512;
+/** Begins the name of a text its app keeps. */
+const OWN = "+";
 /** How long to wait for an app to show the area or field to restore. */
 const PENDING_MS = 10_000;
 const PENDING_POLL_MS = 200;
@@ -246,6 +251,8 @@ export class ViewTracker {
   private readonly before = new WeakMap<Element, string>();
   /** A letter is being composed in this field (Chinese, Japanese). */
   private composed: EventTarget | null = null;
+  /** Texts the app keeps itself, by their names. */
+  private readonly own = new Map<string, { field: TextField; source: TextSource }>();
 
   constructor(
     private readonly root: HTMLElement,
@@ -289,7 +296,10 @@ export class ViewTracker {
       if (event.isTrusted && syncableField(event.target)) this.before.set(event.target, event.target.value);
     });
     listen("input", (event) => {
-      if (!event.isTrusted || !syncableField(event.target)) return;
+      if (!event.isTrusted) return;
+      const own = this.ownName(event.target);
+      if (own !== null && this.texts?.live()) this.texts.typed(own, "");
+      if (!syncableField(event.target)) return;
       const field = event.target;
       this.edited.add(field);
       this.typedAt.set(field, Date.now());
@@ -306,7 +316,9 @@ export class ViewTracker {
       this.onChange("text");
     });
     if (texts) {
-      listen("focusin", (event) => texts.entered(syncableField(event.target) ? fieldName(event.target, root) : null));
+      const nameOf = (target: EventTarget | null): string | null =>
+        this.ownName(target) ?? (syncableField(target) ? fieldName(target, root) : null);
+      listen("focusin", (event) => texts.entered(nameOf(event.target)));
       listen("focusout", () => {
         this.composed = null;
         texts.entered(null);
@@ -314,11 +326,43 @@ export class ViewTracker {
       listen("compositionstart", (event) => (this.composed = event.target));
       listen("compositionend", (event) => {
         this.composed = null;
-        const name = syncableField(event.target) ? fieldName(event.target, root) : null;
+        const name = nameOf(event.target);
         // (Its last input event comes after this in some browsers.)
         if (name) window.setTimeout(() => !this.disposed && texts.composed(name), 0);
       });
     }
+  }
+
+  /** The app shares a text it keeps itself; returns its name and what ends it. */
+  share(name: string, field: TextField, source: TextSource): { name: string; stop: () => void } {
+    const own = OWN + name;
+    const entry = { field, source };
+    this.own.set(own, entry);
+    return {
+      name: own,
+      stop: () => {
+        if (this.own.get(own) === entry) this.own.delete(own);
+      },
+    };
+  }
+
+  /** The app that keeps the text `name` (null: the desktop does). */
+  source(name: string): TextSource | null {
+    return this.own.get(name)?.source ?? null;
+  }
+
+  /** The names of the texts the app keeps. */
+  sources(): string[] {
+    return [...this.own.keys()];
+  }
+
+  private ownName(field: unknown): string | null {
+    for (const [name, own] of this.own) if (own.field === field) return name;
+    return null;
+  }
+
+  private find(name: string): TextField | null {
+    return name.startsWith(OWN) ? (this.own.get(name)?.field ?? null) : findField(this.root, name);
   }
 
   /** Somebody uses the window here right now, or did within `ms`. */
@@ -344,19 +388,21 @@ export class ViewTracker {
 
   /** What stands in a field (null: this page has no such field). */
   read(name: string): string | null {
-    return this.disposed ? null : (findField(this.root, name)?.value ?? null);
+    return this.disposed ? null : (this.find(name)?.value ?? null);
   }
 
   /** The field `name` on this page. */
   field(name: string): TextField | null {
-    return this.disposed ? null : findField(this.root, name);
+    return this.disposed ? null : this.find(name);
   }
 
   /** Another page typed: `del` units at `at` of a field give way to `ins`. */
   type(name: string, at: number, del: number, ins: string): void {
     const field = this.field(name);
     if (!field) return;
-    this.edited.add(field);
+    const source = this.source(name);
+    if (source) source.theirs({ at, del, ins });
+    else this.edited.add(field);
     this.pendingFields.delete(name);
     try {
       // The cursor and the selection stay where they are in the text.
@@ -508,6 +554,7 @@ export class ViewTracker {
     this.scrolled.clear();
     this.edited.clear();
     this.kept.clear();
+    this.own.clear();
   }
 
   private hasPending(): boolean {

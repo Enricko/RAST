@@ -4,7 +4,16 @@
 import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
 import { browserFor, followLinks, type Address } from "../core/links";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
-import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions, type NewWindowPlace } from "../core/app";
+import {
+  APP_DRAG_TYPE,
+  type AppContext,
+  type AppDefinition,
+  type AppRequestHandler,
+  type DesktopActions,
+  type NewWindowPlace,
+  type TextShare,
+  type TextSource,
+} from "../core/app";
 import { activeFileDrag, FILES_DRAG_TYPE, hasDragType } from "../apps/files/drag";
 import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
@@ -160,6 +169,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   /** Other pages of the account that are open now, once there was one (shell/together). */
   let together: Together | null = null;
+  /** Others are connected to this desktop now; apps hear it (`ctx.onLive`). */
+  let othersHere = false;
+  const liveListeners = new Set<(live: boolean) => void>();
   const withKey = (id: string, act: (key: string) => void): void => {
     const key = windowKeys.get(id);
     if (key) act(key);
@@ -511,6 +523,32 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           onDialog: (name: string, reopen: (next: unknown) => void) => dialogs.register(name, reopen),
           onRequest: (handler: AppRequestHandler) => {
             if (!mount.window.isClosed()) requestHandlers.set(windowId, { appId: app.id, handle: handler });
+          },
+          onLive: (callback: (live: boolean) => void) => {
+            liveListeners.add(callback);
+            const stop = (): void => void liveListeners.delete(callback);
+            mount.onDispose(stop);
+            callback(othersHere);
+            return stop;
+          },
+          shareText: (name: string, field: HTMLTextAreaElement, source: TextSource): TextShare => {
+            const own = view.share(name, field, source);
+            const tell = (what: "shared" | "settled" | "fresh" | "dropped" | "ended"): void => withKey(windowId, (key) => together?.text(what, key, own.name));
+            tell("shared");
+            return {
+              get live() {
+                return together?.shares(windowKeys.get(windowId) ?? "", own.name) ?? false;
+              },
+              typed: () => withKey(windowId, (key) => together?.typed(key, own.name, "")),
+              sent: () => together?.sent(windowKeys.get(windowId) ?? "", own.name) ?? Promise.resolve(),
+              settled: () => tell("settled"),
+              fresh: () => tell("fresh"),
+              dropped: () => tell("dropped"),
+              end: () => {
+                own.stop();
+                tell("ended");
+              },
+            };
           },
         };
         let early: unknown[] = [];
@@ -998,6 +1036,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
               anchor,
             ),
           closePanel,
+          live: (on) => {
+            othersHere = on;
+            for (const listener of [...liveListeners]) {
+              try {
+                listener(on);
+              } catch (error) {
+                console.error("an app could not hear who is here", error);
+              }
+            }
+          },
         });
         together.meet();
       })

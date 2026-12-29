@@ -258,6 +258,12 @@ struct Person {
 
 struct Shared {
     text: SharedText,
+    /// What the text is a change of: the file as it was at this time (for a
+    /// text an app keeps itself).
+    of: i64,
+    /// It is what was saved at that time. A page that has an older file, and
+    /// words to put into it, still finds them here.
+    saved: bool,
     touched: Instant,
 }
 
@@ -269,6 +275,8 @@ struct Inside {
     /// Windows somebody drags or resizes: only that person moves them.
     held: HashMap<String, u32>,
     texts: HashMap<String, Shared>,
+    /// The version of a text that begins now: higher than any there was.
+    next_version: u64,
 }
 
 /// An account's connected pages.
@@ -331,7 +339,8 @@ impl Inside {
             let oldest = self
                 .texts
                 .iter()
-                .min_by_key(|(_, shared)| shared.touched)
+                // Those that are saved first.
+                .min_by_key(|(_, shared)| (!shared.saved, shared.touched))
                 .map(|(key, _)| key.clone());
             let Some(gone) = oldest.and_then(|key| self.texts.remove(&key)) else {
                 break;
@@ -516,40 +525,68 @@ impl Room {
     }
 
     /// A splice of the text `k`, made for its version `base`; `start` is the
-    /// text it was made for when the page knows of none here.
-    pub fn edit(&self, p: u32, k: &str, base: Option<u64>, splice: Splice, start: Option<&str>) {
+    /// text it was made for when the page knows of none here (and `of` what
+    /// that text is).
+    pub fn edit(
+        &self,
+        p: u32,
+        k: &str,
+        base: Option<u64>,
+        splice: Splice,
+        start: Option<&str>,
+        of: i64,
+    ) {
         let mut inside = lock(&self.inside);
         let mut fresh = None;
-        if !inside.texts.contains_key(k) {
-            let Some(text) = start.and_then(SharedText::new) else {
+        let mut base = base;
+        if base.is_none() {
+            let known = inside.texts.get(k);
+            let begins = known.is_none_or(|text| text.saved && text.of < of);
+            if begins {
+                let version = inside.next_version;
+                let Some(text) = start.and_then(|start| SharedText::since(start, version)) else {
+                    Self::whole(&inside, p, k);
+                    return;
+                };
+                inside.texts.remove(k);
+                inside.make_room(text.len());
+                let shared = Shared {
+                    text,
+                    of,
+                    saved: false,
+                    touched: Instant::now(),
+                };
+                inside.texts.insert(k.to_string(), shared);
+            }
+            // Somebody else began it: this page puts its words into that,
+            // unless it is just what this page has.
+            let same = begins
+                || inside
+                    .texts
+                    .get(k)
+                    .is_some_and(|text| text.saved && start == Some(text.text.text().as_str()));
+            if !same {
                 Self::whole(&inside, p, k);
                 return;
-            };
-            inside.make_room(text.len());
-            let touched = Instant::now();
-            inside.texts.insert(k.to_string(), Shared { text, touched });
+            }
             fresh = start;
-        } else if base.is_none() {
-            // Somebody else started it: this page puts its words into that.
-            Self::whole(&inside, p, k);
-            return;
+            base = inside.texts.get(k).map(|text| text.text.version());
         }
-        let Some(shared) = inside.texts.get_mut(k) else {
+        let (Some(shared), Some(base)) = (inside.texts.get_mut(k), base) else {
+            Self::whole(&inside, p, k);
             return;
         };
         shared.touched = Instant::now();
-        let base = if fresh.is_some() {
-            0
-        } else {
-            base.unwrap_or(0)
-        };
         match shared.text.edit(p, base, splice) {
             Ok((version, made)) => {
+                shared.saved = false;
                 let mut news = json!({"t": "text", "p": p, "k": k, "v": version,
                                       "at": made.at, "del": made.del, "ins": made.ins});
                 if let Some(start) = fresh {
                     news["start"] = json!(start);
+                    news["of"] = json!(shared.of);
                 }
+                inside.next_version = inside.next_version.max(version + 1);
                 inside.tell(To::Others(p), None, &news);
                 if let Some(out) = inside.out(p) {
                     out.say(&json!({"t": "typed", "k": k, "v": version}));
@@ -568,8 +605,24 @@ impl Room {
         let Some(out) = inside.out(p) else { return };
         match inside.texts.get(k) {
             Some(shared) => out.say(&json!({"t": "whole", "k": k, "v": shared.text.version(),
-                                            "text": shared.text.text()})),
+                                            "text": shared.text.text(), "of": shared.of,
+                                            "saved": shared.saved})),
             None => out.say(&json!({"t": "whole", "k": k, "v": null})),
+        }
+    }
+
+    /// The text `k` was saved as it was at `version`, at the time `of`; when
+    /// somebody typed since, the rest is a change of that. Without a version
+    /// it was given up.
+    pub fn end(&self, k: &str, version: Option<u64>, of: i64) {
+        let mut inside = lock(&self.inside);
+        let Some(version) = version else {
+            inside.texts.remove(k);
+            return;
+        };
+        if let Some(shared) = inside.texts.get_mut(k) {
+            shared.of = of;
+            shared.saved = version == shared.text.version();
         }
     }
 
@@ -1113,6 +1166,7 @@ mod tests {
                 ins: "R".into(),
             },
             Some(""),
+            0,
         );
         let got = heard(&out).await;
         assert_eq!(kinds(&got), ["text"]);
@@ -1132,21 +1186,21 @@ mod tests {
             ins: ins.into(),
         };
         let k = "w-1/textarea|Note|0";
-        room.edit(a, k, None, typed(5, " there"), Some("Hello"));
+        room.edit(a, k, None, typed(5, " there"), Some("Hello"), 0);
         // The other started at the same moment, without having heard.
-        room.edit(b, k, None, typed(0, "> "), Some("Hello"));
+        room.edit(b, k, None, typed(0, "> "), Some("Hello"), 0);
         let got = heard(&out_b).await;
         assert_eq!(kinds(&got), ["text", "whole"]);
         assert_eq!(got[1]["text"], "Hello there");
         assert_eq!(got[1]["v"], 1);
-        room.edit(b, k, Some(1), typed(0, "> "), None);
+        room.edit(b, k, Some(1), typed(0, "> "), None, 0);
         let got = heard(&out_a).await;
         assert_eq!(kinds(&got), ["typed", "text"]);
         assert_eq!(got[1]["v"], 2);
         room.read(a, k);
         assert_eq!(heard(&out_a).await[0]["text"], "> Hello there");
         // The window is closed: its texts are gone, others stay.
-        room.edit(a, "w-10/x", None, typed(0, "stays"), Some(""));
+        room.edit(a, "w-10/x", None, typed(0, "stays"), Some(""), 0);
         room.forget(&["w-1".into()]);
         heard(&out_a).await;
         room.read(a, k);
@@ -1157,12 +1211,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_saved_text_waits_for_who_has_an_older_file() {
+        let room = Room::new();
+        let (a, out_a) = room.enter(arrival("p-a")).unwrap();
+        let (b, out_b) = room.enter(arrival("p-b")).unwrap();
+        heard(&out_a).await;
+        let typed = |ins: &str| Splice {
+            at: 0,
+            del: 0,
+            ins: ins.into(),
+        };
+        let k = "w-1/+f:/a.txt";
+        room.edit(a, k, None, typed("x"), Some("old"), 5);
+        let got = heard(&out_b).await;
+        assert_eq!(
+            (&got[0]["start"], &got[0]["of"]),
+            (&json!("old"), &json!(5))
+        );
+        // Saved as it is.
+        room.end(k, Some(1), 6);
+        room.read(b, k);
+        let got = heard(&out_b).await;
+        assert_eq!((&got[0]["saved"], &got[0]["of"]), (&json!(true), &json!(6)));
+        // Words made for the file as it was before go into what was saved.
+        room.edit(b, k, None, typed("b"), Some("old"), 5);
+        let got = heard(&out_b).await;
+        assert_eq!(kinds(&got), ["whole"]);
+        assert_eq!(got[0]["text"], "xold");
+        // It goes on, for a page that knows it and for one that has the file.
+        room.edit(b, k, Some(1), typed("y"), None, 0);
+        heard(&out_a).await;
+        room.read(a, k);
+        assert_eq!(heard(&out_a).await[0]["saved"], false);
+        room.end(k, Some(2), 7);
+        room.edit(a, k, None, typed("z"), Some("yxold"), 7);
+        let got = heard(&out_b).await;
+        let last = got.last().unwrap();
+        assert_eq!((&last["start"], &last["v"]), (&json!("yxold"), &json!(3)));
+        // Saved while somebody typed: the rest is a change of that.
+        room.end(k, Some(2), 8);
+        room.read(b, k);
+        let got = heard(&out_b).await;
+        assert_eq!(
+            (&got[0]["text"], &got[0]["of"], &got[0]["saved"]),
+            (&json!("zyxold"), &json!(8), &json!(false))
+        );
+        // A later file is another text, with versions of its own.
+        room.end(k, Some(3), 9);
+        room.edit(a, k, None, typed("n"), Some("new"), 10);
+        let got = heard(&out_b).await;
+        assert_eq!((&got[0]["start"], &got[0]["v"]), (&json!("new"), &json!(5)));
+        room.edit(b, k, Some(3), typed("late"), None, 0);
+        assert_eq!(kinds(&heard(&out_b).await), ["whole"]);
+        // Given up: gone.
+        room.end(k, None, 0);
+        room.read(b, k);
+        assert!(heard(&out_b).await[0]["v"].is_null());
+        room.end(k, Some(9), 9);
+    }
+
+    #[tokio::test]
     async fn texts_have_an_end_together() {
         let room = Room::new();
         let (a, out) = room.enter(arrival("p-a")).unwrap();
         let big = "x".repeat(MAX_TEXTS_UNITS / 4);
         for i in 0..6 {
-            room.edit(a, &format!("w-1/{i}"), None, Splice::default(), Some(&big));
+            room.edit(
+                a,
+                &format!("w-1/{i}"),
+                None,
+                Splice::default(),
+                Some(&big),
+                0,
+            );
         }
         assert!(lock(&room.inside).texts.len() <= 4);
         assert!(

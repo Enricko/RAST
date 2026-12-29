@@ -7,6 +7,8 @@
 // about. So everybody's words stay, and all end with the same text. Both sides
 // follow the vectors in `tests/fixtures/together-text.json`.
 
+import { splicesBetween } from "./diff";
+
 /** `del` UTF-16 units at `at` give way to `ins`. */
 export interface Splice {
   at: number;
@@ -61,6 +63,25 @@ export function over(splice: Splice, other: Splice, first: boolean): Splice {
   return { at: other.at + typed, del: end - otherEnd, ins: splice.ins };
 }
 
+/**
+ * `theirs` for a text that has `mine` already; each is one after the other,
+ * and both were made for the same text.
+ */
+export function across(theirs: Splice[], mine: Splice[]): Splice[] {
+  let own = mine;
+  const moved: Splice[] = [];
+  for (const splice of theirs) {
+    let one = splice;
+    own = own.map((before) => {
+      const after = over(before, one, false);
+      one = over(one, before, true);
+      return after;
+    });
+    if (!changesNothing(one)) moved.push(one);
+  }
+  return moved;
+}
+
 /** What a page says about a text (`base` null: it knows of none at the server). */
 export interface TextWord {
   base: number | null;
@@ -75,9 +96,9 @@ export interface TextWord {
  * others is handed to `write` as a splice of that.
  */
 export class SharedText {
-  /** The server's text, as of `version`. */
+  /** The server's text, as of `version` (null: the text both had when it was last there). */
   private server: string;
-  private version: number | null;
+  version: number | null;
   /** On its way to the server, made for `server`. */
   private sent: Splice | null = null;
 
@@ -96,22 +117,40 @@ export class SharedText {
     return this.version !== null;
   }
 
+  /** Words are on their way to the server. */
+  get sending(): boolean {
+    return this.sent !== null;
+  }
+
+  /** Nothing typed here is on its way, or waits for it. */
+  get still(): boolean {
+    return this.sent === null && this.server === this.read();
+  }
+
   private expected(): string {
     return this.sent ? applySplice(this.server, this.sent) : this.server;
   }
 
-  /** What was typed here and is not on its way yet. */
-  private unsent(): Splice {
-    return spliceBetween(this.expected(), this.read());
+  /** What was typed here and is not on its way yet, one after the other. */
+  private unsent(): Splice[] {
+    return splicesBetween(this.expected(), this.read());
   }
 
   /** What to tell the server now, if anything (it is on its way then). */
   next(): TextWord | null {
     if (this.sent) return null;
-    const splice = this.unsent();
-    if (changesNothing(splice)) return null;
+    const splice = this.unsent()[0];
+    if (!splice) return null;
     this.sent = splice;
     return this.version === null ? { base: null, splice, start: this.server } : { base: this.version, splice };
+  }
+
+  /** The text as it is here, for a server that has none. */
+  offer(): TextWord {
+    this.server = this.read();
+    this.version = null;
+    this.sent = NOTHING;
+    return { base: null, splice: NOTHING, start: this.server };
   }
 
   /** The server took what this page sent. */
@@ -121,9 +160,13 @@ export class SharedText {
     this.version = version;
   }
 
-  /** Another page's splice, in the server's order (false: this page missed one). */
-  heard(version: number, splice: Splice): boolean {
-    if (this.version !== null && version !== this.version + 1) return false;
+  /**
+   * Another page's splice, in the server's order, `start` being the text it
+   * begins with (false: it is about a text this page does not have).
+   */
+  heard(version: number, splice: Splice, start?: string): boolean {
+    const follows = start !== undefined ? start === this.server : this.version !== null && version === this.version + 1;
+    if (!follows) return false;
     const mine = this.unsent();
     this.server = applySplice(this.server, splice);
     this.version = version;
@@ -133,8 +176,7 @@ export class SharedText {
       this.sent = over(this.sent, theirs, false);
       theirs = moved;
     }
-    const shown = over(theirs, mine, true);
-    if (!changesNothing(shown)) this.write(shown);
+    for (const shown of across([theirs], mine)) this.write(shown);
     return true;
   }
 
@@ -143,16 +185,21 @@ export class SharedText {
    * started the text first. What was typed here goes into it.
    */
   whole(version: number, text: string): void {
-    const mine = spliceBetween(this.server, this.read());
-    const theirs = spliceBetween(this.server, text);
-    const shown = over(theirs, mine, true);
+    const mine = splicesBetween(this.server, this.read());
+    const theirs = splicesBetween(this.server, text);
     this.server = text;
     this.version = version;
     this.sent = null;
-    if (!changesNothing(shown)) this.write(shown);
+    for (const shown of across(theirs, mine)) this.write(shown);
   }
 
-  /** The server no longer has the text (or this page connected anew). */
+  /** The server has no such text any more, and did not take what this page sent. */
+  refused(): void {
+    this.sent = null;
+    this.version = null;
+  }
+
+  /** This page connected anew: what it sent last may have come through. */
   lost(): void {
     this.server = this.expected();
     this.sent = null;

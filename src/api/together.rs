@@ -14,8 +14,9 @@
 //! | `at {at}`, `off` | the same with `p`, the page's number: where it points |
 //! | `grab {w}`, `move {w, r\|s}`, `drop {w}` | the same with `p`: a window on its way (`held {w, p}` when somebody else has it) |
 //! | `set {id, changes}` | `set {p, b, v, changes}`; the page gets `ok {id, b, v}`, or `no {id, error, v, session}` |
-//! | `text {k, b, at, del, ins, start?}` | `text {p, k, v, at, del, ins, start?}`; the page gets `typed {k, v}`, or `whole {k, v, text}` when it has to put its words into that first |
-//! | `whole {k}` | nothing; the page gets `whole {k, v, text}` (`v` null: no such text) |
+//! | `text {k, b, at, del, ins, start?, of?}` | `text {p, k, v, at, del, ins, start?, of?}`; the page gets `typed {k, v}`, or `whole {k, v, text, of, saved}` when it has to put its words into that first |
+//! | `whole {k}` | nothing; the page gets `whole {k, v, text, of, saved}` (`v` null: no such text) |
+//! | `end {k, v?, of}` | nothing: the text was saved as it was at `v`, as the file of the time `of` (or given up, without `v`) |
 //! | `in {k}` | `in {p, k}`: the field it types in |
 //! | `me {name?, visible?, focus?, follow?}` | `who {who}` |
 //! | `say {text}` | `say {p, text}` |
@@ -136,9 +137,19 @@ enum Word {
         splice: Splice,
         #[serde(default)]
         start: Option<String>,
+        /// The time of the file that `start` is, for a text an app keeps.
+        #[serde(default)]
+        of: i64,
     },
     Whole {
         k: String,
+    },
+    End {
+        k: String,
+        #[serde(default)]
+        v: Option<u64>,
+        #[serde(default)]
+        of: i64,
     },
     In {
         #[serde(default)]
@@ -322,8 +333,10 @@ async fn take(state: &AppState, seat: &Seat, word: Word) {
             b,
             splice,
             start,
-        } if key(&k) => room.edit(p, &k, b, splice, start.as_deref()),
+            of,
+        } if key(&k) => room.edit(p, &k, b, splice, start.as_deref(), of),
         Word::Whole { k } if key(&k) => room.read(p, &k),
+        Word::End { k, v, of } if key(&k) => room.end(&k, v, of),
         Word::In { k } if k.as_deref().is_none_or(key) => room.typing(p, k.as_deref()),
         Word::Me(mut update) => {
             update.name = update.name.map(|name| label(&name, MAX_LABEL));

@@ -18,6 +18,8 @@ export interface Draft {
   at: number;
   /** A new document's number ("Untitled 2" is 2). */
   untitled?: number;
+  /** Another page had the same words when they were kept: it may have gone on with them, or saved them. */
+  shared?: boolean;
 }
 
 export interface DraftStore {
