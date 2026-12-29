@@ -204,6 +204,17 @@ export function on<K extends keyof HTMLElementEventMap>(
   return () => el.removeEventListener(type, handler as EventListener, options);
 }
 
+/**
+ * Run `fn` when the pointer is moved onto `el` or over it. A list that
+ * appears or changes under a resting pointer was not pointed at: browsers
+ * report that as entering, or as a move by nothing.
+ */
+export function onPointed(el: HTMLElement, fn: () => void): void {
+  el.addEventListener("pointermove", (event) => {
+    if (event.movementX !== 0 || event.movementY !== 0) fn();
+  });
+}
+
 export function debounce<A extends unknown[]>(fn: (...args: A) => void, wait = 250): (...args: A) => void {
   let timer: number | undefined;
   return (...args: A) => {

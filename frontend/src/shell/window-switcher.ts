@@ -1,7 +1,7 @@
 // Windows Alt+Tab / Shift+Tab Window Switcher HUD and macOS Mission Control /
 // Windows Task View overlay for RAST's desktop shell.
 
-import { h } from "../core/dom";
+import { h, onPointed } from "../core/dom";
 import { appIconSvg, iconSvg } from "../core/icons";
 import type { WindowInfo, WindowManager } from "../core/wm";
 
@@ -102,7 +102,7 @@ export function createWindowSwitcher(options: SwitcherOptions): WindowSwitcher {
         h("span", { class: "switcher-title" }, win.title || win.appId),
         state ? h("span", { class: "switcher-state" }, state) : null,
       );
-      card.addEventListener("pointerenter", () => {
+      onPointed(card, () => {
         if (selected !== i) {
           selected = i;
           updateSelectedClass();
@@ -256,7 +256,7 @@ export function createWindowSwitcher(options: SwitcherOptions): WindowSwitcher {
             state ? h("span", { class: "taskview-card-state" }, state) : null,
           ),
         );
-        card.addEventListener("pointerenter", () => {
+        onPointed(card, () => {
           if (selected !== i) {
             selected = i;
             updateSelectedClass();

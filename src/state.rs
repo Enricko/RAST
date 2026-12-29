@@ -39,6 +39,8 @@ pub struct AppState {
     pub mail: crate::mail::Runtime,
     /// Server alerts: the rules' memory and how the last messages went.
     pub alerts: crate::alerts::Runtime,
+    /// Overload protection: what the guard of this server does.
+    pub overload: crate::overload::Runtime,
     pub started_at: i64,
     pub login_ip_limiter: Arc<RateLimiter>,
     pub login_user_limiter: Arc<RateLimiter>,
@@ -162,6 +164,7 @@ impl AppState {
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
             mail: crate::mail::Runtime::default(),
             alerts: crate::alerts::Runtime::default(),
+            overload: crate::overload::Runtime::default(),
             desk: Arc::default(),
             hardware,
             sessions,

@@ -37,6 +37,9 @@ pub fn unit_text(binary: &Path, peer_user: &str) -> String {
          # Administrators' shells run in this service as root, unconfined:\n\
          # that is what it is for. Stopping it ends every open shell.\n\
          KillMode=control-group\n\
+         # When the kernel runs out of memory it ends one program: the other\n\
+         # shells stay open.\n\
+         OOMPolicy=continue\n\
          TimeoutStopSec=10\n\
          # Browser sessions walk big profiles by descriptor; the walks keep a\n\
          # few descriptors per level open.\n\
@@ -59,7 +62,7 @@ fn service_account(cfg: &Config) -> String {
         .unwrap_or_else(|| DEFAULT_PEER_USER.into())
 }
 
-fn binary() -> PathBuf {
+pub(crate) fn binary() -> PathBuf {
     let stable = Path::new(crate::update::BIN_PATH);
     if stable.exists() {
         return stable.to_path_buf();
@@ -213,6 +216,7 @@ mod tests {
         assert!(!text.contains("User="), "the helper runs as root");
         // Browser sessions walk big profiles with a few descriptors per level.
         assert!(text.contains("\nLimitNOFILE=65536\n"));
+        assert!(text.contains("\nOOMPolicy=continue\n"));
     }
 
     #[test]

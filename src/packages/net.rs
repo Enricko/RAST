@@ -366,9 +366,43 @@ fn download_inner(
     Ok(())
 }
 
+/// Whether an error of this module says that a site could not be asked (no
+/// internet, a site that is down), rather than that its answer was refused.
+pub fn could_not_ask(error: &str) -> bool {
+    let error = error.strip_prefix("catalog signature: ").unwrap_or(error);
+    let site_down = error
+        .rsplit_once(" answered HTTP ")
+        .is_some_and(|(_, status)| status.starts_with('5') || status.starts_with("429"));
+    error.starts_with("request to ")
+        || error.starts_with("download interrupted")
+        || error.starts_with("cannot read https://")
+        || site_down
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_site_that_is_away_is_no_bad_answer() {
+        for away in [
+            "request to https://example.org/catalog.json failed: dns error",
+            "catalog signature: request to https://example.org/catalog.json.sig failed: timed out",
+            "cannot read https://example.org/catalog.json: connection reset",
+            "https://example.org/catalog.json answered HTTP 503 Service Unavailable",
+        ] {
+            assert!(could_not_ask(away), "{away}");
+        }
+        for answered in [
+            "https://example.org/catalog.json was not found (404)",
+            "https://example.org/catalog.json answered HTTP 403 Forbidden",
+            "the catalog signature does not match",
+            "refused catalog: same sequence with different contents",
+            "cannot read file:///srv/catalog.json: No such file or directory",
+        ] {
+            assert!(!could_not_ask(answered), "{answered}");
+        }
+    }
 
     /// A local catalog's mark follows its size and modification time.
     #[test]

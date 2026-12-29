@@ -747,6 +747,9 @@ UMask=0027
 #   MemoryMax=2G
 MemoryHigh=512M
 MemoryMax=1G
+# At the limit the kernel ends one process: a helper program of RAST, such as
+# git, goes alone.
+OOMPolicy=continue
 LimitNOFILE=65536
 
 # ---- Sandboxing -----------------------------------------------------------

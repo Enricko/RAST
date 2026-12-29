@@ -39,6 +39,7 @@ pub mod monitor;
 pub mod mysql;
 pub mod network;
 pub mod notifications;
+pub mod overload;
 pub mod packages;
 pub mod security;
 pub mod settings;
@@ -86,6 +87,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(alerts::routes())
+        .merge(overload::routes())
         .merge(backup::routes())
         .merge(security::routes())
         .merge(hardware::routes())

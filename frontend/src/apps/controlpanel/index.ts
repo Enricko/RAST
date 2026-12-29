@@ -1,6 +1,6 @@
 // Control Panel: profile, appearance, users, shared folders, share links,
 // storage, mail, hardware, components, network, security (with its
-// Certificate tab), alerts, update, settings.
+// Certificate tab), alerts, overload protection, update, settings.
 // Laid out like a NAS or desktop settings app: the sidebar has a search box
 // (it finds pages and the tabs inside them: "iptables", "2fa", "dns"), your
 // account card (Profile), All settings, and the pages under quiet group
@@ -22,6 +22,7 @@ import { renderMailTab } from "./mail";
 import { pageTile, renderOverview } from "./overview";
 import { renderProfileTab } from "./profile";
 import { renderNetworkTab } from "./network";
+import { renderOverloadTab } from "./overload";
 import { findRow, showRow, TAB_CHANGED } from "./panel";
 import { guardBar } from "./guard";
 import { renderSecurityTab } from "./security";
@@ -49,6 +50,7 @@ const RENDERERS: Record<string, TabRenderer> = {
   network: renderNetworkTab,
   security: renderSecurityTab,
   alerts: renderAlertsTab,
+  overload: renderOverloadTab,
   update: renderUpdateTab,
   settings: renderSettingsTab,
 };
@@ -104,9 +106,12 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
   const headerDetail = h("div", { class: "cp-header-detail small muted" });
   let headerActions = h("div", { class: "cp-header-actions" });
   const content = h("div", { class: "cp-content", role: "region", ariaLabel: "Control Panel page" });
+  // On a phone "All settings" is the way to every page, and the way back.
+  const back = h("button", { class: "cp-back", type: "button", title: "All settings", ariaLabel: "Back to all settings", onClick: () => go(OVERVIEW) }, iconSvg("chevron-left", 18));
   const header = h(
     "header",
     { class: "cp-header" },
+    back,
     h("div", { class: "cp-header-text" }, headerTitle, headerDetail),
     headerActions,
   );
@@ -279,6 +284,7 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
     const title = labelOf(tab);
     showPath(title);
     headerDetail.textContent = pageDescription(tab.id, isAdmin);
+    back.hidden = tab.id === OVERVIEW;
     ctx.setTitle(tab.id === OVERVIEW ? "Control Panel" : `Control Panel — ${title}`);
   };
 

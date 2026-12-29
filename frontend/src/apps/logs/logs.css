@@ -1,0 +1,435 @@
+/* Activity Logs (see index.ts): one slim bar, kinds as chips, and the log as
+   lines of plain words under the day they happened. */
+
+.app-logs {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--surface);
+}
+
+.lg-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px 8px;
+}
+
+.lg-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-faint);
+}
+
+.lg-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.lg-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+}
+
+.lg-tool {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.lg-tool.is-icon {
+  justify-content: center;
+  width: 34px;
+  padding: 0;
+}
+
+.lg-tool:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.lg-tool.is-on {
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+}
+
+.lg-count {
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: var(--font-size-xs);
+  line-height: 17px;
+  text-align: center;
+}
+
+.lg-kinds {
+  display: flex;
+  gap: 6px;
+  padding: 0 12px 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.lg-kind {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.lg-kind:hover {
+  background: var(--surface-hover);
+}
+
+.lg-kind.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+  font-weight: 600;
+}
+
+.lg-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 10px;
+  padding: 0 12px 12px;
+}
+
+.lg-filters[hidden] {
+  display: none;
+}
+
+.lg-field {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 130px;
+  max-width: 240px;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+}
+
+.lg-body {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  border-top: 1px solid var(--border);
+}
+
+.lg-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  /* index.ts keeps the line that is read in its place. */
+  overflow-anchor: none;
+  outline: 0;
+}
+
+.lg-list > .banner {
+  margin: 12px;
+}
+
+.lg-day-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 10px 14px 6px;
+  background: var(--surface);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  font-weight: 650;
+}
+
+.lg-row {
+  display: grid;
+  grid-template-columns: 42px 20px minmax(70px, 130px) minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 14px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lg-row:hover {
+  background: var(--surface-hover);
+}
+
+.lg-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.lg-row.is-loading {
+  display: block;
+  cursor: default;
+  padding: 10px 14px;
+}
+
+.lg-time,
+.lg-ip {
+  color: var(--text-faint);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.lg-ip {
+  grid-column: 6;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lg-icon {
+  display: grid;
+  place-items: center;
+  color: var(--text-faint);
+}
+
+.lg-who {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+
+.lg-what {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lg-words {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lg-words strong {
+  font-weight: 600;
+}
+
+.lg-detail {
+  flex: 1 1 0;
+  min-width: 60px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-size: var(--font-size-sm);
+}
+
+.lg-tag {
+  grid-column: 5;
+  padding: 1px 8px;
+  border-radius: 9px;
+  background: var(--danger-soft);
+  color: var(--danger-strong);
+  font-size: var(--font-size-xs);
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.lg-tag.is-denied {
+  background: var(--warning-soft);
+  color: var(--warning-strong);
+}
+
+.lg-row.is-failed .lg-icon {
+  color: var(--danger);
+}
+
+.lg-row.is-denied .lg-icon {
+  color: var(--warning);
+}
+
+.lg-fold {
+  grid-column: 6;
+  justify-self: end;
+  display: grid;
+  color: var(--text-faint);
+}
+
+.lg-inner {
+  margin: 0 14px 8px 38px;
+  border-left: 2px solid var(--border);
+}
+
+.lg-row.is-inner {
+  min-height: 28px;
+  padding-block: 3px;
+}
+
+.lg-older {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  color: var(--text-faint);
+  font-size: var(--font-size-sm);
+}
+
+.lg-empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 56px 20px;
+  text-align: center;
+  color: var(--text-faint);
+}
+
+.lg-empty strong {
+  color: var(--text);
+}
+
+.lg-empty .btn {
+  margin-top: 8px;
+}
+
+.lg-fresh {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 15px;
+  background: var(--accent);
+  box-shadow: var(--shadow);
+  color: var(--accent-fg);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+
+.lg-fresh[hidden] {
+  display: none;
+}
+
+.lg-facts dd {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+/* Narrow windows and phones: the words on top, who and when under them. */
+@container win (max-width: 620px) {
+  .lg-tool span:not(.lg-count) {
+    display: none;
+  }
+
+  .lg-field {
+    flex-basis: 44%;
+    max-width: none;
+  }
+
+  .lg-row {
+    grid-template-columns: 20px auto minmax(0, 1fr) auto;
+    gap: 1px 10px;
+    padding-block: 8px;
+  }
+
+  .lg-icon {
+    grid-row: 1 / span 2;
+    grid-column: 1;
+  }
+
+  .lg-what {
+    grid-row: 1;
+    grid-column: 2 / span 2;
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .lg-words {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .lg-detail {
+    flex: none;
+    max-width: 100%;
+  }
+
+  .lg-time {
+    grid-row: 2;
+    grid-column: 2;
+  }
+
+  .lg-who {
+    grid-row: 2;
+    grid-column: 3;
+    font-size: var(--font-size-sm);
+  }
+
+  .lg-tag,
+  .lg-fold {
+    grid-row: 1;
+    grid-column: 4;
+  }
+
+  .lg-row.is-run .lg-tag {
+    grid-row: 2;
+  }
+
+  .lg-ip {
+    display: none;
+  }
+
+  .lg-inner {
+    margin-inline: 24px 8px;
+  }
+}

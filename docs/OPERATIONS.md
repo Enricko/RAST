@@ -132,6 +132,46 @@ sudo rast terminal status                      # "reads GPU load" once the helpe
 - **Limits:** memory 96 M, 16 tasks. A unit that fails shows its last journal
   line as the cards' message for administrators.
 
+### Overload protection
+
+`rast-overload.service` is a small root program that holds the one program
+that takes all memory, disk, processor or processes (Control Panel → Overload
+protection; how it decides:
+[ARCHITECTURE.md](ARCHITECTURE.md#overload-protection)).
+
+```bash
+systemctl status rast-overload.service       # it runs while protection is on
+sudo journalctl -u rast-overload -f          # what it held, and why it let go
+sudo cat /run/rast-overload/state.json       # what it holds now
+```
+
+- **Start:** RAST starts it through the root helper a few seconds after its
+  own start, as a transient unit; nothing is written to `/etc`. Without the
+  helper the page says how to turn it on. It works with cgroup v2 and systemd
+  (Ubuntu 22.04, Debian 12 and later).
+- **It outlives RAST.** Stopping or updating `rast.service` leaves it running.
+  A new RAST starts a new guard, which takes the limits over.
+- **Stop:** turn it off on the page. `sudo systemctl stop rast-overload` lifts
+  every limit at once and lets paused programs go on, in an emergency too; RAST
+  starts it again within minutes while protection is on.
+- **Where the limits are:** in the kernel's cgroup files alone
+  (`memory.high`, `memory.swap.max`, `memory.max`, `io.max` and `pids.max` of
+  the unit it holds). `systemctl show` does not know them. They
+  are gone when the unit restarts, and the values from before return when the
+  shortage is over. A unit's own lower limits stay as they are.
+- **Paused programs** are stopped with SIGSTOP (`T` in `ps`). `kill -CONT`
+  lets one go on, under its ceiling; Ctrl+C or closing the terminal ends it.
+- **Always left alone:** RAST, SSH, Docker, containerd, the network, tunnels
+  (Tailscale, cloudflared, WireGuard) and systemd's own services. Databases
+  are held late and never paused, slowed or ended; virtual machines are never
+  ended.
+- **The terminal's unit** gets `OOMPolicy=continue`, so that a program the
+  kernel ends does not close everybody's shells. For a unit written by an
+  earlier RAST that is a drop-in under `/run`, until `sudo rast terminal
+  enable` writes the unit again.
+- **Cost:** about 2 MB of locked memory and 0.01 % of a core while all is
+  well.
+
 ## Monitoring and alerting
 
 Recommended minimum:
@@ -153,7 +193,7 @@ Watch these growth factors:
 | --- | --- | --- |
 | `/srv/rast/homes`, `shared` | user uploads | quotas (`RAST_DEFAULT_QUOTA_BYTES`, per-user quotas), trash cleanup |
 | `/srv/rast/.trash` | deleted files not yet purged | empty trash in the UI |
-| `/var/lib/rast/backups` | backups | schedule retention (UI), manual deletion via Backup Center/API |
+| `/var/lib/rast/backups` | backups | schedule retention (UI) for scheduled backups; those a person made are deleted by hand via Backup Center/API |
 | `rast.db` | users, sessions, jobs, audit logs | automatic retention: audit 90 days, finished jobs 30 days, login attempts 7 days |
 | journald | service logs | journald limits |
 
@@ -194,7 +234,9 @@ The Backup Center exposes one schedule row (created disabled by default:
 daily at **03:00 server-local time**, retention 7 archives, scopes `db,config`).
 Enable it in the UI or via the API (`GET/PUT /api/backups/schedule`). Frequency
 is `hourly`, `daily` or `weekly`; `retention_count` keeps the newest N archives
-and deletes older ones (rows and files).
+the schedule made and deletes older ones (rows and files). Backups a person
+made, in the UI, through the API or with `rast backup`, stay until somebody
+deletes them.
 
 Schedules use the **server's local timezone** (`chrono::Local`). A container
 with `TZ=UTC` will run "03:00" in UTC — set the host timezone deliberately.

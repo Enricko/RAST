@@ -17,9 +17,11 @@ import type { FileEntry, FileRoot } from "../../core/types";
 import { confirmDialog, contextMenu, errorMessage, modal, pickFiles, pickSave, promptDialog, type ContextMenuEntry } from "../../core/ui";
 import { droppedPaths, FILES_DRAG_TYPE, hasDragType } from "../files/drag";
 import { rootOf } from "../files/explorer";
+import type { RecentFile } from "../files/marks";
 import { revealParams } from "../files/reveal";
 import { draftStore, DRAFT_DAYS, type Draft } from "./drafts";
 import { FindBar, type FindPrefs } from "./find";
+import { recentTexts } from "./kinds";
 import { scrollToBox, textBox } from "./measure";
 import {
   askAbout,
@@ -1071,6 +1073,7 @@ class Notepad {
       // Another tab on that file shows what is there now: this one.
       const other = this.tabs.find((t) => t !== tab && t.path === path);
       if (other && !other.dirty) this.dropTab(other);
+      this.noteOpened(path);
       tab.path = path;
       tab.key = `f:${path}`;
       tab.untitled = 0;
@@ -1320,7 +1323,36 @@ class Notepad {
 
   private async openDialog(): Promise<void> {
     const picked = await pickFiles(this.ctx, { title: "Open", confirmLabel: "Open", multiple: true, startPath: this.lastFolder() ?? undefined });
-    for (const file of picked) await this.openPath(file.path, null);
+    for (const file of picked) {
+      this.noteOpened(file.path);
+      await this.openPath(file.path, null);
+    }
+  }
+
+  /** The account's list of files opened last: File Station shows it too. */
+  private noteOpened(path: string): void {
+    if (path === "/server" || path.startsWith("/server/")) return;
+    void this.ctx.api.post("/api/files/recents", { path }).catch(() => undefined);
+  }
+
+  private async openRecent(button: HTMLButtonElement): Promise<void> {
+    let files: RecentFile[];
+    try {
+      files = (await this.ctx.api.get<{ items?: RecentFile[] }>("/api/files/recents")).items ?? [];
+    } catch (error) {
+      this.ctx.toast.error(errorMessage(error));
+      return;
+    }
+    const items = recentTexts(files).map((file) => ({
+      label: file.name,
+      hint: parentOf(file.path) === "/" ? "Home" : parentOf(file.path),
+      onClick: () => {
+        this.noteOpened(file.path);
+        void this.openPath(file.path, null);
+      },
+    }));
+    if (items.length === 0) items.push({ label: "Files you open are listed here", hint: "", onClick: () => undefined });
+    this.showMenu(button, items, "Recent files");
   }
 
   private reveal(tab: Tab): void {
@@ -1399,6 +1431,7 @@ class Notepad {
       return [
         { label: "New tab", shortcut: "Alt+N", onClick: () => this.newTab() },
         { label: "Open…", shortcut: "Ctrl+O", onClick: () => void this.openDialog() },
+        { label: "Open recent…", onClick: () => void this.openRecent(this.menus[0]!) },
         "separator",
         { label: "Save", shortcut: "Ctrl+S", disabled: !ready, onClick: () => void this.save() },
         { label: "Save as…", shortcut: "Ctrl+Shift+S", disabled: !ready, onClick: () => void this.saveAs() },
@@ -1445,15 +1478,18 @@ class Notepad {
   }
 
   private openMenu(button: HTMLButtonElement): void {
+    this.showMenu(button, this.menuItems(button.dataset.menu ?? "file"), `${button.textContent ?? "Notepad"} menu`);
+  }
+
+  private showMenu(button: HTMLButtonElement, items: ContextMenuEntry[], label: string): void {
     this.closeMenu?.();
-    const name = button.dataset.menu ?? "file";
     button.setAttribute("aria-expanded", "true");
     button.classList.add("is-open");
     this.menuButton = button;
     // The menu closes itself on a choice, Escape or a click elsewhere.
-    this.closeMenu = contextMenu(0, 0, this.menuItems(name), {
+    this.closeMenu = contextMenu(0, 0, items, {
       anchor: button,
-      ariaLabel: `${button.textContent ?? "Notepad"} menu`,
+      ariaLabel: label,
       onClose: () => {
         if (this.menuButton !== button) return;
         this.menuButton = null;

@@ -11,8 +11,9 @@ import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { askAi, canAskAi, fenced, tailOf } from "../../core/ask-ai";
-import { confirmDialog, contextMenu, copyText, errorMessage, type ContextMenuEntry } from "../../core/ui";
-import { isBusy, mountShell, parseShellList, sandboxSummary, tabLabel, type ShellInfo, type ShellPhase, type ShellView } from "./shell";
+import { confirmDialog, contextMenu, copyText, errorMessage, promptDialog, type ContextMenuEntry } from "../../core/ui";
+import { countText } from "./find";
+import { isBusy, mountShell, parseNames, parseShellList, sandboxSummary, tabLabel, type ScreenKey, type ShellInfo, type ShellPhase, type ShellView } from "./shell";
 import {
   clampFontSize,
   DEFAULT_PREFS,
@@ -72,6 +73,28 @@ interface Tab {
   label: HTMLElement;
 }
 
+/** Names given to shells on this device; the window's state carries them to others. */
+const NAMES_KEY = "rast.terminal.names";
+/** A shell that calls says so again only after this long. */
+const CALL_AGAIN_MS = 60_000;
+
+/** Keys that phones and tablets lack. */
+const KEY_ROW: Array<[string, string, ScreenKey | string]> = [
+  ["Esc", "Escape", "escape"],
+  ["Tab", "Tab", "tab"],
+  ["←", "Left", "left"],
+  ["↓", "Down", "down"],
+  ["↑", "Up", "up"],
+  ["→", "Right", "right"],
+  ["/", "Slash", "/"],
+  ["-", "Dash", "-"],
+  ["|", "Pipe", "|"],
+  ["~", "Tilde", "~"],
+  ["PgUp", "Page up", "pageUp"],
+  ["PgDn", "Page down", "pageDown"],
+];
+const SCREEN_KEYS = new Set<string>(["escape", "tab", "left", "down", "up", "right", "pageUp", "pageDown"]);
+
 export function mountTerminalApp(ctx: AppContext): AppInstance {
   ctx.root.classList.add("app-terminal");
   // The shell keeps what was typed and shown: the desktop session does not.
@@ -86,6 +109,8 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   let active: Tab | null = null;
   /** Foreground program per shell, from the last poll. */
   const programs = new Map<string, string>();
+  let names = { ...readNames(), ...parseNames((ctx.params as { names?: unknown } | null)?.names) };
+  const calledAt = new Map<string, number>();
 
   let prefs = loadPrefs(storage());
   const desktopTheme = (): "dark" | "light" => (ctx.store.get().theme === "light" ? "light" : "dark");
@@ -103,13 +128,14 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   const copyButton = tool("copy", "Copy selection (Ctrl+Shift+C)", () => void active?.view?.copySelection());
   const askButton = tool("sparkle", "Ask AI about the selection (or the latest output)", () => askAboutScreen());
   if (!canAskAi(ctx)) askButton.classList.add("hidden");
+  const findButton = tool("search", "Find in the output (Ctrl+Shift+F)", () => openFind());
   const settingsButton = tool("settings", "Terminal settings", () => toggleSettings());
   settingsButton.setAttribute("aria-haspopup", "dialog");
   const bar = h(
     "div",
     { class: "term-bar hidden" },
     h("div", { class: "term-tabstrip" }, tabsEl, newButton),
-    h("div", { class: "term-tools", role: "toolbar", ariaLabel: "Terminal" }, pasteButton, copyButton, askButton, h("span", { class: "term-tools-sep", ariaHidden: true }), settingsButton),
+    h("div", { class: "term-tools", role: "toolbar", ariaLabel: "Terminal" }, findButton, pasteButton, copyButton, askButton, h("span", { class: "term-tools-sep", ariaHidden: true }), settingsButton),
   );
   const stage = h("div", { class: "term-stage hidden" });
   const empty = h(
@@ -135,8 +161,65 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     sizeText,
     fontText,
   );
+  // Touch screens: the keys their keyboards lack. Pressing one leaves the
+  // keyboard open (the pointer takes no focus).
+  const ctrlKey = h("button", { class: "term-key", type: "button", ariaPressed: false }, "Ctrl");
+  ctrlKey.addEventListener("click", () => active?.view?.holdCtrl(!active.view.ctrlHeld));
+  const keyRow = h(
+    "div",
+    { class: "term-keys hidden", role: "toolbar", ariaLabel: "Keys" },
+    ...KEY_ROW.map(([label, name, key]) => {
+      const button = h("button", { class: "term-key", type: "button", ariaLabel: name }, label);
+      button.addEventListener("click", () => (SCREEN_KEYS.has(key) ? active?.view?.press(key as ScreenKey) : active?.view?.type(key)));
+      return button;
+    }),
+  );
+  keyRow.insertBefore(ctrlKey, keyRow.children[2] ?? null);
+  keyRow.addEventListener("pointerdown", (event) => event.preventDefault());
+  keyRow.addEventListener("mousedown", (event) => event.preventDefault());
+
+  const findInput = h("input", { class: "term-find-input", type: "search", placeholder: "Find", ariaLabel: "Find in the output", autocomplete: "off", spellcheck: false });
+  const findCount = h("span", { class: "term-find-count", role: "status" });
+  const findBar = h(
+    "div",
+    { class: "term-find hidden", role: "search" },
+    findInput,
+    findCount,
+    tool("arrowUp", "Older (Enter)", () => look(-1)),
+    tool("arrowDown", "Newer (Shift+Enter)", () => look(1)),
+    tool("close", "Close (Esc)", () => closeFind()),
+  );
+  findInput.addEventListener("input", () => look());
+  findInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") look(event.shiftKey ? 1 : -1);
+    else if (event.key === "Escape") closeFind();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  stage.append(findBar);
+
+  function look(by?: 1 | -1): void {
+    const text = findInput.value;
+    const { index, count } = active?.view?.find(text, by) ?? { index: -1, count: 0 };
+    findCount.textContent = text ? countText(index, count) : "";
+  }
+
+  function openFind(): void {
+    findBar.classList.remove("hidden");
+    findInput.focus();
+    findInput.select();
+    look();
+  }
+
+  function closeFind(): void {
+    findBar.classList.add("hidden");
+    active?.view?.find("");
+    active?.view?.focus();
+  }
+
   const panel = h("div", { class: "term-panel hidden" });
-  ctx.root.append(bar, stage, statusBar, panel);
+  ctx.root.append(bar, stage, keyRow, statusBar, panel);
   stage.append(empty);
   ctx.root.dataset.termTheme = theme;
 
@@ -163,6 +246,79 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     askAi(ctx, text ? `About this from my terminal:\n${fenced(tailOf(text, 12_000))}\n\n` : "About my terminal: ");
   }
 
+  // --------------------------------------------------------------- names
+
+  function readNames(): Record<string, string> {
+    try {
+      return parseNames(JSON.parse(storage()?.getItem(NAMES_KEY) ?? "null"));
+    } catch {
+      return {};
+    }
+  }
+
+  function keepNames(next: Record<string, string>): void {
+    names = next;
+    try {
+      storage()?.setItem(NAMES_KEY, JSON.stringify(names));
+    } catch {
+      /* the names stay in this window */
+    }
+    ctx.saveState(Object.keys(names).length ? { names } : null);
+    for (const tab of tabs) updateTab(tab);
+  }
+
+  async function rename(tab: Tab): Promise<void> {
+    const info = tab.view?.info;
+    if (!info) return;
+    const name = await promptDialog({
+      title: `Name shell ${info.number}`,
+      label: "Name",
+      value: names[info.id] ?? "",
+      placeholder: `Shell ${info.number}`,
+      confirmLabel: "Save",
+      validate: (value) => (value.trim().length > 40 ? "Use up to 40 characters" : null),
+      session: ctx.dialog("shell-name", { session: info.id }),
+    });
+    if (name === null) return;
+    const { [info.id]: _old, ...others } = names;
+    keepNames(name.trim() ? { ...others, [info.id]: name.trim() } : others);
+    active?.view?.focus();
+  }
+
+  function tabMenu(tab: Tab, x: number, y: number): void {
+    const others = tabs.filter((other) => other !== tab);
+    contextMenu(
+      x,
+      y,
+      [
+        { label: "Rename…", icon: "rename", shortcut: "F2", disabled: !tab.view?.info, onClick: () => void rename(tab) },
+        { label: "New shell", icon: "plus", disabled: tabs.length >= max, onClick: () => newShell() },
+        "separator",
+        { label: "Close shell", icon: "close", onClick: () => void closeTab(tab) },
+        { label: "Close the others", icon: "close", disabled: !others.length, onClick: () => void closeAll(others) },
+      ],
+      { ariaLabel: "Shell" },
+    );
+  }
+
+  /** One after the other: each one that runs something asks first. */
+  async function closeAll(list: Tab[]): Promise<void> {
+    for (const tab of list) await closeTab(tab);
+  }
+
+  /** Something happened in a shell nobody looks at: its tab shows it, and a
+   * bell (a program that waits for an answer) is said once in a while. */
+  function onNews(tab: Tab, kind: "output" | "bell"): void {
+    const away = document.visibilityState !== "visible" || ctx.window.isMinimized() || !ctx.root.closest(".window")?.classList.contains("is-focused");
+    if (tab === active && !(kind === "bell" && away)) return;
+    if (tab !== active && tab.button.dataset.news !== "bell") tab.button.dataset.news = kind;
+    const info = tab.view?.info;
+    if (kind !== "bell" || !away || !info || Date.now() - (calledAt.get(info.id) ?? 0) < CALL_AGAIN_MS) return;
+    calledAt.set(info.id, Date.now());
+    const program = programs.get(info.id) ?? info.program;
+    ctx.toast.info(`${isBusy(program) ? program : "A program"} in ${names[info.id] || `shell ${info.number}`} is calling`);
+  }
+
   // ------------------------------------------------------------ settings
 
   function setPrefs(next: TerminalPrefs): void {
@@ -182,6 +338,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     if (shortcut === "zoomIn") setPrefs({ ...prefs, fontSize: prefs.fontSize + 1 });
     else if (shortcut === "zoomOut") setPrefs({ ...prefs, fontSize: prefs.fontSize - 1 });
     else if (shortcut === "zoomReset") setPrefs({ ...prefs, fontSize: DEFAULT_PREFS.fontSize });
+    else if (shortcut === "find") openFind();
   }
 
   function segmented<T extends string>(label: string, value: T, options: Array<[T, string]>, onPick: (next: T) => void): HTMLElement {
@@ -219,6 +376,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
         { class: "term-pop-keys small" },
         h("span", {}, h("kbd", {}, "Ctrl+Shift+C"), " copy"),
         h("span", {}, h("kbd", {}, "Ctrl+Shift+V"), " paste"),
+        h("span", {}, h("kbd", {}, "Ctrl+Shift+F"), " find"),
         h("span", {}, h("kbd", {}, "Ctrl+="), " ", h("kbd", {}, "Ctrl+−"), " text size"),
         h("span", {}, "Right click for more"),
       ),
@@ -277,6 +435,8 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     fontText.textContent = `${prefs.fontSize} px`;
     pasteButton.disabled = phase !== "ready";
     copyButton.disabled = !view;
+    ctrlKey.classList.toggle("is-on", Boolean(view?.ctrlHeld));
+    ctrlKey.setAttribute("aria-pressed", String(Boolean(view?.ctrlHeld)));
   }
 
   function contextMenuAt(x: number, y: number): void {
@@ -287,6 +447,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
       { label: "Copy", icon: "copy", shortcut: "Ctrl+Shift+C", disabled: !view.hasSelection(), onClick: () => void view.copySelection() },
       { label: "Paste", icon: "paste", shortcut: "Ctrl+Shift+V", disabled: !ready, onClick: () => void view.pasteFromClipboard() },
       { label: "Select all", icon: "selectAll", shortcut: "Ctrl+Shift+A", onClick: () => view.selectAll() },
+      { label: "Find…", icon: "search", shortcut: "Ctrl+Shift+F", onClick: () => openFind() },
       { label: "Clear screen", icon: "refresh", onClick: () => view.clear() },
     ];
     if (canAskAi(ctx)) items.push("separator", { label: "Ask AI about this", icon: "sparkle", onClick: () => askAboutScreen() });
@@ -304,7 +465,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     const view = tab.view;
     const info = view?.info;
     const program = info ? (programs.get(info.id) ?? info.program) : "";
-    tab.label.textContent = info ? tabLabel({ number: info.number, program }) : "…";
+    tab.label.textContent = info ? tabLabel({ number: info.number, program }, names[info.id]) : "…";
     tab.button.dataset.phase = view?.phase ?? "loading";
     tab.button.title = info ? `Shell ${info.number}${isBusy(program) ? ` — ${program} running` : ""}` : "New shell";
     newButton.disabled = tabs.length >= max;
@@ -312,7 +473,12 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   }
 
   function select(tab: Tab | null): void {
+    if (active !== tab && !findBar.classList.contains("hidden")) {
+      active?.view?.find("");
+      findBar.classList.add("hidden");
+    }
     active = tab;
+    if (tab) delete tab.button.dataset.news;
     for (const t of tabs) {
       const on = t === tab;
       t.view?.setVisible(on);
@@ -343,7 +509,16 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     button.addEventListener("auxclick", (event) => {
       if (event.button === 1) void closeTab(tab);
     });
+    button.addEventListener("dblclick", (event) => {
+      event.stopPropagation();
+      if (!close.contains(event.target as Node)) void rename(tab);
+    });
+    button.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      tabMenu(tab, event.clientX, event.clientY);
+    });
     button.addEventListener("keydown", (event) => {
+      if (event.key === "F2") void rename(tab);
       if (event.key === "Delete") void closeTab(tab);
       if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
         const next = tabs[(tabs.indexOf(tab) + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
@@ -361,6 +536,8 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
       prefs,
       theme,
       onChange: () => updateTab(tab),
+      onNews: (kind) => onNews(tab, kind),
+      onClose: () => void closeTab(tab),
       onShortcut,
       onContextMenu: (x, y) => {
         if (active !== tab) select(tab);
@@ -416,6 +593,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     bar.classList.add("hidden");
     stage.classList.add("hidden");
     statusBar.classList.add("hidden");
+    keyRow.classList.add("hidden");
     panel.classList.remove("hidden");
     panel.replaceChildren();
     const command = overview?.enableCommand ?? "sudo rast terminal enable";
@@ -464,6 +642,8 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
       programs.clear();
       for (const shell of shells) programs.set(shell.id, shell.program);
       const open = new Set(shells.map((shell) => shell.id));
+      const gone = Object.keys(names).filter((id) => !open.has(id));
+      if (gone.length) keepNames(Object.fromEntries(Object.entries(names).filter(([id]) => open.has(id))));
       // Shells closed or ended elsewhere end here too.
       for (const tab of tabs) {
         const id = tab.view?.info?.id;
@@ -494,6 +674,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     bar.classList.add("hidden");
     stage.classList.add("hidden");
     statusBar.classList.add("hidden");
+    keyRow.classList.add("hidden");
     panel.classList.remove("hidden");
     panel.replaceChildren();
     if (overview.image === "failed") {
@@ -551,6 +732,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     bar.classList.remove("hidden");
     stage.classList.remove("hidden");
     statusBar.classList.remove("hidden");
+    keyRow.classList.remove("hidden");
     if (overview.shellUser) {
       const sandboxed = overview.mode === "sandbox";
       userBadge.textContent = sandboxed ? `${overview.shellUser} · sandbox` : overview.shellUser;
@@ -586,15 +768,37 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   }, 250);
   const stopRealtime = [
     realtime.on("terminal.changed", () => relist.run()),
-    realtime.onResync(() => relist.run()),
+    realtime.onResync(() => {
+      wake();
+      relist.run();
+    }),
     // "Desktop" colours follow the desktop's light or dark theme.
     ctx.store.subscribe(() => {
       if (prefs.theme === "auto" && resolveTerminalTheme("auto", desktopTheme()) !== theme) applyPrefs();
     }),
   ];
 
+  /** The connection may be back: shells that wait for it try at once. */
+  function wake(): void {
+    for (const tab of tabs) tab.view?.wake();
+  }
+  const onVisible = (): void => {
+    if (document.visibilityState === "visible") wake();
+  };
+  window.addEventListener("online", wake);
+  document.addEventListener("visibilitychange", onVisible);
+
   ctx.setTitle("Terminal");
   void load();
+  ctx.onPlace((params) => {
+    names = parseNames((params as { names?: unknown } | null)?.names);
+    for (const tab of tabs) updateTab(tab);
+  });
+  ctx.onDialog("shell-name", (params) => {
+    const id = ((params ?? {}) as { session?: unknown }).session;
+    const tab = tabs.find((candidate) => candidate.view?.info?.id === id);
+    if (tab) void rename(tab);
+  });
   ctx.onReopen(() => active?.view?.focus());
   // "Close this shell?" opens again only while that shell still runs
   // something (otherwise opening it again would close the shell unasked).
@@ -620,6 +824,8 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
     destroy() {
       disposed = true;
       closeSettings?.();
+      window.removeEventListener("online", wake);
+      document.removeEventListener("visibilitychange", onVisible);
       relist.cancel();
       for (const stop of stopRealtime) stop();
       window.clearTimeout(pollTimer);

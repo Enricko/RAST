@@ -3,6 +3,7 @@
 
 import { formatBytes } from "../../core/format";
 import type { ComponentStatusResponse, DiskUsage, SystemInfo, UpdateView, User } from "../../core/types";
+import { heldFacts, heldWord, type Held } from "./overload-words";
 
 export interface Need {
   tone: "error" | "warn" | "info";
@@ -16,6 +17,7 @@ export interface Need {
 /** What the pages' own endpoints answered; what failed is left out. */
 export interface Facts {
   alerts?: { active: Array<{ key: string; title: string; severity: string }> };
+  overload?: { holds: Held[] };
   update?: Pick<UpdateView, "available" | "latest" | "current" | "running">;
   certificates?: { items: Array<{ host: string; status: string; daysLeft: number | null }> };
   info?: Pick<SystemInfo, "storage" | "dataDisk">;
@@ -74,6 +76,10 @@ export function needsAttention(facts: Facts): Need[] {
       detail: "An alert is on",
       tab: "alerts",
     });
+  }
+  // A program that only lets others go first loses nothing.
+  for (const held of facts.overload?.holds.filter((one) => one.kind !== "processor") ?? []) {
+    needs.push({ tone: "warn", title: `${held.who}: ${heldWord(held).toLowerCase()}`, detail: heldFacts(held), tab: "overload" });
   }
   for (const part of facts.components?.components ?? []) {
     if (part.status === "error") needs.push({ tone: "error", title: `${part.name} has a problem`, detail: part.detail, tab: "components" });

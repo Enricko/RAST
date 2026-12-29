@@ -962,7 +962,6 @@ input[type="radio"]:disabled {
 .card,
 .appearance-section,
 .stat-card,
-.backup-schedule-card,
 .backup-command,
 .appmgmt-compose,
 .mon-card,
@@ -976,7 +975,6 @@ input[type="radio"]:disabled {
 .appearance-section,
 .stat-card,
 .mon-card,
-.backup-schedule-card,
 .backup-command {
   background: var(--surface-2);
 }
@@ -1418,8 +1416,7 @@ input[type="radio"]:disabled {
   border-right: 1px solid var(--border);
 }
 
-.fs-table th,
-.backup-table th {
+.fs-table th {
   background: var(--surface-2);
   color: var(--text-dim);
 }
@@ -1443,13 +1440,11 @@ input[type="radio"]:disabled {
   border: 1px solid var(--border);
 }
 
-.fs-entry.is-selected,
-.backup-row.is-selected {
+.fs-entry.is-selected {
   background: var(--selection);
 }
 
-.fs-entry:hover,
-.backup-row:hover {
+.fs-entry:hover {
   background: var(--surface-hover);
 }
 

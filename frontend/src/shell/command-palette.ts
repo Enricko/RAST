@@ -3,15 +3,17 @@
 // apps, snapping/arranging windows, toggling fullscreen keyboard lock on
 // Windows, and jumping to system settings.
 
+import { findPages } from "../apps/controlpanel/pages";
 import type { AppDefinition } from "../core/app";
-import { h } from "../core/dom";
+import { h, onPointed } from "../core/dom";
 import { appIconSvg, iconSvg } from "../core/icons";
 import type { WindowInfo, WindowManager } from "../core/wm";
+import { rankEntries } from "./palette-match";
 import { orderWindowsMru } from "./window-switcher";
 
 export interface PaletteCommand {
   id: string;
-  group: "Open Windows" | "Applications" | "Window Actions" | "System";
+  group: "Open Windows" | "Applications" | "Settings" | "Window Actions" | "System";
   title: string;
   subtitle?: string;
   shortcut?: string;
@@ -25,6 +27,7 @@ export interface CommandPaletteOptions {
   wm: WindowManager;
   visibleApps: () => AppDefinition[];
   openApp: (appId: string, params?: unknown) => void;
+  isAdmin: () => boolean;
   actions: {
     showDesktop: () => void;
     openTaskView: () => void;
@@ -47,22 +50,8 @@ export interface CommandPalette {
   destroy(): void;
 }
 
-function scoreMatch(item: PaletteCommand, query: string): number {
-  if (!query) return 1;
-  const q = query.toLowerCase();
-  const title = item.title.toLowerCase();
-  const hay = `${title} ${(item.subtitle ?? "").toLowerCase()} ${(item.keywords ?? "").toLowerCase()}`;
-  if (title === q) return 100;
-  if (title.startsWith(q)) return 80;
-  if (title.includes(q)) return 60;
-  if (hay.includes(q)) return 40;
-  // Subsequence fuzzy match
-  let qi = 0;
-  for (let i = 0; i < hay.length && qi < q.length; i += 1) {
-    if (hay[i] === q[qi]) qi += 1;
-  }
-  return qi === q.length ? 20 : 0;
-}
+/** Most Control Panel places listed for one query. */
+const MAX_SETTINGS = 6;
 
 export function createCommandPalette(o: CommandPaletteOptions): CommandPalette {
   const { host, wm } = o;
@@ -239,18 +228,33 @@ export function createCommandPalette(o: CommandPaletteOptions): CommandPalette {
     return out;
   }
 
+  /** Control Panel's pages and settings that match, as the start menu finds them. */
+  function settingCommands(query: string): PaletteCommand[] {
+    if (!o.visibleApps().some((app) => app.id === "controlpanel")) return [];
+    return findPages(query, o.isAdmin())
+      .slice(0, MAX_SETTINGS)
+      .map((hit) => {
+        const { tab, section, row } = hit;
+        const place = hit.sub ? `${hit.page} › ${hit.sub}` : hit.page;
+        return {
+          id: `set:${tab}:${section ?? ""}:${row ?? ""}`,
+          group: "Settings",
+          title: row ?? place,
+          subtitle: row ? `Control Panel › ${place}` : "Control Panel",
+          keywords: query,
+          iconEl: () => iconSvg(hit.icon, 18),
+          run: () => o.openApp("controlpanel", { tab, ...(section ? { section } : {}), ...(row ? { row } : {}) }),
+        };
+      });
+  }
+
   function renderList(): void {
     if (!listEl) return;
     const q = inputEl?.value.trim() ?? "";
     if (!q) {
       filtered = allCommands.slice(0, 18);
     } else {
-      filtered = allCommands
-        .map((c) => ({ c, s: scoreMatch(c, q) }))
-        .filter((x) => x.s > 0)
-        .sort((a, b) => b.s - a.s)
-        .slice(0, 24)
-        .map((x) => x.c);
+      filtered = rankEntries([...allCommands, ...settingCommands(q)], q, 24);
     }
     selected = Math.min(selected, Math.max(0, filtered.length - 1));
 
@@ -284,7 +288,7 @@ export function createCommandPalette(o: CommandPaletteOptions): CommandPalette {
         ),
         cmd.shortcut ? h("kbd", { class: "cmdpal-key" }, cmd.shortcut) : null,
       );
-      row.addEventListener("pointerenter", () => {
+      onPointed(row, () => {
         if (selected !== idx) {
           selected = idx;
           markSelected();

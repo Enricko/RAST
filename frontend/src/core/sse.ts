@@ -84,6 +84,7 @@ const KNOWN_EVENTS = [
   "hardware.sessions",
   "terminal.changed",
   "alerts.changed",
+  "overload.changed",
   "code.changed",
   "studio.changed",
 ];

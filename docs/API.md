@@ -688,7 +688,7 @@ domain; shared addresses go to accounts and groups. Setup:
 | GET | `/api/mail/messages/{id}` | `{id, threadId, addressId, folder}` |
 | GET | `/api/mail/messages/{id}/html[?images=1]` | the HTML body as a page with no scripts (`sandbox`, `script-src 'none'`); pictures from the web only with `images=1`; header `x-rast-remote-images: 1` when it has some |
 | GET | `/api/mail/messages/{id}/attachments/{index}` · `/raw` | an attachment · the whole message (`.eml`), as downloads |
-| POST | `/api/mail/messages/action` | `{threadIds?, ids?, folder, action}`; `action` = `read`, `unread`, `star`, `unstar`, `archive`, `inbox`/`restore`/`notspam`, `trash`, `spam`, `delete` (from Trash and Spam only) |
+| POST | `/api/mail/messages/action` | `{threadIds?, ids?, folder, action}`; `action` = `read`, `unread`, `star`, `unstar`, `archive`, `inbox`/`restore`/`notspam`, `trash`, `spam`, `delete` (from Trash and Spam only). Answers `{changed, before}`: `before` lists the messages' ids by the folder they were in |
 | POST | `/api/mail/trash/empty` | `{box, folder:"trash"\|"spam"}` |
 | POST | `/api/mail/send` | `{from:addressId, to[], cc[], bcc[], subject, text, html?, attachments:[upload], replyTo?, forwardOf?, draftId?}` → `{id, threadId}`; 50 recipients, 25 MB. The server's own addresses get it at once; others through SMTP (`status` `sending` → `sent`/`failed`) |
 | POST | `/api/mail/messages/{id}/retry` | send a failed message again |
@@ -715,10 +715,11 @@ domain; shared addresses go to accounts and groups. Setup:
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/monitor/snapshot` | latest sample: `{ts, host:{cpuPercent, cpuCores, cpuPerCore:[...], cpuModel, cpuMhz, physicalCores, loadAvg:[...], memoryUsed/Total, swapUsed/Total, memory:{used, cache, free, available, buffers, cached, shared, dirty}, processCount, uptimeSecs, os:{name, kernel, arch}}, disks:[{mount, filesystem, name, totalBytes, usedBytes, availableBytes, readOnly, removable}], diskIo:[{device, readBytesPerSec, writeBytesPerSec, readTotal, writeTotal, busyPercent}], network:{rxBytesPerSec, txBytesPerSec, rxTotal, txTotal, interfaces:[{name, rxBytesPerSec, txBytesPerSec, rxTotal, txTotal, rxErrors, txErrors, addresses}]}, temperatures:[{label, celsius, criticalCelsius}], processes:[{pid, name, user, cpuPercent, memoryBytes}], containers:[{id, name, cpuPercent, memoryBytes, memoryLimitBytes, memoryPercent, pids}], gpus:[...], components:[...]}`, `unavailable` + `reason` when sampling failed; `gpus` is described [below](#gpus). Fields a host cannot report are `null` or empty (no sensors in most virtual machines; `memory.buffers`/`cached`/`shared`/`dirty` and `diskIo` on Linux only) |
+| GET | `/api/monitor/snapshot` | latest sample: `{ts, host:{cpuPercent, cpuCores, cpuPerCore:[...], cpuModel, cpuMhz, physicalCores, loadAvg:[...], memoryUsed/Total, swapUsed/Total, memory:{used, cache, free, available, buffers, cached, shared, dirty}, processCount, uptimeSecs, os:{name, kernel, arch}}, disks:[{mount, filesystem, name, totalBytes, usedBytes, availableBytes, readOnly, removable}], diskIo:[{device, readBytesPerSec, writeBytesPerSec, readTotal, writeTotal, busyPercent, model}], network:{rxBytesPerSec, txBytesPerSec, rxTotal, txTotal, interfaces:[{name, rxBytesPerSec, txBytesPerSec, rxTotal, txTotal, rxErrors, txErrors, addresses}]}, temperatures:[{label, celsius, criticalCelsius}], processes:[{pid, name, user, cpuPercent, memoryBytes}], containers:[{id, name, cpuPercent, memoryBytes, memoryLimitBytes, memoryPercent, pids}], gpus:[...], components:[...]}`, `unavailable` + `reason` when sampling failed; `gpus` is described [below](#gpus). A disk that is mounted in several places is listed once, at its shortest folder; `readOnly` is the filesystem's own state, also when RAST itself may only read it. Fields a host cannot report are `null` or empty (no sensors in most virtual machines; `memory.buffers`/`cached`/`shared`/`dirty` and `diskIo` on Linux only) |
 | GET | `/api/monitor/history?metric=cpu&points=120[&range=1h]` | `metric` is `cpu`, `mem`, `net`, `io` (disk read + write) or `gpu`; `range` is `live` (the default: the in-memory ring of the last hour), `1h`, `24h`, `7d` or `30d`; `points` (at most 1440) evenly averages the range down. Answers `{metric, range, intervalSecs, since, available, points:[...]}`; saved ranges come from the database (one row a minute, 15 minutes or hour), and `1h` joins saved minutes with the live ring. Points: `cpu` `{ts, value, max, load}`, `mem` `{ts, value (%), usedBytes, totalBytes, swapUsedBytes, swapTotalBytes}`, `net` `{ts, value, rxBytesPerSec, txBytesPerSec}`, `io` `{ts, value, readBytesPerSec, writeBytesPerSec}`. `gpu` is live only |
 | GET | `/api/monitor/history?metric=gpu&points=60[&device=gpu0]` | the GPU history, see [below](#gpus) |
 | GET | `/api/monitor/containers` | container resources (empty when Docker unavailable) |
+| GET | `/api/monitor/programs` | administrators only; what the server's services, containers and accounts use, from their cgroups: `{available, items:[{sort, name, label, cpuPercent, memoryBytes, swapBytes, readBytesPerSec, writeBytesPerSec, tasks, limited}]}`, `sort` is `service`, `container`, `webapp` or `account`, `limited` says that [overload protection](OPERATIONS.md) holds it now. Rates are counted between two requests (the first one waits a moment); nothing is read while nobody asks. `available: false` without cgroup v2 |
 
 Container inventory (names/ids/resources) is returned only to administrators
 and accounts allowed to use Applications; other accounts receive
@@ -834,6 +835,36 @@ table (`alerts.state`) across restarts. With the container rule on, Docker not
 answering for the rule's minutes is an alert with key `docker`. Changes and
 alert state publish `alerts.changed` (Admin).
 
+## Overload protection (admin; Control Panel → Overload protection)
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/overload` | `{enabled, status, detail, pressure, holds:[…], recent:[…], never:[{program, label}], free:[{program, label, until}]}` (below) |
+| PUT | `/api/overload` | `{enabled, never:[program], free?:[program]}`; at most 100 programs. `free` names those that were let go on and keep the rest of their hour (left out: all of them). Answers like `GET`. Audited as `overload.update` |
+| GET | `/api/overload/programs` | `{items:[{program, label, memory}]}`: what runs now, the biggest first, without what is always left alone |
+| POST | `/api/overload/holds/{id}` | `{action}`: `end` (the one program; 400 when it is the service itself), `restart` (its service or container), `free` (lift the limit for an hour, or until nothing is left) or `never`. Answers like `GET`; 404 when the limit is over. Audited as `overload.<action>` |
+
+- `program` is `{sort, name}`: `service` (`mysql.service`), `container` (its
+  name), `webapp` (its id, whatever the release) or `account` (a uid of the
+  server).
+- `status`: `on`, `off`, `starting`, `helper` (the root helper is off),
+  `unsupported` or `trouble`, with `detail`. `pressure: false` means that the
+  kernel keeps no record of waiting programs, so disks are not watched.
+- A hold: `{id, program, label, who, kind, way, since, used, limit, processes,
+  ending, canEnd, canRestart}`. `kind` is `memory`, `disk`, `processor` or
+  `processes`; `way` is `ceiling`, `paused`, `slowed`, `yields` or `counted`.
+  `used` and `limit` are bytes, bytes per second, hundredths of a percent of
+  the processor, or processes.
+- `recent` holds the last 30 that are over: the same fields with `at`, `total`
+  (the server's memory) and `over:{at, what, by}`; `what` is `eased`, `gone`,
+  `killed`, `freed` or `ended`. `{crowded: true, biggest:[[label, bytes]]}` is
+  a memory that several programs filled together.
+- The first time in an hour that a program is held, administrators get an
+  alert the ways Alerts sends them (key `overload:held:<kind>:<name>`), and
+  the activity log an `overload.limit`. The account whose terminal or app a
+  container is gets a notification of its own. Changes publish
+  `overload.changed` (Admin).
+
 ## Backup Center (admin; read-only grant sees status metadata)
 
 Archives contain the account database (password/session hashes), the server
@@ -845,11 +876,11 @@ group grants. A read-only `backup` grant receives status metadata only:
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/backups?page=` | `{items:[{id,fileName,sizeBytes,sha256,scope:[],status,note,createdAt,finishedAt,error,downloadable}], total}` |
+| GET | `/api/backups?page=` | `{items:[{id,fileName,sizeBytes,sha256,scope:[],status,note,scheduled,createdAt,finishedAt,error,downloadable}], total, summary:{totalBytes, newest:{at, sizeBytes}, failure:{at, error}}}`; `scheduled` is `true` for one the schedule made, `newest` the latest good one, `failure` the latest attempt when it failed (else `null`) |
 | POST | `/api/backups` | `{scope:["db","config","users","apps"], note?}` → `{jobId}` |
 | DELETE | `/api/backups/{id}` | delete archive |
 | GET | `/api/backups/{id}/download` | streamed archive (admin only, audited as `backup.download`) |
-| GET | `/api/backups/schedule` | `{enabled, frequency, timeOfDay, weekday, retentionCount, scopes, lastRunAt, nextRunAt}` |
+| GET | `/api/backups/schedule` | `{enabled, frequency, timeOfDay, weekday, retentionCount, scopes, lastRunAt, nextRunAt}`; `retentionCount` counts backups the schedule made: those a person made stay until somebody deletes them |
 | PUT | `/api/backups/schedule` | update schedule |
 | POST | `/api/backups/{id}/verify` | integrity check |
 | GET | `/api/backups/restore-guide?backupId=` | `{steps:[...], warning, rollback}` (admin only); user files are restored into the storage roots, never `/` |
@@ -872,9 +903,9 @@ place`), after which it finishes.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/packages` | `{catalog:{url,name,official,keyId,officialKey,sequence,generatedAt,expiresAt,checkedAt,lastAttemptAt,nextCheckAt,intervalMinutes,checking,stale,expired,lastError}, host:{os,arch,target,libc,glibcVersion,kernel,rastVersion}, shell:{enabled,installed,active,profile,binDir,syncCommand,system:{enabled,linked,pending,displaced,directory,watcher}}, counts:{all,installed,updates,updatesReady}, canManage, apps:[{id,name,description,installed,removable}], packages:[PackageView]}`. `PackageView.system` is the runtime the operating system already has (`{command,path,realPath,version,versionCommand,output,source:"apt"\|"snap"\|"manual",sourcePackage,onPath,displaced,detectedAt}`, `displaced` while a manual install is moved aside for the system-wide link; the version is read by running the command, confined), `terminal` what a login shell runs (`{command,source:"package-center"\|"system",version,path}`); an update with `fromSystem: true` installs a newer version of the system runtime's release line next to it. `installed` counts system runtimes. `PackageView.hostService` is the server's own copy of the service an app is for, such as its MySQL beside the `mysql` app (`{name,path,version,source,sourcePackage,running,port,update,automaticUpdates,detectedAt}`; `update` is a newer version apt has ready, `automaticUpdates` whether the server installs updates by itself); `counts` include it. Without one, `hostOffer` is the version apt would install (`{name,version,package}`). `hostJob` is the id of the job that installs or updates it now, `hostResult` how the last one went (`{ok,message,at}`, since RAST started; administrators only) |
+| GET | `/api/packages` | `{catalog:{url,name,official,keyId,officialKey,sequence,generatedAt,expiresAt,checkedAt,lastAttemptAt,nextCheckAt,intervalMinutes,checking,stale,expired,lastError,unreachable}, host:{os,arch,target,libc,glibcVersion,kernel,rastVersion}, shell:{enabled,installed,active,profile,binDir,syncCommand,system:{enabled,linked,pending,displaced,directory,watcher}}, counts:{all,installed,updates,updatesReady}, canManage, apps:[{id,name,description,installed,removable}], packages:[PackageView]}`. `PackageView.system` is the runtime the operating system already has (`{command,path,realPath,version,versionCommand,output,source:"apt"\|"snap"\|"manual",sourcePackage,onPath,displaced,detectedAt}`, `displaced` while a manual install is moved aside for the system-wide link; the version is read by running the command, confined), `terminal` what a login shell runs (`{command,source:"package-center"\|"system",version,path}`); an update with `fromSystem: true` installs a newer version of the system runtime's release line next to it. `installed` counts system runtimes. `PackageView.hostService` is the server's own copy of the service an app is for, such as its MySQL beside the `mysql` app (`{name,path,version,source,sourcePackage,running,port,update,automaticUpdates,detectedAt}`; `update` is a newer version apt has ready, `automaticUpdates` whether the server installs updates by itself); `counts` include it. Without one, `hostOffer` is the version apt would install (`{name,version,package}`). `hostJob` is the id of the job that installs or updates it now, `hostResult` how the last one went (`{ok,message,at}`, since RAST started; administrators only) |
 | GET | `/api/packages/{id}` | `{package: PackageView, jobs:[{jobId,packageId,version,action,status,progress,total,message,error,username,createdAt,finishedAt}]}`; `message` of a finished job is a summary (`Installed and verified Go 1.26.11 · RAST default`) |
-| POST | `/api/packages/check` | fetch and verify the signed catalog now (also looks for new releases of imported packages) → `{catalog}`; a refused catalog keeps the last verified one and reports `lastError`/`stale` |
+| POST | `/api/packages/check` | fetch and verify the signed catalog now (also looks for new releases of imported packages) → `{catalog}`; a refused catalog keeps the last verified one and reports `lastError`/`stale`; `unreachable: true` means that the last try got no answer at all (no connection), rather than one that was refused |
 | POST | `/api/packages/{id}/install` | `{version, makeDefault?}` → `{jobId}`; only versions of the verified catalog that are compatible with this host; 503 while the catalog is expired |
 | POST | `/api/packages/{id}/update` | `{version?, makeDefault?}` → `{jobId}`; without `version`: newest compatible version of the default's channel (without a default: of the system runtime's release line). Installs next to the current version, which stays for rollback. Without `makeDefault`, the first App Center version becomes the default unless the system already provides the command |
 | PUT | `/api/packages/{id}/default` | `{version}` → `{ok, activation:{shims,conflicts}}`; switches `runtimes/<id>/current` and the `bin/` shims atomically. `{system: true}` goes back to the system's runtime: removes `current` and the shims, keeps the installed versions (400 without a system runtime on PATH, 409 while consumers follow the default) |
@@ -898,9 +929,9 @@ installable). Manifest format: [`rast-package.schema.json`](rast-package.schema.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/logs?page&perPage&actor&action&result&from&to&q` | admin sees all, users see their own |
+| GET | `/api/logs?page&perPage&actor&action&prefix&result&from&to&q&before` | admin sees all, users see their own. `prefix`: beginnings of actions, comma-separated (`file.,share.`); `result=problem`: everything that did not work out; `before=<createdAt>:<id>`: only entries older than that one (the next piece of a list that grows at the top) |
 | GET | `/api/logs/actions` | filter options |
-| GET | `/api/logs/export` | CSV download |
+| GET | `/api/logs/export` | CSV download, with the same filters |
 
 ## Jobs
 

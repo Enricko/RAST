@@ -1247,13 +1247,31 @@ async fn inspect_restored_database(path: &Path) -> AppResult<Value> {
     }))
 }
 
-/// Delete backups beyond `keep` newest archives (rows and files).
+/// The note of a backup the schedule made: only these are ever removed by
+/// themselves. What a person (or `rast update`) made stays until a person
+/// deletes it.
+pub fn scheduled_note(frequency: &str) -> String {
+    format!("scheduled {frequency} backup")
+}
+
+pub fn is_scheduled(note: &str) -> bool {
+    ["hourly", "daily", "weekly"]
+        .iter()
+        .any(|frequency| note == scheduled_note(frequency))
+}
+
+/// [`is_scheduled`] in SQL.
+const SCHEDULED: &str =
+    "note IN ('scheduled hourly backup', 'scheduled daily backup', 'scheduled weekly backup')";
+
+/// Delete scheduled backups beyond the `keep` newest (rows and files).
 pub async fn prune_retention(cfg: &Config, pool: &SqlitePool, keep: i64) -> AppResult<Vec<String>> {
     let keep = keep.clamp(1, MAX_FREE_RETENTION_COUNT);
     use sqlx::Row;
-    let rows = sqlx::query(
-        "SELECT id, path FROM backups WHERE status = 'done' ORDER BY created_at DESC LIMIT -1 OFFSET ?",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, path FROM backups WHERE status = 'done' AND {SCHEDULED}
+         ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+    )))
     .bind(keep)
     .fetch_all(pool)
     .await?;
@@ -1274,9 +1292,9 @@ pub async fn prune_retention(cfg: &Config, pool: &SqlitePool, keep: i64) -> AppR
     Ok(removed)
 }
 
-/// Delete backups older than `retention_days` days (always capped at
-/// `MAX_FREE_RETENTION_DAYS` on the standard plan), plus any backups beyond
-/// `keep_count` newest archives so disk storage cannot grow unbounded.
+/// Delete scheduled backups older than `retention_days` days (always capped at
+/// `MAX_FREE_RETENTION_DAYS` on the standard plan), plus any beyond the
+/// `keep_count` newest so that disk storage cannot grow unbounded.
 pub async fn prune_retention_policy(
     cfg: &Config,
     pool: &SqlitePool,
@@ -1286,9 +1304,10 @@ pub async fn prune_retention_policy(
     let days = retention_days.clamp(1, MAX_FREE_RETENTION_DAYS);
     let cutoff_ms = db::now_ms() - days * 86_400_000;
     use sqlx::Row;
-    let expired = sqlx::query(
-        "SELECT id, path FROM backups WHERE status = 'done' AND created_at < ? ORDER BY created_at ASC",
-    )
+    let expired = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, path FROM backups WHERE status = 'done' AND {SCHEDULED} AND created_at < ?
+         ORDER BY created_at ASC",
+    )))
     .bind(cutoff_ms)
     .fetch_all(pool)
     .await?;
@@ -2163,6 +2182,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_person_made_is_never_removed_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        cfg.ensure_dirs().unwrap();
+        let pool = db::init(&cfg).await.unwrap();
+        std::fs::create_dir_all(cfg.backup_dir()).unwrap();
+        let day = 86_400_000;
+        let now = db::now_ms();
+        let backups = [
+            ("mine-old", "before the move", 90),
+            ("update-old", "before updating to 0.15.2", 40),
+            ("plain-old", "", 30),
+            ("nightly-old", "scheduled daily backup", 9),
+            ("nightly-3", "scheduled daily backup", 3),
+            ("nightly-2", "scheduled daily backup", 2),
+            ("nightly-1", "scheduled daily backup", 1),
+        ];
+        for (id, note, age) in backups {
+            let path = cfg.backup_dir().join(format!("{id}.tar.gz"));
+            std::fs::write(&path, b"x").unwrap();
+            sqlx::query(
+                "INSERT INTO backups (id, file_name, path, size_bytes, sha256, scope, status, note, created_at, finished_at, error)
+                 VALUES (?, ?, ?, 1, '', '[\"db\"]', 'done', ?, ?, ?, '')",
+            )
+            .bind(id)
+            .bind(format!("{id}.tar.gz"))
+            .bind(path.display().to_string())
+            .bind(note)
+            .bind(now - age * day)
+            .bind(now - age * day)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Seven days, and the two newest of the schedule's own.
+        let removed = prune_retention_policy(&cfg, &pool, 7, 2).await.unwrap();
+        assert_eq!(removed.len(), 2, "{removed:?}");
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM backups ORDER BY created_at")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            left,
+            [
+                "mine-old",
+                "update-old",
+                "plain-old",
+                "nightly-2",
+                "nightly-1"
+            ]
+        );
+        for id in &left {
+            assert!(cfg.backup_dir().join(format!("{id}.tar.gz")).exists());
+        }
+        for frequency in ["hourly", "daily", "weekly"] {
+            let note = scheduled_note(frequency);
+            assert!(is_scheduled(&note) && SCHEDULED.contains(&format!("'{note}'")));
+        }
+    }
+
+    #[tokio::test]
     async fn prune_retention_policy_removes_backups_older_than_configured_days() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_cfg(dir.path());
@@ -2180,7 +2260,7 @@ mod tests {
         // 5 days old vs 1 day old, retention set to 3 days.
         sqlx::query(
             "INSERT INTO backups (id, file_name, path, size_bytes, sha256, scope, status, note, created_at, finished_at, error)
-             VALUES ('old', 'old.tar.gz', ?, 3, '', '[\"db\"]', 'done', '', ?, ?, '')",
+             VALUES ('old', 'old.tar.gz', ?, 3, '', '[\"db\"]', 'done', 'scheduled daily backup', ?, ?, '')",
         )
         .bind(old_path.display().to_string())
         .bind(now - 5 * 86_400_000)
@@ -2191,7 +2271,7 @@ mod tests {
 
         sqlx::query(
             "INSERT INTO backups (id, file_name, path, size_bytes, sha256, scope, status, note, created_at, finished_at, error)
-             VALUES ('fresh', 'fresh.tar.gz', ?, 5, '', '[\"db\"]', 'done', '', ?, ?, '')",
+             VALUES ('fresh', 'fresh.tar.gz', ?, 5, '', '[\"db\"]', 'done', 'scheduled daily backup', ?, ?, '')",
         )
         .bind(fresh_path.display().to_string())
         .bind(now - 86_400_000)
@@ -2277,7 +2357,16 @@ mod tests {
         drop(server);
         let restored = restore_database(&cfg, &archive).await.unwrap();
         assert_eq!(restored["restored"], true);
-        // The lock is released after the restore finished.
-        assert!(db::InstanceLock::try_acquire(&cfg).unwrap().is_some());
+        // The lock is released after the restore finished. (A program that
+        // another test starts right then holds a copy of it for a moment.)
+        let mut free = false;
+        for _ in 0..100 {
+            free = db::InstanceLock::try_acquire(&cfg).unwrap().is_some();
+            if free {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(free);
     }
 }

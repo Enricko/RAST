@@ -1795,3 +1795,9 @@
     display: none;
   }
 }
+
+/* A picture in its real size (preview.ts): its place scrolls. */
+.fx-stage > .preview-frame:has(.preview-image.is-actual) {
+  display: block;
+  overflow: auto;
+}

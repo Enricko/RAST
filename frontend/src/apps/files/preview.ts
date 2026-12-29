@@ -58,7 +58,8 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     dialog?.setAttribute("aria-label", title);
     const heading = dialog?.querySelector(".modal-title");
     if (heading) heading.textContent = title;
-    body.replaceChildren(...(steps ? [steps] : []), ...shown.parts);
+    const [meta, actions, frame] = shown.parts;
+    body.replaceChildren(h("div", { class: "preview-bar" }, steps, meta, actions), frame ?? "");
     // A step to the last one leaves its button disabled: keep the keys here.
     if (dialog && !dialog.contains(document.activeElement)) (back.disabled ? forward : back).focus();
   };
@@ -176,6 +177,7 @@ function drawPreview(
         ),
       );
     });
+    zoomable(frame, image);
     frame.appendChild(image);
   } else if (kind === "pdf") {
     const iframe = document.createElement("iframe");
@@ -282,6 +284,39 @@ function drawPreview(
       }
     },
   };
+}
+
+/** A click shows a picture in its real size, where it was clicked, and back. */
+function zoomable(frame: HTMLElement, image: HTMLImageElement): void {
+  const larger = (): boolean => image.naturalWidth > image.clientWidth + 1 || image.classList.contains("is-actual");
+  image.addEventListener("load", () => image.classList.toggle("can-zoom", larger()));
+  new ResizeObserver(() => image.classList.toggle("can-zoom", larger())).observe(frame);
+  let from: { x: number; y: number; left: number; top: number } | null = null;
+  let moved = false;
+  image.addEventListener("click", (event) => {
+    if (moved || !larger()) return;
+    const box = image.getBoundingClientRect();
+    const at = { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height };
+    image.classList.toggle("is-actual");
+    const now = image.getBoundingClientRect();
+    frame.scrollLeft += now.left + at.x * now.width - event.clientX;
+    frame.scrollTop += now.top + at.y * now.height - event.clientY;
+  });
+  // Dragging moves a picture that is larger than its place.
+  image.addEventListener("pointerdown", (event) => {
+    moved = false;
+    if (event.button !== 0 || event.pointerType === "touch" || !image.classList.contains("is-actual")) return;
+    event.preventDefault();
+    image.setPointerCapture(event.pointerId);
+    from = { x: event.clientX, y: event.clientY, left: frame.scrollLeft, top: frame.scrollTop };
+  });
+  image.addEventListener("pointermove", (event) => {
+    if (!from) return;
+    if (Math.abs(event.clientX - from.x) + Math.abs(event.clientY - from.y) > 4) moved = true;
+    frame.scrollLeft = from.left - (event.clientX - from.x);
+    frame.scrollTop = from.top - (event.clientY - from.y);
+  });
+  for (const type of ["pointerup", "pointercancel"]) image.addEventListener(type, () => (from = null));
 }
 
 function stepButton(icon: string, label: string, onClick: () => void): HTMLButtonElement {

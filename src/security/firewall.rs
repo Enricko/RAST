@@ -347,8 +347,29 @@ pub struct RootRun {
     pub truncated: bool,
 }
 
-/// Run `script` as root.
+/// Why a script did not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootError {
+    /// The root helper is off.
+    Off,
+    Failed(String),
+}
+
+/// Run `script` as root, for the pages about the firewall.
 pub async fn run_root(script: &str, timeout_secs: u32) -> Result<RootRun, String> {
+    run_as_root(script, timeout_secs)
+        .await
+        .map_err(|error| match error {
+            RootError::Off => {
+                "Firewall details come from the root helper. Turn it on with `sudo rast terminal enable`."
+                    .to_string()
+            }
+            RootError::Failed(why) => why,
+        })
+}
+
+/// Run `script` as root.
+pub async fn run_as_root(script: &str, timeout_secs: u32) -> Result<RootRun, RootError> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         let run = tokio::time::timeout(
@@ -360,8 +381,8 @@ pub async fn run_root(script: &str, timeout_secs: u32) -> Result<RootRun, String
                 .output(),
         )
         .await
-        .map_err(|_| "the check took too long".to_string())?
-        .map_err(|e| format!("cannot run sh: {e}"))?;
+        .map_err(|_| RootError::Failed("the check took too long".into()))?
+        .map_err(|e| RootError::Failed(format!("cannot run sh: {e}")))?;
         return Ok(RootRun {
             exit_code: run.status.code(),
             stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
@@ -377,11 +398,8 @@ pub async fn run_root(script: &str, timeout_secs: u32) -> Result<RootRun, String
             stderr: run.stderr,
             truncated: run.truncated,
         }),
-        Err(TerminalError::Off) => Err(
-            "Firewall details come from the root helper. Turn it on with `sudo rast terminal enable`."
-                .to_string(),
-        ),
-        Err(error) => Err(error.to_string()),
+        Err(TerminalError::Off) => Err(RootError::Off),
+        Err(error) => Err(RootError::Failed(error.to_string())),
     }
 }
 
@@ -1349,7 +1367,7 @@ pub async fn unban(
 // Changing ufw (Control Panel → Security → Ports & Firewall)
 // ---------------------------------------------------------------------------
 
-pub(super) fn sh_quote(text: &str) -> String {
+pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 

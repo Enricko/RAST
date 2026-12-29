@@ -7,7 +7,7 @@ import "./mail.css";
 import type { AppContext } from "../../core/app";
 import { apiErrorMessage } from "../../core/api";
 import { debounce, h } from "../../core/dom";
-import { formatBytes, formatDateTime, formatTime } from "../../core/format";
+import { formatBytes, formatClock, formatDateTime } from "../../core/format";
 import { fileIcon, iconSvg } from "../../core/icons";
 import { getRealtime } from "../../core/realtime";
 import { confirmDialog, contextMenu } from "../../core/ui";
@@ -24,6 +24,9 @@ const FOLDERS: Array<{ id: Folder; label: string; icon: string }> = [
   { id: "trash", label: "Trash", icon: "trash" },
 ];
 
+/** What an action that moves conversations says, with Undo beside it. */
+const MOVED: Record<string, string> = { archive: "archived", trash: "moved to Trash", spam: "moved to Spam", notspam: "moved to Inbox", restore: "moved to Inbox" };
+
 /** Where a message's folder is shown. */
 function viewOf(folder: string): Folder {
   if (folder === "archive") return "all";
@@ -33,7 +36,7 @@ function viewOf(folder: string): Folder {
 function shortDate(ts: number): string {
   const date = new Date(ts);
   const now = new Date();
-  if (date.toDateString() === now.toDateString()) return formatTime(ts);
+  if (date.toDateString() === now.toDateString()) return formatClock(ts);
   if (date.getFullYear() === now.getFullYear()) return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   return date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
@@ -248,7 +251,7 @@ async function mountMail(ctx: AppContext): Promise<void> {
         )
       : "";
     side.replaceChildren(
-      h("button", { class: "mail-compose-btn", type: "button", disabled: !addresses.length, onClick: () => void compose(host, { from: place.box === "all" ? undefined : place.box }) }, iconSvg("compose", 18), h("span", {}, "Compose")),
+      h("button", { class: "mail-compose-btn", type: "button", title: "Write a message", ariaLabel: "Compose", disabled: !addresses.length, onClick: () => void compose(host, { from: place.box === "all" ? undefined : place.box }) }, iconSvg("compose", 18), h("span", {}, "Compose")),
       h(
         "nav",
         { class: "mail-folders" },
@@ -258,6 +261,8 @@ async function mountMail(ctx: AppContext): Promise<void> {
             {
               class: `mail-nav${place.folder === folder.id && !place.q ? " is-active" : ""}${(shown[folder.id] ?? 0) > 0 && folder.id !== "drafts" ? " has-unread" : ""}`,
               type: "button",
+              title: folder.label,
+              ariaLabel: `${folder.label}${(shown[folder.id] ?? 0) > 0 ? `, ${shown[folder.id]}` : ""}`,
               onClick: () => go({ folder: folder.id, page: 0, thread: null, q: "" }),
             },
             iconSvg(folder.icon, 17),
@@ -273,7 +278,7 @@ async function mountMail(ctx: AppContext): Promise<void> {
   function boxButton(id: "all" | number, label: string, icon: string, unread: number, title?: string): HTMLElement {
     return h(
       "button",
-      { class: `mail-nav${place.box === id ? " is-active" : ""}${unread ? " has-unread" : ""}`, type: "button", title: title || label, onClick: () => go({ box: id, page: 0, thread: null }) },
+      { class: `mail-nav${place.box === id ? " is-active" : ""}${unread ? " has-unread" : ""}`, type: "button", title: title || label, ariaLabel: `${label}${unread ? `, ${unread} unread` : ""}`, onClick: () => go({ box: id, page: 0, thread: null }) },
       iconSvg(icon, 16),
       h("span", { class: "mail-nav-label" }, label),
       unread ? h("span", { class: "mail-nav-count" }, String(unread)) : null,
@@ -296,13 +301,29 @@ async function mountMail(ctx: AppContext): Promise<void> {
   async function act(action: string, threadIds: number[], ids: number[] = []): Promise<void> {
     if (!threadIds.length && !ids.length) return;
     try {
-      await ctx.api.post("/api/mail/messages/action", { threadIds, ids, folder: place.folder, action });
+      const { before } = await ctx.api.post<{ before?: Record<string, number[]> }>("/api/mail/messages/action", { threadIds, ids, folder: place.folder, action });
       selected.clear();
+      const done = MOVED[action];
+      const count = threadIds.length || ids.length;
+      if (done && before) ctx.toast.info(count > 1 ? `${count} ${threadIds.length ? "conversations" : "messages"} ${done}` : `${threadIds.length ? "Conversation" : "Message"} ${done}`, { action: { label: "Undo", onClick: () => void takeBack(before) } });
       if (["archive", "trash", "spam", "notspam", "delete", "inbox"].includes(action) && place.thread !== null) {
         go({ thread: null });
       } else {
         refreshSoon();
       }
+    } catch (error) {
+      ctx.toast.error(apiErrorMessage(error));
+    }
+  }
+
+  /** Put messages back in the folders they were in. */
+  async function takeBack(before: Record<string, number[]>): Promise<void> {
+    try {
+      for (const [folder, ids] of Object.entries(before)) {
+        const steps = folder === "trash" ? ["trash"] : folder === "archive" || folder === "spam" ? ["restore", folder] : ["restore"];
+        for (const action of steps) await ctx.api.post("/api/mail/messages/action", { ids, action });
+      }
+      refreshSoon();
     } catch (error) {
       ctx.toast.error(apiErrorMessage(error));
     }
@@ -346,7 +367,7 @@ async function mountMail(ctx: AppContext): Promise<void> {
     const p = page;
     const allIds = p.threads.map((t) => t.threadId);
     const ids = [...selected];
-    const check = h("input", { type: "checkbox", class: "mail-check", title: "Select all", checked: ids.length > 0 && ids.length === allIds.length }) as HTMLInputElement;
+    const check = h("input", { type: "checkbox", class: "mail-check", title: "Select all", ariaLabel: "Select all", checked: ids.length > 0 && ids.length === allIds.length }) as HTMLInputElement;
     check.indeterminate = ids.length > 0 && ids.length < allIds.length;
     check.addEventListener("change", () => {
       if (check.checked) allIds.forEach((id) => selected.add(id));
@@ -382,8 +403,17 @@ async function mountMail(ctx: AppContext): Promise<void> {
       view.replaceChildren(toolbar, heading ?? "", h("div", { class: "mail-empty" }, iconSvg(FOLDERS.find((f) => f.id === place.folder)?.icon ?? "mail", 36), h("span", { class: "muted" }, empty[place.folder] ?? "No mail.")));
       return;
     }
-    const list = h("div", { class: "mail-list", role: "list" }, ...p.threads.map(row));
+    // The same page drawn anew (new mail, a star): it stays where it was read.
+    const old = view.querySelector<HTMLElement>(".mail-list");
+    const key = `${place.box}|${place.folder}|${place.q}|${p.page}`;
+    const top = old?.dataset.key === key ? old.scrollTop : 0;
+    const focused = old?.contains(document.activeElement) ? (document.activeElement as HTMLElement).closest<HTMLElement>(".mail-row") : null;
+    const part = focused && document.activeElement !== focused ? [...focused.children].indexOf(document.activeElement as Element) : -1;
+    const list = h("div", { class: "mail-list", role: "list", dataset: { key } }, ...p.threads.map(row));
     view.replaceChildren(toolbar, heading ?? "", list);
+    list.scrollTop = top;
+    const again = focused ? list.querySelector<HTMLElement>(`[data-thread="${focused.dataset.thread}"]`) : null;
+    if (again) ((again.children[part] as HTMLElement | undefined) ?? again).focus({ preventScroll: true });
   }
 
   async function emptyFolder(): Promise<void> {
@@ -422,10 +452,10 @@ async function mountMail(ctx: AppContext): Promise<void> {
     const box = place.box === "all" && (overview?.addresses.length ?? 0) > 1 ? h("span", { class: "mail-row-box" }, addressLabel(t.addressId).split("@")[0] ?? "") : null;
     const star = h(
       "button",
-      { class: `mail-star${t.starred ? " is-on" : ""}`, type: "button", title: t.starred ? "Starred" : "Not starred", onClick: (e) => { e.stopPropagation(); void act(t.starred ? "unstar" : "star", [t.threadId]); } },
+      { class: `mail-star${t.starred ? " is-on" : ""}`, type: "button", title: t.starred ? "Remove star" : "Add star", ariaLabel: "Star", ariaPressed: t.starred, onClick: (e) => { e.stopPropagation(); void act(t.starred ? "unstar" : "star", [t.threadId]); } },
       iconSvg(t.starred ? "star-filled" : "star", 16),
     );
-    const check = h("input", { type: "checkbox", class: "mail-check", checked: selected.has(t.threadId), onClick: (e) => e.stopPropagation() }) as HTMLInputElement;
+    const check = h("input", { type: "checkbox", class: "mail-check", ariaLabel: `Select: ${t.subject || "(no subject)"}`, checked: selected.has(t.threadId), onClick: (e) => e.stopPropagation() }) as HTMLInputElement;
     check.addEventListener("change", () => {
       if (check.checked) selected.add(t.threadId);
       else selected.delete(t.threadId);
@@ -437,6 +467,7 @@ async function mountMail(ctx: AppContext): Promise<void> {
         class: `mail-row${t.unread ? " is-unread" : ""}${selected.has(t.threadId) ? " is-selected" : ""}`,
         role: "listitem",
         tabIndex: 0,
+        dataset: { thread: String(t.threadId) },
         onClick: () => openThread(t),
         onKeyDown: (e) => { if (e.key === "Enter") openThread(t); },
         onContextMenu: (e) => {
@@ -544,7 +575,7 @@ async function mountMail(ctx: AppContext): Promise<void> {
     const avatar = h("span", { class: "mail-avatar", style: `--h:${hue(m.from.address)}` }, initials(m.from.name || m.from.address));
     const star = h(
       "button",
-      { class: `mail-star${m.starred ? " is-on" : ""}`, type: "button", title: m.starred ? "Starred" : "Not starred", onClick: (e) => { e.stopPropagation(); void act(m.starred ? "unstar" : "star", [], [m.id]); } },
+      { class: `mail-star${m.starred ? " is-on" : ""}`, type: "button", title: m.starred ? "Remove star" : "Add star", ariaLabel: "Star", ariaPressed: m.starred, onClick: (e) => { e.stopPropagation(); void act(m.starred ? "unstar" : "star", [], [m.id]); } },
       iconSvg(m.starred ? "star-filled" : "star", 16),
     );
     const more = h("button", { class: "mail-icon-btn", type: "button", title: "More", onClick: (e) => {

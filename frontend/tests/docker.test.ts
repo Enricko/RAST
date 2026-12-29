@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { inkOn } from "../src/apps/applications/catalog";
 import {
   containerStateLabel,
+  containerTone,
   dockerTime,
   filterGroups,
   filterImages,
@@ -92,8 +94,14 @@ test("group state summarises running containers", () => {
 });
 
 test("container state labels include the exit code", () => {
-  assert.equal(containerStateLabel({ state: "exited", status: "Exited (137) 2 days ago" }), "Exited (137)");
-  assert.equal(containerStateLabel({ state: "exited", status: "" }), "Exited");
+  assert.equal(containerStateLabel({ state: "exited", status: "Exited (137) 2 days ago" }), "Stopped (137)");
+  assert.equal(containerStateLabel({ state: "exited", status: "Exited (0) 2 days ago" }), "Stopped");
+  assert.equal(containerStateLabel({ state: "exited", status: "Exited (143) 2 days ago" }), "Stopped");
+  assert.equal(containerStateLabel({ state: "exited", status: "" }), "Stopped");
+  assert.equal(containerStateLabel({ state: "exited", status: "Exited (3) 2 days ago" }), "Failed (3)");
+  assert.equal(containerStateLabel({ state: "running", status: "Up 3 minutes (unhealthy)" }), "Unhealthy");
+  assert.equal(containerStateLabel({ state: "running", status: "Up 3 seconds (health: starting)" }), "Starting");
+  assert.equal(containerStateLabel({ state: "running", status: "Up 3 minutes (healthy)" }), "Running");
   assert.equal(containerStateLabel({ state: "running" }), "Running");
 });
 
@@ -226,4 +234,21 @@ test("small helpers", () => {
   assert.equal(dockerTime("2026-11-10T13:24:02Z"), Date.parse("2026-11-10T13:24:02Z"));
   assert.deepEqual(pushSample([1, 2, 3], 4, 3), [2, 3, 4]);
   assert.deepEqual(pushSample([], Number.NaN), [0]);
+});
+
+test("a program that failed looks different from one that was stopped", () => {
+  assert.equal(containerTone({ state: "exited", status: "Exited (0) 1 hour ago" }), "idle");
+  assert.equal(containerTone({ state: "exited", status: "Exited (1) 1 hour ago" }), "error");
+  assert.equal(containerTone({ state: "running", status: "Up 1 hour (unhealthy)" }), "error");
+  assert.equal(containerTone({ state: "running", status: "Up 1 hour" }), "ok");
+  const [failed] = groupContainers([container("a", { project: "p", state: "exited", status: "Exited (0) 1 hour ago" }), container("b", { project: "p", state: "exited", status: "Exited (1) 1 hour ago" })], []);
+  assert.deepEqual([groupState(failed!).label, groupState(failed!).tone], ["Failed", "error"]);
+  const [sick] = groupContainers([container("a", { project: "p", status: "Up 1 hour (unhealthy)" }), container("b", { project: "p", status: "Up 1 hour" })], []);
+  assert.deepEqual([groupState(sick!).label, groupState(sick!).tone], ["Unhealthy", "error"]);
+});
+
+test("letters on an app's tile can be read on every colour", () => {
+  assert.equal(inkOn("#0082c9"), "#ffffff");
+  assert.equal(inkOn("#ffd43b"), "#10161d");
+  assert.equal(inkOn("#10161d"), "#ffffff");
 });

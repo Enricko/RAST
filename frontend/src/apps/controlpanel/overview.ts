@@ -22,15 +22,16 @@ const LOOK_AGAIN_MS = 60_000;
 async function askAll(tab: TabRenderContext): Promise<Facts> {
   const get = <T>(path: string, query?: Record<string, unknown>): Promise<T | undefined> =>
     tab.ctx.api.get<T>(path, query).catch(() => undefined);
-  const [alerts, update, certificates, info, components, users] = await Promise.all([
+  const [alerts, overload, update, certificates, info, components, users] = await Promise.all([
     get<NonNullable<Facts["alerts"]>>("/api/alerts"),
+    get<NonNullable<Facts["overload"]>>("/api/overload"),
     get<UpdateView>("/api/system/update"),
     get<NonNullable<Facts["certificates"]>>("/api/security/certificates"),
     get<SystemInfo>("/api/system/info"),
     get<ComponentStatusResponse>("/api/system/components"),
     get<Page<User>>("/api/users", { page: 1, perPage: 100 }),
   ]);
-  return { alerts, update, certificates, info, components, users: users?.items };
+  return { alerts, overload, update, certificates, info, components, users: users?.items };
 }
 
 function needRow(tab: TabRenderContext, need: Need): HTMLElement {
@@ -67,7 +68,7 @@ function watchNeeds(tab: TabRenderContext, isAdmin: boolean): { el: HTMLElement;
   const again = debounceTask(() => void look(), 600);
   const realtime = getRealtime(tab.ctx.events);
   const kinds = isAdmin
-    ? ["alerts.changed", "system.update", "security.changed", "user.changed", "file.quota"]
+    ? ["alerts.changed", "overload.changed", "system.update", "security.changed", "user.changed", "file.quota"]
     : ["user.changed", "file.quota"];
   const stops = [...kinds.map((kind) => realtime.on(kind, () => again.run())), realtime.onResync(() => again.run())];
   // Disks and components say nothing when they change.

@@ -34,7 +34,7 @@
 
 .mon-nav {
   flex: none;
-  width: 176px;
+  width: 190px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -274,9 +274,11 @@
 }
 
 .mon-tile {
-  display: flex;
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
   align-items: center;
-  gap: 12px;
+  align-content: start;
+  gap: 8px 12px;
   min-width: 0;
   padding: 14px;
   border: 1px solid var(--border);
@@ -335,6 +337,7 @@
 }
 
 .mon-tile-sub {
+  grid-column: 1 / -1;
   color: var(--text-faint, var(--text-dim));
   font-size: 11.5px;
 }
@@ -463,9 +466,7 @@
 .mon-facts dd {
   margin: 0;
   text-align: right;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
 
@@ -972,6 +973,65 @@
   color: var(--accent-text, var(--accent));
 }
 
+/* ---- Programs (programs.ts) -------------------------------------------------- */
+
+.mon-prog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mon-prog[hidden] {
+  display: none;
+}
+
+.mon-prog-search {
+  max-width: 280px;
+}
+
+.mon-prog-name {
+  width: 50%;
+  max-width: 0;
+}
+
+.mon-prog-who {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.mon-prog-icon {
+  flex: none;
+  display: grid;
+  color: var(--text-faint);
+}
+
+.mon-prog-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mon-prog-limited {
+  flex: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.mon-prog-all {
+  align-self: center;
+}
+
+.mon-device-model {
+  margin-left: 10px;
+  color: var(--text-faint);
+  font-family: var(--font-sans, inherit);
+  font-size: var(--font-size-sm);
+}
+
 /* ---- GPUs ------------------------------------------------------------------ */
 
 .mon-gpus {
@@ -1103,15 +1163,40 @@
 
 @container win (max-width: 480px) {
   .mon-tiles {
-    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
   }
 
-  .mon-nav-label {
+  .mon-tile {
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 6px 10px;
+    padding: 11px;
+  }
+
+  .mon-tile .mon-ring,
+  .mon-tile-icon {
+    width: 44px;
+    height: 44px;
+  }
+
+  .mon-tile-value {
+    font-size: 19px;
+  }
+
+  .mon-prog-search {
+    max-width: none;
+  }
+
+  .mon-table-wrap .mon-prog-disk {
     display: none;
   }
 
-  .mon-nav-item.is-active .mon-nav-label {
-    display: inline;
+  .mon-prog-name + td .mon-meter {
+    display: none;
+  }
+
+  .mon-prog-name + td .mon-inline-meter {
+    grid-template-columns: auto;
+    min-width: 0;
   }
 }
 
@@ -1132,9 +1217,10 @@
 }
 
 .mon-upt-tile {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  align-content: start;
+  gap: 1px 12px;
   min-width: 0;
   padding: 14px 16px;
   border: 1px solid var(--border);
@@ -1143,8 +1229,9 @@
 }
 
 .mon-upt-tile-icon {
+  grid-row: 1 / span 2;
+  align-self: center;
   display: grid;
-  flex: none;
   place-items: center;
   width: 42px;
   height: 42px;
@@ -1169,13 +1256,11 @@
 }
 
 .mon-upt-tile-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
+  display: contents;
 }
 
 .mon-upt-tile-label {
+  align-self: end;
   color: var(--text-dim);
   font-size: 12px;
   font-weight: 560;
@@ -1183,7 +1268,7 @@
 
 .mon-upt-tile-val {
   overflow: hidden;
-  font-size: 19px;
+  font-size: 17px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
@@ -1192,12 +1277,11 @@
 }
 
 .mon-upt-tile-sub {
-  overflow: hidden;
+  grid-column: 1 / -1;
+  margin-top: 6px;
   color: var(--text-dim);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .mon-upt-grid-2 {
