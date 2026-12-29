@@ -21,6 +21,11 @@ this file by `scripts/changelog-section.sh`.
   is here; click them to follow somebody, say a few words beside your
   pointer or give yourself a name. The window you work in stays in front of you.
   A page that is alone has no connection for this, so it costs nothing then.
+- **WordCraft and PdfCraft on several screens.** What somebody writes in a
+  document shows on the other screens a few seconds later, and everybody stays
+  at their own place in it; a frame in their color says who is writing. When two
+  write at the same moment nothing is written over: the second version is kept
+  in a file of its own beside the document, and the window says where.
 - **A shell in Terminal shows on every device at once**, and everybody may type
   in it: the tabs, their order and the shell in view are the same everywhere.
 - **Overload protection.** One program that takes all memory, disk, processor or
@@ -154,6 +159,15 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **A document open on two devices keeps what both wrote.** WordCraft and
+  PdfCraft saved over what the other device had saved since: the last one to
+  write won, without a word.
+- **A document WordCraft or PdfCraft could not save is saved later.** While the
+  connection was down the app took it as saved, so what was written then stayed
+  in the window only. The window keeps it now, marks its title and saves it as
+  soon as the server answers, also when another file is open by then.
+- A second file opened in PdfCraft comes to the front. It stayed in a tab behind
+  the first one, and opening one that was open already added a copy of it.
 - **Overload protection tells a slow sensor from a busy disk.** While an SSD
   takes a minute to say how warm it is, the kernel counts whoever asked as
   waiting for the disk, and the program that used the disk most was slowed for

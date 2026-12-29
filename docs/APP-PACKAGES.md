@@ -91,7 +91,17 @@ an `app` section; the `runtime` section is optional:
   `engine.execute {command: "file.save"}` (WordCraft), else `ui.state` and
   `ui.command {id: "file.save"}` (PdfCraft); an app without a `file.save`
   command saves when the person says. A new document's first Save asks
-  for a folder, as before. Such an app's window shows an AutoSave switch
+  for a folder, as before. Every save names the version of the file it
+  began from (`was`, see [API.md](API.md)), so it never takes the place of
+  what another screen saved: the server refuses it, and the window puts it
+  in a file of its own beside the document. When the file changed and
+  nothing waits to be saved here, the window reads it again and closes the
+  older copy in the app, at the person's place: by `file.open`,
+  `file.closeDocument`, `document.selection`, `select.range` and
+  `ui.wheel` (WordCraft), or `file.close`, `view.next_tab` and `ui.wheel`
+  (PdfCraft). An app without these commands keeps what it shows. While
+  others are on the desktop AutoSave comes 1 s after a pause and every 4 s
+  while somebody types. Such an app's window shows an AutoSave switch
   in its title bar (`WindowHandle.setTitleTools`); the window saves the
   person's choice with its state (`{path, autosave: false}`). In
   WordCraft, whose own AutoSave switch a browser locks, the page's bridge

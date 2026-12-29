@@ -191,6 +191,15 @@
   box-shadow: 0 0 0 2px var(--who);
 }
 
+/* Around a window's page somebody else writes in. */
+.together-writer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border: 2px solid var(--who);
+  pointer-events: none;
+}
+
 /* A window somebody else moves. */
 .window.is-held {
   transition: none;

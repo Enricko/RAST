@@ -131,6 +131,8 @@ on theirs, and everybody works on the same desktop at the same time.
   one window at a time and chooses its own: new ones wait in its taskbar.
 - **Text** appears as it is typed, and several people may type in the same
   field or [Notepad](#notepad) document. A ring shows the field somebody is in.
+  [WordCraft and PdfCraft](#wordcraft-and-pdfcraft) documents follow a few
+  seconds later: take turns in those.
 - **Who is here**: the circles in the taskbar. Click them to see what each one
   works in, to **Follow** somebody (their window and place come along until you
   do something yourself), to say a few words beside your pointer, to give
@@ -384,6 +386,16 @@ from App Center.
   you stop typing. Turn it off and on with the **AutoSave** switch — in
   WordCraft it is WordCraft's own switch, at the top left; in PdfCraft it is
   in the window's title bar. The window remembers your choice.
+- **Together**: with others on your desktop, the document is saved every few
+  seconds and shows on their screens, where each one stays at their own place.
+  A frame in somebody's color says that they are writing: take turns, since the
+  app knows one writer at a time. When two write at the same moment, both
+  versions are kept: the second one goes into a file of its own beside the
+  document (`Report (2).docx`), a line above the page says so, and **Show
+  Report.docx** goes back to the shared one.
+- **A connection that breaks** loses nothing: the window's title keeps its dot
+  (•), and the document is saved as soon as the server answers again. Leave
+  the page open until then.
 - **Fonts**: WordCraft gets Google Docs' fonts and fonts that measure
   exactly like Word's (Times New Roman, Arial, Courier New, Calibri,
   Cambria), so documents keep their lines and pages. An administrator can

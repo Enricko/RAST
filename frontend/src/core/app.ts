@@ -203,6 +203,11 @@ export interface AppContext {
    * desktop keeps, those without `data-sync="off"`, are shared as they are.)
    */
   shareText?(name: string, field: HTMLTextAreaElement, source: TextSource): TextShare;
+  /**
+   * The person writes in the window's page (a frame the desktop does not see
+   * into), or stopped: the others here see it marked in the person's color.
+   */
+  writing?(on: boolean): void;
 }
 
 export interface AppInstance {

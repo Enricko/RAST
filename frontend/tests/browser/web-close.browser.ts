@@ -41,6 +41,8 @@ async function run(): Promise<void> {
       params: { path: "/Docs/letter.txt" },
       onDispose: mount.onDispose,
       onReopen: () => undefined,
+      onPlace: () => undefined,
+      events: { on: () => () => undefined, onResync: () => () => undefined },
       onRequest: () => undefined,
       saveState: () => undefined,
       setTitle: (next: string) => (title = next),

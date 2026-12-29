@@ -968,6 +968,35 @@ pub struct UploadPlan {
     /// Size of the file being replaced, if any.
     pub old_size: i64,
     pub expected: u64,
+    /// The file being replaced has to be the one of this time
+    /// (`modifiedAt`), else the upload is refused; none: any.
+    pub was: Option<i64>,
+}
+
+/// One such replacement at a time: of two saves that began from the same
+/// file only the first may take its place.
+static REPLACING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The turn to look at a file and replace it (see `UploadPlan::was`).
+pub async fn replacing() -> tokio::sync::MutexGuard<'static, ()> {
+    REPLACING.lock().await
+}
+
+/// Refuse when `target` is no longer the file of the time `was`. One that is
+/// gone may be written again.
+pub async fn unchanged_since(target: &Path, was: i64) -> AppResult<()> {
+    match tokio::fs::symlink_metadata(target).await {
+        Ok(meta) if modified_ms(&meta) == was => Ok(()),
+        Ok(_) => Err(AppError::Changed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn replace_unchanged(temp: &Path, target: &Path, was: i64) -> AppResult<()> {
+    let _turn = replacing().await;
+    unchanged_since(target, was).await?;
+    Ok(tokio::fs::rename(temp, target).await?)
 }
 
 /// Validate an upload target and reserve the quota needed for it.
@@ -1034,6 +1063,7 @@ pub async fn plan_upload(
         reserved,
         old_size,
         expected: content_length,
+        was: None,
     })
 }
 
@@ -1055,6 +1085,7 @@ pub async fn commit_upload(
         reserved,
         old_size,
         expected,
+        was,
     } = plan;
     if written != expected {
         let _ = tokio::fs::remove_file(&temp_path).await;
@@ -1071,12 +1102,18 @@ pub async fn commit_upload(
         return Err(error.into());
     }
     drop(file);
-    if let Err(error) = tokio::fs::rename(&temp_path, &target_path).await {
+    let moved = match was {
+        Some(was) => replace_unchanged(&temp_path, &target_path, was).await,
+        None => tokio::fs::rename(&temp_path, &target_path)
+            .await
+            .map_err(AppError::from),
+    };
+    if let Err(error) = moved {
         let _ = tokio::fs::remove_file(&temp_path).await;
         if reserved > 0 {
             let _ = quota::rollback(pool, user.id, reserved).await;
         }
-        return Err(error.into());
+        return Err(error);
     }
     if in_home {
         let used_delta = written as i64 - old_size;
@@ -1643,6 +1680,74 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_save_takes_the_place_of_the_file_it_began_from_only() {
+        let ctx = setup().await;
+        upload_bytes(&ctx, "/", "a.txt", b"as it was").await;
+        let path = ctx.storage.home_dir("alice").join("a.txt");
+        // (The disk may give two writes in a row the same time.)
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let was = modified_ms(&std::fs::metadata(&path).unwrap());
+        let save = |words: &'static [u8]| {
+            let ctx = &ctx;
+            async move {
+                let mut plan = plan_upload(
+                    &ctx.pool,
+                    &ctx.storage,
+                    &ctx.user,
+                    "/",
+                    "a.txt",
+                    true,
+                    words.len() as u64,
+                )
+                .await
+                .unwrap();
+                plan.was = Some(was);
+                plan.file.write_all(words).await.unwrap();
+                let size = words.len() as u64;
+                commit_upload(&ctx.pool, &ctx.storage, &ctx.user, plan, size).await
+            }
+        };
+        // Both began from the same file, and both are ready: one is first.
+        let (one, two) = tokio::join!(save(b"the first one's words"), save(b"the second's"));
+        let refused = [&one, &two]
+            .into_iter()
+            .filter_map(|saved| saved.as_ref().err())
+            .collect::<Vec<_>>();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].code(), "changed");
+        assert_eq!(refused[0].status(), axum::http::StatusCode::CONFLICT);
+        let kept = std::fs::read(&path).unwrap();
+        let words: &[u8] = if one.is_ok() {
+            b"the first one's words"
+        } else {
+            b"the second's"
+        };
+        assert_eq!(kept, words);
+        // Nothing of the other stays: its file is gone, its quota given back.
+        let left = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(TEMP_PREFIX)
+            })
+            .count();
+        assert_eq!(left, 0);
+        let used = quota::info(&ctx.pool, 1).await.unwrap();
+        assert_eq!(used.used_bytes, i64::try_from(kept.len()).unwrap());
+        assert_eq!(used.reserved_bytes, 0);
+
+        // A file that is gone is written again.
+        std::fs::remove_file(&path).unwrap();
+        assert!(save(b"written again").await.is_ok());
     }
 
     #[tokio::test]

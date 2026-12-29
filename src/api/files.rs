@@ -134,6 +134,10 @@ pub struct UploadQuery {
     pub name: Option<String>,
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// With `overwrite`: only in the place of the file of this time
+    /// (`modifiedAt`), so that a save writes over nobody else's.
+    #[serde(default)]
+    pub was: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,7 +559,10 @@ pub async fn upload(
             &user,
             &folder,
             &name,
-            overwrite,
+            Replace {
+                overwrite,
+                was: query.was,
+            },
             content_length,
             body,
         )
@@ -587,6 +594,14 @@ pub async fn upload(
         content_length,
     )
     .await?;
+    plan.was = query.was;
+    if let Some(was) = query.was {
+        // Said before the bytes are sent; the last look is at the end.
+        if let Err(error) = ops::unchanged_since(&plan.target_path, was).await {
+            ops::abort_upload(&state.db, &user, plan).await;
+            return Err(error);
+        }
+    }
 
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
@@ -649,6 +664,13 @@ pub async fn upload(
     Ok(Json(entry).into_response())
 }
 
+/// What an upload may take the place of: a file of its name, and with `was`
+/// only the one of that time.
+struct Replace {
+    overwrite: bool,
+    was: Option<i64>,
+}
+
 /// A single-request upload into Server folders: the body goes to a file in
 /// RAST's uploads folder, then the root helper puts it in place.
 async fn upload_to_server(
@@ -656,7 +678,7 @@ async fn upload_to_server(
     user: &AuthUser,
     folder: &str,
     name: &str,
-    overwrite: bool,
+    Replace { overwrite, was }: Replace,
     content_length: u64,
     body: Body,
 ) -> AppResult<EntryDto> {
@@ -702,6 +724,16 @@ async fn upload_to_server(
     if let Some(error) = failure {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error);
+    }
+    let _turn = match was {
+        Some(_) => Some(ops::replacing().await),
+        None => None,
+    };
+    if let Some(was) = was {
+        if let Err(error) = server::unchanged_since(user, folder, name, was).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(error);
+        }
     }
     server::put(user, &temp, folder, name, overwrite).await
 }
@@ -952,6 +984,12 @@ fn numeric_header(value: u64) -> HeaderValue {
     HeaderValue::from_str(&value.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0"))
 }
 
+/// Which file these bytes are of (its `modifiedAt`): a page that saves its
+/// changes of it says so (`was`).
+fn say_version(headers: &mut HeaderMap, modified_at: i64) {
+    headers.insert("x-rast-modified", HeaderValue::from(modified_at));
+}
+
 /// Stream a resolved file with optional `Range` support.
 pub(crate) async fn serve_file(
     resolved: &ResolvedPath,
@@ -1015,6 +1053,7 @@ pub(crate) async fn serve_file(
         }
     }
     headers.insert(header::CONTENT_LENGTH, numeric_header(length));
+    say_version(headers, ops::modified_ms(&opened_meta));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(
         header::CONTENT_DISPOSITION,
@@ -1098,6 +1137,7 @@ async fn serve_server_file(
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
     headers.insert(header::CONTENT_LENGTH, numeric_header(length));
+    say_version(headers, entry.modified_at);
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(
         header::CONTENT_DISPOSITION,

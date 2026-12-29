@@ -15,6 +15,8 @@ pub enum AppError {
     Forbidden(&'static str),
     NotFound(&'static str),
     Conflict(String),
+    /// The file is no longer the one a save began from.
+    Changed,
     PayloadTooLarge(&'static str),
     TooManyRequests {
         retry_after_secs: u64,
@@ -47,6 +49,7 @@ impl AppError {
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::Changed => "changed",
             Self::PayloadTooLarge(_) => "payload_too_large",
             Self::TooManyRequests { .. } => "too_many_requests",
             Self::UnsupportedMediaType(_) => "unsupported_media_type",
@@ -62,7 +65,7 @@ impl AppError {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::Changed => StatusCode::CONFLICT,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -83,6 +86,7 @@ impl AppError {
             | Self::NotFound(m)
             | Self::PayloadTooLarge(m)
             | Self::UnsupportedMediaType(m) => (*m).to_string(),
+            Self::Changed => "the file was changed since it was read".to_string(),
             Self::Cancelled => "operation cancelled".to_string(),
             Self::TooManyRequests { message, .. } => (*message).to_string(),
         }

@@ -464,6 +464,17 @@ pub async fn check_upload(
     }
 }
 
+/// Refuse when `folder`/`name` is no longer the file of the time `was` (see
+/// `ops::unchanged_since`).
+pub async fn unchanged_since(user: &AuthUser, folder: &str, name: &str, was: i64) -> AppResult<()> {
+    match stat(user, &child(folder, name)?).await {
+        Ok(entry) if entry.modified_at == was => Ok(()),
+        Ok(_) => Err(AppError::Changed),
+        Err(AppError::NotFound(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Copy, move and delete (File Station jobs)
 
