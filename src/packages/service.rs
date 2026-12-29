@@ -715,12 +715,9 @@ impl PackageManager {
     /// default and its `current` link points at the tree, it becomes the
     /// default again, which matches what a terminal already runs.
     async fn adopt_unrecorded(&self) {
-        let Some(catalog) = self.current_catalog() else {
+        let Some(catalog) = self.valid_catalog() else {
             return;
         };
-        if catalog.expires_at_ms().is_some_and(|t| db::now_ms() > t) {
-            return;
-        }
         let layout = self.layout.clone();
         let trees = tokio::task::spawn_blocking(move || layout.version_trees())
             .await
@@ -886,6 +883,12 @@ impl PackageManager {
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|v| v.catalog.clone()))
+    }
+
+    /// The accepted catalog, unless it has expired.
+    pub(super) fn valid_catalog(&self) -> Option<Catalog> {
+        let expired = |c: &Catalog| c.expires_at_ms().is_some_and(|t| db::now_ms() > t);
+        self.current_catalog().filter(|c| !expired(c))
     }
 
     /// Look again for the runtimes and services the server has from elsewhere

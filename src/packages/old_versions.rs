@@ -241,11 +241,10 @@ impl PackageManager {
         let (me, actor) = (self.clone(), user.clone());
         let spec = JobSpec::new(JOB, move |ctx: JobContext| async move {
             let tidied = me.tidy(Some(&actor), Some(&ctx)).await;
-            // Whoever cancels has decided nothing. Where Docker gave no
-            // answer they have: the daily look does it.
-            if !matches!(tidied, Err(AppError::Cancelled)) {
-                db::set_setting(&me.db, SETTING, "1").await?;
-            }
+            // Whoever cancels has decided nothing, however late it was.
+            // Where Docker gave no answer they have: the daily look does it.
+            ctx.check_cancelled()?;
+            db::set_setting(&me.db, SETTING, "1").await?;
             let tidied = tidied?;
             let message = tidied.summary();
             ctx.set_message(&message).await;
@@ -441,25 +440,28 @@ impl PackageManager {
                 .map(|v| v.version)
                 .collect();
             there.sort_by(|a, b| version::compare(a, b));
-            // `current` still names the one that was in use. While nobody
-            // knows what that is (its record comes with the catalog, see
-            // `adopt_unrecorded`), an older one would meet newer data.
+            // `current` still names the one that was in use. Its record may
+            // come with the next catalog (`adopt_unrecorded`): until there is
+            // one, an older version would only meet newer data. Nobody
+            // brings the record of an app that was installed by hand.
             let current = self.layout.package_dir(&package.id).join("current");
-            let known = std::fs::read_link(&current)
+            let ran_last = std::fs::read_link(&current)
                 .ok()
                 .and_then(|to| name_of(&to));
-            if current.is_dir() && !there.iter().any(|v| Some(v) == known.as_ref()) {
+            let recorded = there.iter().find(|v| Some(*v) == ran_last.as_ref());
+            let may_come = package.source == "official" && self.valid_catalog().is_none();
+            if recorded.is_none() && current.is_dir() && may_come {
                 tracing::warn!(
                     package = package.id,
-                    "the app's version in use is gone; the one that ran last is not recorded yet"
+                    "the app's version in use is gone; the one that ran last gets its record with the catalog"
                 );
                 continue;
             }
-            let Some(next) = there
-                .iter()
-                .find(|v| Some(*v) == known.as_ref())
-                .or(there.last())
-            else {
+            let Some(next) = recorded.or(there.last()) else {
+                tracing::warn!(
+                    package = package.id,
+                    "no version of the app is left on this server; install it again"
+                );
                 continue;
             };
             let detail = format!("default {used} -> {next}: the files of {used} are gone");
@@ -841,6 +843,23 @@ mod tests {
         assert_eq!(rig.left("code").await.len(), 3);
         assert!(!rig.manager.old_versions_go_by_themselves().await);
         assert_eq!(rig.shown().await.unwrap().versions, 1, "asks again");
+
+        // Too late for what is being removed, and still not a yes.
+        let mut events = rig.manager.events.subscribe();
+        let id = rig.manager.remove_old_versions(&rig.admin).await.unwrap();
+        while events.recv().await.unwrap().kind != "job.progress" {}
+        assert!(rig.manager.jobs.cancel(&id));
+        while rig.manager.tidying().await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ended: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&rig.manager.db)
+            .await
+            .unwrap();
+        assert_eq!(ended, "cancelled");
+        assert_eq!(rig.left("code").await, ["2.0.0", "3.0.0"]);
+        assert!(!rig.manager.old_versions_go_by_themselves().await);
     }
 
     #[tokio::test]
@@ -911,5 +930,20 @@ mod tests {
         rig.manager.repair_defaults().await;
         let mail = store::package(&rig.manager.db, "mail").await.unwrap();
         assert_eq!(mail.unwrap().default_version.as_deref(), Some("2.1.0"));
+
+        // Nobody brings the record of one that was installed by hand: it
+        // goes on with what is there.
+        store::delete_version(&rig.manager.db, "mail", "2.1.0")
+            .await
+            .unwrap();
+        rig.use_version("mail", "1.5.0").await;
+        sqlx::query("UPDATE packages SET source = 'local' WHERE id = 'mail'")
+            .execute(&rig.manager.db)
+            .await
+            .unwrap();
+        rig.manager.repair_defaults().await;
+        let mail = store::package(&rig.manager.db, "mail").await.unwrap();
+        assert_eq!(mail.unwrap().default_version.as_deref(), Some("1.0.0"));
+        assert_eq!(std::fs::read_link(&current).unwrap(), Path::new("1.0.0"));
     }
 }
