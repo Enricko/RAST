@@ -5,6 +5,8 @@
 //! [`crate::mail::inbound`]) and `POST /api/mail/inbound/hook/{key}` (mail
 //! services, [`crate::mail::hooks`]).
 
+use std::collections::BTreeMap;
+
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -379,6 +381,11 @@ async fn action(
         return Err(AppError::NotFound("message not found"));
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    // Where they were, so that the window can take it back.
+    let mut before: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for row in &rows {
+        before.entry(&row.folder).or_default().push(row.id);
+    }
     let list = serde_json::to_string(&ids).unwrap_or_default();
     const IN: &str = "id IN (SELECT value FROM json_each(?))";
     let flag = match body.action.as_str() {
@@ -456,7 +463,7 @@ async fn action(
     for address in touched {
         mail::changed(&state, address).await;
     }
-    Ok(Json(json!({ "changed": ids.len() })))
+    Ok(Json(json!({ "changed": ids.len(), "before": before })))
 }
 
 #[derive(Deserialize)]

@@ -338,11 +338,13 @@
 }
 
 .mail-row-attach {
+  grid-column: 5;
   display: inline-flex;
   color: var(--text-faint);
 }
 
 .mail-row-date {
+  grid-column: 6;
   min-width: 52px;
   text-align: right;
   font-size: 12.5px;
@@ -863,13 +865,45 @@ select.mail-compose-input {
     border-radius: 16px;
   }
 
+  /* Two lines: who and when, then what it is about. */
   .mail-row {
-    grid-template-columns: auto minmax(90px, 140px) minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-content: center;
+    gap: 1px 8px;
+    height: auto;
+    min-height: 58px;
+    padding: 8px 12px;
   }
 
-  .mail-row .mail-check,
-  .mail-row-attach {
+  .mail-row .mail-check {
     display: none;
+  }
+
+  .mail-row .mail-star {
+    grid-row: 1 / span 2;
+    grid-column: 1;
+  }
+
+  .mail-row-who {
+    grid-row: 1;
+    grid-column: 2;
+    color: var(--text);
+  }
+
+  .mail-row-attach {
+    grid-row: 1;
+    grid-column: 3;
+  }
+
+  .mail-row-date {
+    grid-row: 1;
+    grid-column: 4;
+    min-width: 0;
+  }
+
+  .mail-row-text {
+    grid-row: 2;
+    grid-column: 2 / -1;
   }
 
   .mail-thread {

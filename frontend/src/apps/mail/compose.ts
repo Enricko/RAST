@@ -225,7 +225,7 @@ export async function compose(host: ComposeHost, start: Partial<ComposeData> = {
   };
   const tool = (icon: string, label: string, run: () => void): HTMLElement =>
     h("button", { class: "mail-tool", type: "button", title: label, ariaLabel: label, onPointerDown: (e) => e.preventDefault(), onClick: run }, iconSvg(icon, 16));
-  const sendButton = h("button", { class: "btn btn-primary mail-send", type: "button", onClick: () => void send() }, iconSvg("send", 15), h("span", {}, "Send")) as HTMLButtonElement;
+  const sendButton = h("button", { class: "btn btn-primary mail-send", type: "button", title: "Send (Ctrl+Enter)", onClick: () => void send() }, iconSvg("send", 15), h("span", {}, "Send")) as HTMLButtonElement;
   const status = h("span", { class: "mail-compose-status faint small" });
 
   const title = h("span", { class: "mail-compose-title" }, data.subject || "New message");
@@ -267,6 +267,16 @@ export async function compose(host: ComposeHost, start: Partial<ComposeData> = {
       tool("trash", "Discard", () => void discard()),
     ),
   );
+  // Ctrl+Enter sends, as in other mail programs; Esc puts the panel aside.
+  panel.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      if (!sendButton.disabled) void send();
+    } else if (e.key === "Escape" && !e.defaultPrevented) {
+      e.stopPropagation();
+      panel.classList.add("is-min");
+    }
+  });
   panel.addEventListener("dragover", (e) => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); panel.classList.add("is-drop"); } });
   panel.addEventListener("dragleave", () => panel.classList.remove("is-drop"));
   panel.addEventListener("drop", (e) => {
