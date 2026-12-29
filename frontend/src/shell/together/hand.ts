@@ -16,6 +16,8 @@ export interface HandHost {
   tell(at: Pointer | null): void;
   /** Somebody works in a frame of this window. */
   used(el: Element): void;
+  /** A button or a finger went down in a frame. */
+  pressed(frame: HTMLIFrameElement): void;
   /** The page in a frame took the focus. */
   took(frame: HTMLIFrameElement): void;
 }
@@ -167,6 +169,7 @@ export class Hand {
     if (inner) {
       const page = inner;
       const mouse = (event: PointerEvent): void => {
+        if (event.type === "pointerdown") this.host.pressed(frame);
         this.inFrame(frame, event.clientX, event.clientY, page.innerWidth, page.innerHeight, (event.buttons & 1) === 1, event.pointerType === "touch");
       };
       const key = (): void => this.host.used(frame);

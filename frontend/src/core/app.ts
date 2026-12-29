@@ -44,14 +44,41 @@ export type NewWindowPlace = { at: { clientX: number; clientY: number } } | { be
 /** A window's answer to another app's request (see `DesktopActions.request`). */
 export type AppRequestHandler = (method: string, params: unknown) => Promise<unknown>;
 
+/** Where a copy of a text comes from that several typed in (`SharedText.origin` in src/shell/together/text.ts): the app keeps it with the copy as it is. */
+export interface TextOrigin {
+  /** Others have all of it. False once the person here typed more. */
+  all: boolean;
+  /** The text without what only this page has (none: it is the copy itself). */
+  text?: string;
+  /** Whose words that has. */
+  seen: SeenWords;
+  /** Words that others may have, too, and may not. */
+  unsure: Array<{ seen: SeenWords; edits: Array<{ at: number; del: number; ins: string }> }>;
+  /** The way back to what it began as. */
+  past: Array<{ seen: SeenWords; back: Array<{ at: number; del: number; ins: string }> }>;
+  /** The files it was, by their times. */
+  files: Array<{ of: number; seen: SeenWords }>;
+}
+
+/** Pages, and the number of the last words of each. */
+type SeenWords = ReadonlyArray<readonly [page: string, n: number]>;
+
 /** A text that an app keeps itself (a document), as others may type in it too: see `AppContext.shareText`. */
 export interface TextSource {
   /** The text without the changes made here: the file as it was read or saved. */
   start(): string;
   /** Which one `start` is, a later one having a higher number (the file's time). */
   of(): number;
+  /**
+   * What `start` was before it was saved here, the oldest first: another
+   * device may come back with changes of one of those. The same objects each
+   * time.
+   */
+  before?(): ReadonlyArray<{ of: number; text: string }>;
   /** There are changes that are not saved. */
   changed(): boolean;
+  /** The text is a copy kept from before (a draft): what `TextShare.origin` said then, with a `text`. */
+  origin?(): TextOrigin | null;
   /** Somebody else's words go into the field next: `del` characters at `at` give way to `ins`. */
   theirs(splice: { at: number; del: number; ins: string }): void;
   /**
@@ -70,13 +97,17 @@ export interface TextSource {
 export interface TextShare {
   /** Other pages have the text as it stands here. */
   readonly live: boolean;
+  /** What the text here has of the others', to be kept with a copy of it. */
+  origin(): TextOrigin | null;
   /** The app changed the field for the person here (undo): tell the others. */
   typed(): void;
   /** The others have (within a moment) all that was typed here: before a save, so that it does not overtake its words. */
   sent(): Promise<void>;
-  /** The text was saved, and `TextSource` says what it is a change of now. */
+  /** The text is saved as it stands now; call the answer when that is over (after `settled`, if it worked). */
+  saving(): () => void;
+  /** It was, here or on another page, and `TextSource` says what the text is a change of now. */
   settled(): void;
-  /** The app puts another text in the field (the file was read anew). */
+  /** The field shows another file (it was read anew), and `TextSource` says which. */
   fresh(): void;
   /** The changes are given up, on every page (`TextSource.givenUp`). */
   dropped(): void;

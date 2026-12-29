@@ -44,6 +44,9 @@ use text::{Refused, SharedText, Splice};
 
 /// Connected pages of one account.
 pub const MAX_PEOPLE: usize = 24;
+/// Pages whose words are known in a text; each time a page loads it is
+/// another one.
+const MAX_SEEN: usize = 48;
 /// Colors people are told apart by (`frontend/src/styles/together.css`).
 pub const COLORS: u8 = 8;
 /// How long changes of connected pages wait to be written.
@@ -263,14 +266,20 @@ pub struct Words {
     /// no such text here).
     #[serde(default, rename = "b")]
     pub base: Option<u64>,
-    #[serde(flatten)]
-    pub splice: Splice,
+    /// What was typed, one splice after the other.
+    pub edits: Vec<Splice>,
     /// Without a version: the text they were typed in, and which one that is
     /// (the time of the file, for a text an app keeps itself).
     #[serde(default)]
     pub start: Option<String>,
     #[serde(default)]
     pub of: i64,
+    /// Whose words the text has with these, and maybe not before.
+    #[serde(default)]
+    pub has: Vec<(String, u64)>,
+    /// The time of a file that the text has all of with them.
+    #[serde(default)]
+    pub file: u64,
 }
 
 struct Person {
@@ -288,9 +297,27 @@ struct Shared {
     /// words to put into it, still finds them here.
     saved: bool,
     touched: Instant,
-    /// The number of the last words each page has in it. A page whose
-    /// connection broke asks by that whether its last ones arrived.
-    has: HashMap<String, u64>,
+    /// Whose words are in it.
+    has: Seen,
+}
+
+/// By whom words are that came with a file (the number is its time), when
+/// nobody told of them here.
+const FILE: &str = "p-file";
+
+/// Pages and the number of the last words of each that a text has, those that
+/// typed last at the end. A page whose connection broke sees by it whether
+/// its last words arrived, and one that comes back to a text which began
+/// again meanwhile, what that lacks (`seen.ts` on the page).
+type Seen = Vec<(String, u64)>;
+
+fn add(seen: &mut Seen, page: &str, n: u64) {
+    let known = seen.iter().position(|(one, _)| one == page);
+    let before = known.map_or(0, |at| seen.remove(at).1);
+    seen.push((page.to_string(), n.max(before)));
+    if seen.len() > MAX_SEEN {
+        seen.remove(0);
+    }
 }
 
 #[derive(Default)]
@@ -566,14 +593,18 @@ impl Room {
         let Words {
             n,
             mut base,
-            splice,
+            edits,
             start,
             of,
+            has: brought,
+            file,
         } = words;
         let mut fresh = None;
         if base.is_none() {
             let known = inside.texts.get(k);
-            let begins = known.is_none_or(|text| text.saved && text.of < of);
+            // (One that was a change of an older file gives way: the pages
+            // that have words in it put them into this one.)
+            let begins = known.is_none_or(|text| text.of < of);
             if begins {
                 let version = inside.next_version;
                 let text = start.as_deref().and_then(|s| SharedText::since(s, version));
@@ -581,9 +612,9 @@ impl Room {
                     Self::whole(inside, p, k, n);
                     return;
                 };
-                // What was typed in it before is in the file that this one
-                // begins with.
-                let has = inside.texts.remove(k).map(|old| old.has);
+                // What was saved of it is in the file that this one begins with.
+                let old = inside.texts.remove(k).filter(|old| old.saved);
+                let has = old.map(|old| old.has);
                 inside.make_room(text.len());
                 let shared = Shared {
                     text,
@@ -607,31 +638,52 @@ impl Room {
             }
             fresh = start;
             base = inside.texts.get(k).map(|text| text.text.version());
+        } else if inside.texts.get(k).is_some_and(|text| {
+            // Words of others that the text lacked, and has by now: another
+            // page brought them first, or the file they are in.
+            let known = |page: &str| {
+                text.has
+                    .iter()
+                    .find(|(p, _)| p == page)
+                    .map_or(0, |(_, n)| *n)
+            };
+            let last = known(FILE).max(u64::try_from(text.of).unwrap_or(0));
+            let has = |(page, n): &(String, u64)| known(page) >= *n || (page == FILE && last >= *n);
+            brought.iter().any(has) || (file > 0 && file <= last)
+        }) {
+            Self::whole(inside, p, k, n);
+            return;
         }
         let (Some(shared), Some(base)) = (inside.texts.get_mut(k), base) else {
             Self::whole(inside, p, k, n);
             return;
         };
         shared.touched = Instant::now();
-        match shared.text.edit(p, base, splice) {
+        match shared.text.edit(p, base, edits) {
             Ok((version, made)) => {
                 shared.saved = false;
-                shared.has.insert(page, n);
-                if shared.has.len() > 2 * MAX_PEOPLE {
-                    let people = &inside.people;
-                    let here = |page: &String| people.iter().any(|one| one.who.page == *page);
-                    shared.has.retain(|page, _| here(page));
+                for (other, n) in brought.iter().take(MAX_SEEN) {
+                    add(&mut shared.has, other, *n);
                 }
-                let mut news = json!({"t": "text", "p": p, "k": k, "v": version,
-                                      "at": made.at, "del": made.del, "ins": made.ins});
-                if let Some(start) = fresh {
+                if file > 0 {
+                    add(&mut shared.has, FILE, file);
+                }
+                add(&mut shared.has, &page, n);
+                let mut news = json!({"t": "text", "p": p, "page": page, "n": n, "k": k, "v": version,
+                                      "edits": made});
+                let mut typed = json!({"t": "typed", "k": k, "n": n, "v": version});
+                if let Some(start) = &fresh {
                     news["start"] = json!(start);
                     news["of"] = json!(shared.of);
+                    news["has"] = json!(shared.has);
+                    typed["has"] = json!(shared.has);
+                } else if !brought.is_empty() {
+                    news["has"] = json!(brought);
                 }
                 inside.next_version = inside.next_version.max(version + 1);
                 inside.tell(To::Others(p), None, &news);
                 if let Some(out) = inside.out(p) {
-                    out.say(&json!({"t": "typed", "k": k, "n": n, "v": version}));
+                    out.say(&typed);
                 }
             }
             Err(Refused::Stale | Refused::TooLong) => Self::whole(inside, p, k, n),
@@ -651,10 +703,11 @@ impl Room {
     fn whole(inside: &Inside, p: u32, k: &str, n: u64) {
         let Some(out) = inside.out(p) else { return };
         match inside.texts.get(k) {
-            Some(shared) => out.say(&json!({"t": "whole", "k": k, "n": n, "v": shared.text.version(),
+            Some(shared) => out.say(
+                &json!({"t": "whole", "k": k, "n": n, "v": shared.text.version(),
                                             "text": shared.text.text(), "of": shared.of,
-                                            "saved": shared.saved,
-                                            "has": inside.page(p).and_then(|page| shared.has.get(&page))})),
+                                            "saved": shared.saved, "has": shared.has}),
+            ),
             None => out.say(&json!({"t": "whole", "k": k, "n": n, "v": null})),
         }
     }
@@ -669,17 +722,30 @@ impl Room {
     }
 
     /// The text `k` was saved as it was at `version`, at the time `of`; when
-    /// somebody typed since, the rest is a change of that. Without a version
-    /// it goes on under another name.
-    pub fn end(&self, k: &str, version: Option<u64>, of: i64) {
+    /// somebody typed since, the rest is a change of that. The others hear
+    /// it: only here is it known that the file has their words. Without a
+    /// version it goes on under another name.
+    pub fn end(&self, p: u32, k: &str, version: Option<u64>, of: i64) {
         let mut inside = lock(&self.inside);
         let Some(version) = version else {
             inside.texts.remove(k);
             return;
         };
-        if let Some(shared) = inside.texts.get_mut(k) {
-            shared.of = of;
-            shared.saved = version == shared.text.version();
+        let Some(shared) = inside.texts.get_mut(k) else {
+            return;
+        };
+        if of < shared.of {
+            return; // A page that is slow to hear of a later one.
+        }
+        let news = shared.of != of;
+        shared.of = of;
+        shared.saved = version == shared.text.version();
+        if news {
+            inside.tell(
+                To::Others(p),
+                None,
+                &json!({"t": "saved", "k": k, "of": of}),
+            );
         }
     }
 
@@ -1115,9 +1181,11 @@ mod tests {
         Words {
             n: 1,
             base,
-            splice,
+            edits: vec![splice],
             start: start.map(str::to_string),
             of,
+            has: Vec::new(),
+            file: 0,
         }
     }
 
@@ -1256,7 +1324,7 @@ mod tests {
         let got = heard(&out).await;
         assert_eq!(kinds(&got), ["text"]);
         assert_eq!(got[0]["start"], "");
-        assert_eq!(got[0]["ins"], "R");
+        assert_eq!(got[0]["edits"][0]["ins"], "R");
     }
 
     #[tokio::test]
@@ -1314,7 +1382,8 @@ mod tests {
             (&json!("old"), &json!(5))
         );
         // Saved as it is.
-        room.end(k, Some(1), 6);
+        room.end(a, k, Some(1), 6);
+        assert_eq!(kinds(&heard(&out_b).await), ["saved"]);
         room.read(b, k, 3);
         let got = heard(&out_b).await;
         assert_eq!((&got[0]["saved"], &got[0]["of"]), (&json!(true), &json!(6)));
@@ -1328,13 +1397,14 @@ mod tests {
         heard(&out_a).await;
         room.read(a, k, 3);
         assert_eq!(heard(&out_a).await[0]["saved"], false);
-        room.end(k, Some(2), 7);
+        room.end(a, k, Some(2), 7);
         room.edit(a, k, words(None, typed("z"), Some("yxold"), 7));
         let got = heard(&out_b).await;
         let last = got.last().unwrap();
         assert_eq!((&last["start"], &last["v"]), (&json!("yxold"), &json!(3)));
         // Saved while somebody typed: the rest is a change of that.
-        room.end(k, Some(2), 8);
+        room.end(a, k, Some(2), 8);
+        heard(&out_b).await;
         room.read(b, k, 3);
         let got = heard(&out_b).await;
         assert_eq!(
@@ -1343,25 +1413,27 @@ mod tests {
         );
         // A later file is another text, with versions of its own. Whose words
         // were saved is known in it too.
-        room.end(k, Some(3), 9);
+        room.end(a, k, Some(3), 9);
+        heard(&out_b).await;
         room.edit(a, k, words(None, typed("n"), Some("new"), 10));
-        assert!(lock(&room.inside).texts[k].has.contains_key("p-b"));
         let got = heard(&out_b).await;
+        let has = got[0]["has"].as_array().unwrap();
+        assert!(has.iter().any(|who| who[0] == "p-b"), "{has:?}");
         assert_eq!((&got[0]["start"], &got[0]["v"]), (&json!("new"), &json!(5)));
         room.edit(b, k, words(Some(3), typed("late"), None, 0));
         assert_eq!(kinds(&heard(&out_b).await), ["whole"]);
         // It goes on under another name: gone, and nobody has to do anything.
-        room.end(k, None, 0);
+        room.end(a, k, None, 0);
         room.read(b, k, 3);
         assert!(heard(&out_b).await[0]["v"].is_null());
-        room.end(k, Some(9), 9);
+        room.end(a, k, Some(9), 9);
         // Given up: the others go back to the file too.
         room.edit(a, k, words(None, typed("z"), Some("yxold"), 7));
         heard(&out_a).await;
         heard(&out_b).await;
         room.give_up(a, k);
         let forget = json!({"t": "forget", "p": a, "k": k});
-        assert_eq!(heard(&out_b).await, [forget.clone()]);
+        assert_eq!(heard(&out_b).await, std::slice::from_ref(&forget));
         room.read(a, k, 8);
         let none = json!({"t": "whole", "k": k, "n": 8, "v": null});
         assert_eq!(heard(&out_a).await, [forget, none]);
@@ -1385,9 +1457,8 @@ mod tests {
         room.read(b, k, 3);
         let got = heard(&out).await;
         assert_eq!((&got[0]["v"], &got[0]["n"]), (&json!(1), &json!(3)));
-        assert_eq!(got[0]["has"], 41);
-        let got = heard(&out_b).await;
-        assert!(got.last().unwrap()["has"].is_null(), "nothing of this one");
+        assert_eq!(got[0]["has"], json!([["p-a", 41]]));
+        assert_eq!(heard(&out_b).await.last().unwrap()["has"], got[0]["has"]);
         // Pages that are gone for good are forgotten sometime.
         for i in 0..200 {
             let (p, _) = room.enter(arrival(&format!("p-{i}"))).unwrap();
@@ -1396,11 +1467,185 @@ mod tests {
             room.remove(&mut inside, p);
         }
         let inside = lock(&room.inside);
-        assert!(inside.texts[k].has.len() <= 2 * MAX_PEOPLE + 1);
-        assert_eq!(inside.texts[k].has["p-a"], 41);
+        let has = &inside.texts[k].has;
+        assert_eq!((has.len(), &*has[MAX_SEEN - 1].0), (MAX_SEEN, "p-199"));
+    }
+
+    /// A text begins again on a page that had heard less than others: they
+    /// learn whose words it has, and bring theirs.
+    #[tokio::test]
+    async fn a_text_says_whose_words_it_has() {
+        let typed = |ins: &str| Splice {
+            at: 0,
+            del: 0,
+            ins: ins.into(),
+        };
+        let room = Room::new();
+        let (a, out_a) = room.enter(arrival("p-a")).unwrap();
+        let (b, out_b) = room.enter(arrival("p-b")).unwrap();
+        let k = "w-1/+f:/a.txt";
+        let mut again = words(None, typed("x"), Some("Hello"), 5);
+        again.has = vec![("p-b".into(), 7), ("p-gone".into(), 3)];
+        room.edit(a, k, again);
+        let has = json!([["p-b", 7], ["p-gone", 3], ["p-a", 1]]);
+        assert_eq!(heard(&out_a).await.last().unwrap()["has"], has);
+        let news = heard(&out_b).await.pop().unwrap();
+        assert_eq!(
+            (&news["has"], &news["page"], &news["n"]),
+            (&has, &json!("p-a"), &json!(1))
+        );
+        // Words that come later say whose they are, and no more.
+        room.edit(
+            b,
+            k,
+            Words {
+                n: 8,
+                ..words(Some(1), typed("y"), None, 5)
+            },
+        );
+        let news = heard(&out_a).await.pop().unwrap();
+        assert_eq!((&news["page"], &news["n"]), (&json!("p-b"), &json!(8)));
+        assert!(news.get("has").is_none());
+        assert!(heard(&out_b).await[0].get("has").is_none());
+        // Words of a page that knew more; the same ones come in once.
+        let mut more = words(Some(2), typed("z"), None, 5);
+        more.has = vec![("p-gone".into(), 9)];
+        room.edit(
+            b,
+            k,
+            Words {
+                n: 9,
+                ..more.clone()
+            },
+        );
+        let has = json!([["p-a", 1], ["p-gone", 9], ["p-b", 9]]);
+        assert_eq!(heard(&out_a).await[0]["has"], json!([["p-gone", 9]]));
+        room.edit(a, k, more);
+        let whole = heard(&out_a).await.pop().unwrap();
+        assert_eq!(
+            (&whole["t"], &whole["text"]),
+            (&json!("whole"), &json!("zyxHello"))
+        );
+        heard(&out_b).await;
+        room.read(b, k, 9);
+        assert_eq!(heard(&out_b).await[0]["has"], has);
+        // Saved, and changed on: all of that is in the file, too.
+        room.end(a, k, Some(3), 6);
+        room.edit(
+            a,
+            k,
+            Words {
+                n: 4,
+                ..words(None, typed("n"), Some("file"), 7)
+            },
+        );
+        let has = json!([["p-gone", 9], ["p-b", 9], ["p-a", 4]]);
+        assert_eq!(heard(&out_b).await.last().unwrap()["has"], has);
     }
 
     /// A page may say any numbers: nothing of that ends the server.
+    #[tokio::test]
+    async fn a_save_is_told_to_the_others_once_and_an_older_one_changes_nothing() {
+        let typed = |ins: &str| Splice {
+            at: 0,
+            del: 0,
+            ins: ins.into(),
+        };
+        let room = Room::new();
+        let (a, out_a) = room.enter(arrival("p-a")).unwrap();
+        let (b, out_b) = room.enter(arrival("p-b")).unwrap();
+        let k = "w-1/+f:/notes.txt";
+        room.edit(a, k, words(None, typed("new "), Some("old"), 5));
+        heard(&out_a).await;
+        heard(&out_b).await;
+        room.end(a, k, Some(1), 6);
+        // The other one read the file by then, and says the same.
+        room.end(b, k, Some(1), 6);
+        assert_eq!(
+            heard(&out_b).await,
+            [json!({"t": "saved", "k": k, "of": 6})]
+        );
+        // One that is slow to hear of it does not take it back.
+        room.end(b, k, Some(0), 5);
+        room.read(a, k, 1);
+        let got = heard(&out_a).await;
+        assert_eq!(kinds(&got), ["whole"]);
+        assert_eq!((&got[0]["of"], &got[0]["saved"]), (&json!(6), &json!(true)));
+    }
+
+    #[tokio::test]
+    async fn a_change_of_a_newer_file_takes_the_place_of_an_older_text() {
+        let typed = |ins: &str| Splice {
+            at: 0,
+            del: 0,
+            ins: ins.into(),
+        };
+        let room = Room::new();
+        let (a, out_a) = room.enter(arrival("p-a")).unwrap();
+        let (b, out_b) = room.enter(arrival("p-b")).unwrap();
+        let k = "w-1/+f:/notes.txt";
+        heard(&out_a).await;
+        room.edit(a, k, words(None, typed("mine "), Some("file"), 5));
+        heard(&out_b).await;
+        // The other one was away, saved the file by itself, and typed on.
+        room.edit(b, k, words(None, typed("on "), Some("later file"), 7));
+        let got = heard(&out_a).await;
+        assert_eq!(kinds(&got), ["typed", "text"]);
+        assert_eq!(
+            (&got[1]["start"], &got[1]["of"], &got[1]["has"]),
+            (&json!("later file"), &json!(7), &json!([["p-b", 1]]))
+        );
+        // The first page puts its words into that. An older file changes nothing.
+        let mut mine = words(got[1]["v"].as_u64(), typed("mine "), None, 0);
+        mine.has = vec![("p-a".into(), 9)];
+        room.edit(a, k, mine);
+        room.edit(b, k, words(None, typed("x"), Some("file"), 6));
+        let got = heard(&out_b).await;
+        assert_eq!(kinds(&got[1..]), ["text", "whole"]);
+        assert_eq!(got[2]["text"], "mine on later file");
+    }
+
+    #[tokio::test]
+    async fn words_that_came_with_a_file_are_in_it_once() {
+        let typed = |ins: &str| Splice {
+            at: 0,
+            del: 0,
+            ins: ins.into(),
+        };
+        let room = Room::new();
+        let (a, out_a) = room.enter(arrival("p-a")).unwrap();
+        let k = "w-1/+f:/notes.txt";
+        room.edit(a, k, words(None, typed("x"), Some("file"), 5));
+        room.end(a, k, Some(1), 7);
+        heard(&out_a).await;
+        // By the file's name, or with all that was in it: it is a change of that already.
+        for (has, file) in [
+            (vec![("p-file".into(), 7)], 0),
+            (vec![("p-c".into(), 3)], 7),
+        ] {
+            let mut again = words(Some(1), typed("x"), None, 0);
+            (again.has, again.file) = (has, file);
+            room.edit(a, k, again);
+            let got = heard(&out_a).await;
+            assert_eq!(
+                (kinds(&got), &got[0]["text"]),
+                (vec!["whole"], &json!("xfile"))
+            );
+        }
+        // A later one is not: and it is known from then on.
+        let mut more = words(Some(1), typed("y"), None, 0);
+        (more.has, more.file) = (vec![("p-c".into(), 3)], 8);
+        room.edit(a, k, more.clone());
+        assert_eq!(kinds(&heard(&out_a).await), ["typed"]);
+        (more.base, more.has) = (Some(2), vec![("p-file".into(), 8)]);
+        room.edit(a, k, more);
+        let got = heard(&out_a).await;
+        assert_eq!(
+            (kinds(&got), &got[0]["text"]),
+            (vec!["whole"], &json!("yxfile"))
+        );
+    }
+
     #[tokio::test]
     async fn no_numbers_a_page_says_stop_the_room() {
         use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -1415,14 +1660,20 @@ mod tests {
                 1 => rng.random_range(0..12u64),
                 _ => odd[rng.random_range(0..odd.len())],
             };
-            let word = json!({"n": any(), "b": (any() % 3 > 0).then(&mut any), "at": any(), "del": any(),
-                "ins": "a\u{1F600}b".repeat((any() % 3) as usize), "start": (any() % 2 > 0).then_some("Hello"),
+            let edits: Vec<_> = (0..any() % 3)
+                .map(|_| {
+                    json!({"at": any(), "del": any(),
+                "ins": "a\u{1F600}b".repeat((any() % 3) as usize)})
+                })
+                .collect();
+            let word = json!({"n": any(), "b": (any() % 3 > 0).then(&mut any), "edits": edits, "start": (any() % 2 > 0).then_some("Hello"),
+                "has": vec![(["p-a", "p-x", ""][(any() % 3) as usize], any()); (any() % 60) as usize],
                 "of": any() as i64});
             let (p, v, of) = (if any() % 2 > 0 { a } else { b }, any(), any() as i64);
             let words: Words = serde_json::from_value(word).unwrap();
             room.edit(p, "w/x", words);
             if v % 7 == 0 {
-                room.end("w/x", Some(v), of);
+                room.end(a, "w/x", Some(v), of);
             }
         }
         room.read(a, "w/x", 3);

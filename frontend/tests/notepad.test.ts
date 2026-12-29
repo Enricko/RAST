@@ -15,14 +15,18 @@ import {
   lineCount,
   lineStart,
   loadText,
+  marksOf,
   MAX_COUNTED,
   MAX_PLACE_BYTES,
   nextUntitled,
   parentOf,
+  placeHas,
   placeWithin,
   readPlace,
   replaceEvery,
   searchFor,
+  tabKey,
+  tabMark,
   untitledName,
 } from "../src/apps/notepad/text";
 import { maybeText, NOTEPAD_OPENS, recentTexts } from "../src/apps/notepad/kinds";
@@ -129,17 +133,39 @@ test("the window keeps its tabs within the desktop's limit, the one in view firs
   assert.ok(place.tabs!.length < 80);
   assert.deepEqual(place.tabs![place.active!], { path: "/projects/some-long-folder-name/file-70.txt" });
   assert.deepEqual(place.tabs![0], tabs[0], "the first tabs stay");
-  // Another page is told that there are more: it keeps those it has.
-  assert.equal(place.more, true);
-  assert.equal(readPlace(JSON.parse(JSON.stringify(place))).more, true);
+  // Those that did not fit have a mark: another page sees which of its own are still open.
+  const back = readPlace(JSON.parse(JSON.stringify(place)));
+  assert.deepEqual(back, place);
+  for (const tab of tabs) assert.equal(placeHas(back, tabKey(tab)), true, tab.path);
+  assert.equal(placeHas(back, "f:/projects/some-long-folder-name/file-80.txt"), false);
+  assert.equal(marksOf(back)?.length, 80 - place.tabs!.length);
   assert.deepEqual(placeWithin([{ path: "/a" }, { draft: "d-1" }], 1), { tabs: [{ path: "/a" }, { draft: "d-1" }], active: 1 });
-  assert.deepEqual(placeWithin([{ path: `/${"x".repeat(4000)}` }], 0), { tabs: [], more: true, active: 0 });
+  const long = { path: `/${"x".repeat(4000)}` };
+  assert.deepEqual(placeWithin([long], 0), { tabs: [], more: tabMark(tabKey(long)), active: 0 });
+});
+
+test("a list of tabs that only another page knows by name goes on with their marks", () => {
+  const away = [tabMark("f:/only/there.txt"), tabMark("n:d-7")];
+  const place = placeWithin([{ path: "/a" }], 0, away);
+  assert.deepEqual(marksOf(place), away);
+  assert.deepEqual([placeHas(place, "f:/only/there.txt"), placeHas(place, "f:/a"), placeHas(place, "f:/closed.txt")], [true, true, false]);
+  // Too many of them, or a page that does not know: nothing is said about the rest.
+  const many = placeWithin([{ path: "/a" }], 0, Array.from({ length: 151 }, (_, i) => tabMark(`n:${i}`)));
+  for (const cut of [many, placeWithin([{ path: "/a" }], 0, null)]) {
+    assert.deepEqual([cut.more, marksOf(cut), placeHas(cut, "f:/a"), placeHas(cut, "f:/b")], [true, null, true, null]);
+    assert.equal(readPlace(cut).more, true);
+  }
+  // Marks keep their length, and nothing else is read as marks.
+  assert.deepEqual([tabMark("f:/a").length, tabMark("").length], [6, 6]);
+  for (const more of [7, "", "ABCDEF", "a b", "x".repeat(6_000)]) assert.equal(readPlace({ tabs: [], more }).more, undefined);
 });
 
 test("only what Notepad knows is read back from a window's place", () => {
   assert.deepEqual(readPlace(null), {});
   assert.deepEqual(readPlace({ path: "/a.txt", line: 12 }), { path: "/a.txt", line: 12 });
   assert.deepEqual(readPlace({ path: "", line: -2 }), {});
+  assert.deepEqual(readPlace({ back: { draft: "d-1", n: 2 } }), { back: { draft: "d-1", n: 2 } });
+  assert.deepEqual(readPlace({ back: { draft: "../bad" } }), {});
   assert.deepEqual(
     readPlace({ tabs: [{ path: "/a" }, { draft: "ok-1" }, { draft: "../bad" }, 7, { path: 3 }], active: 1, extra: true }),
     { tabs: [{ path: "/a" }, { draft: "ok-1" }], active: 1 },

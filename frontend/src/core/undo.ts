@@ -3,7 +3,7 @@
 // what they changed, and moved over what the others typed since, so undoing
 // takes back one's own words and leaves theirs.
 
-import { applySplice, changesNothing, over, type Splice } from "../shell/together/text";
+import { applySplice, changesNothing, cross, type Splice } from "../shell/together/text";
 
 /** Keys within this long of each other are one step. */
 const PAUSE_MS = 900;
@@ -18,23 +18,6 @@ interface Step {
 /** What takes `splice` back, which was made in `text`. */
 function inverse(text: string, splice: Splice): Splice {
   return { at: splice.at, del: splice.ins.length, ins: text.slice(splice.at, splice.at + splice.del) };
-}
-
-/** `back` and what somebody else typed, each moved over the other. */
-function past(back: Splice, theirs: Splice): { back: Splice[]; theirs: Splice } {
-  const end = back.at + back.del;
-  const theirEnd = theirs.at + theirs.del;
-  if (back.del > 0 && theirs.ins !== "" && back.at <= theirs.at && theirEnd <= end) {
-    // They typed inside the words that go: those before and after theirs go.
-    const after = { at: theirs.at + theirs.ins.length, del: end - theirEnd, ins: "" };
-    const before = { at: back.at, del: theirs.at - back.at, ins: back.ins };
-    return {
-      back: [after, before].filter((splice) => !changesNothing(splice)),
-      theirs: { at: back.at + back.ins.length, del: 0, ins: theirs.ins },
-    };
-  }
-  const moved = over(back, theirs, false);
-  return { back: changesNothing(moved) ? [] : [moved], theirs: over(theirs, back, true) };
 }
 
 export class UndoSteps {
@@ -113,15 +96,11 @@ export class UndoSteps {
 
   /** The newest step stands for the text as it is, each one before for the text it leaves. */
   private moved(steps: Step[], splice: Splice): Step[] {
-    let theirs = splice;
+    let theirs = [splice];
     const kept: Step[] = [];
     for (const step of [...steps].reverse()) {
-      const back: Splice[] = [];
-      for (const one of step.back) {
-        const next = past(one, theirs);
-        back.push(...next.back);
-        theirs = next.theirs;
-      }
+      const [moved, back] = cross(theirs, step.back);
+      theirs = moved;
       kept.push({ ...step, back });
     }
     return kept.reverse();

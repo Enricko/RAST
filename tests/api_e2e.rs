@@ -4346,13 +4346,14 @@ async fn pages_open_at_the_same_time_work_on_one_desktop() {
     first.say(json!({"t": "grab", "w": "w-a"})).await;
     assert_eq!(first.until("held").await["p"], b);
     second
-        .say(json!({"t": "text", "k": "w-a/input|Search|0", "at": 0, "ins": "tax", "start": ""}))
+        .say(json!({"t": "text", "k": "w-a/input|Search|0", "edits": [{"at": 0, "ins": "tax"}], "start": ""}))
         .await;
     let text = first.until("text").await;
-    assert_eq!((&text["ins"], &text["v"]), (&json!("tax"), &json!(1)));
+    let typed = json!([{"at": 0, "ins": "tax"}]);
+    assert_eq!((&text["edits"], &text["v"]), (&typed, &json!(1)));
     // Numbers no text has are answered with the text as it is.
     second
-        .say(json!({"t": "text", "n": 7, "k": "w-a/input|Search|0", "b": 1, "at": u64::MAX, "del": 2}))
+        .say(json!({"t": "text", "n": 7, "k": "w-a/input|Search|0", "b": 1, "edits": [{"at": u64::MAX, "del": 2}]}))
         .await;
     let whole = second.until("whole").await;
     assert_eq!((&whole["text"], &whole["n"]), (&json!("tax"), &json!(7)));

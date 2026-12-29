@@ -8,6 +8,7 @@
 // over the same line. A page that is alone has no connection at all.
 
 import "../../styles/together.css";
+import type { TextOrigin } from "../../core/app";
 import { rectToStage } from "../../core/display";
 import { h } from "../../core/dom";
 import type { ToastCenter } from "../../core/toast";
@@ -76,7 +77,11 @@ export interface Together {
   entered(key: string, field: string | null): void;
   composed(key: string, field: string): void;
   text(what: SharedTextNews, key: string, field: string): void;
+  /** An app saves such a text; to call once that is over. */
+  saving(key: string, field: string): () => void;
   shares(key: string, field: string): boolean;
+  /** What an app's text has of the others' words. */
+  origin(key: string, field: string): TextOrigin | null;
   /** The server has all that was typed in an app's text, or a moment passed. */
   sent(key: string, field: string): Promise<void>;
   live(): boolean;
@@ -210,6 +215,7 @@ export function startTogether(host: TogetherHost): Together {
       const key = keyAt(el);
       if (key) host.view(key)?.used();
     },
+    pressed: (frame) => keyboard.pressed(frame),
     took: (frame) => void keyboard.took(frame),
   });
   const keyboard = new Keyboard({
@@ -223,6 +229,7 @@ export function startTogether(host: TogetherHost): Together {
     front: () => wm.focusedWindowId(),
   });
   const texts = new SharedTexts(
+    PAGE_ID,
     {
       read: (key, field) => host.view(key)?.read(field) ?? null,
       write: (key, field, splice) => {
@@ -248,7 +255,7 @@ export function startTogether(host: TogetherHost): Together {
         }
       },
     },
-    say,
+    line,
   );
 
   // ------------------------------------------------------------- the words
@@ -323,14 +330,17 @@ export function startTogether(host: TogetherHost): Together {
         pointers.kick();
         return;
       case "text":
-        texts.heard(word.k, word.v, { at: word.at, del: word.del, ins: word.ins }, word.start, word.of);
+        texts.heard(word);
         pointers.kick();
         return;
       case "typed":
-        texts.taken(word.k, word.n, word.v);
+        texts.taken(word);
         return;
       case "whole":
-        texts.whole(word.k, word.n, word.v, word.text ?? "", word.of, word.saved, word.has);
+        texts.whole(word);
+        return;
+      case "saved":
+        texts.saved(word);
         return;
       case "forget":
         texts.forgotten(word.k, word.p === you);
@@ -671,20 +681,20 @@ export function startTogether(host: TogetherHost): Together {
       ways.delete(key);
       held.delete(key);
     },
-    typed(key, field, before) {
-      if (line.connected) texts.typed(key, field, before);
-    },
+    typed: (key, field, before) => texts.typed(key, field, before),
     entered(key, field) {
       typingIn = field === null ? null : textKey(key, field);
       tellField();
     },
     composed: (key, field) => texts.composed(key, field),
-    text(what, key, field) {
-      if (line.connected || what === "fresh") texts[what](key, field);
-      // (Given up while the line is away: the others go on with it.)
-      else if (what === "dropped" || what === "moved" || what === "ended") texts.ended(key, field);
-    },
+    text: (what, key, field) => texts[what](key, field),
+    saving: (key, field) => texts.saving(key, field),
     shares: (key, field) => line.connected && texts.shares(key, field),
+    origin: (key, field) => {
+      const origin = texts.origin(key, field);
+      // (Words typed when nobody else was there are nobody else's.)
+      return origin && { ...origin, all: origin.all && line.connected && others().length > 0 };
+    },
     sent: (key, field) =>
       new Promise((resolve) => {
         const until = Date.now() + SENT_MS;

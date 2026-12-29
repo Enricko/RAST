@@ -1104,7 +1104,6 @@ realtime stream was interrupted.
 | --- | --- | --- |
 | GET | `/api/desktop/session` | `{session, updatedAt}`; `session` is `null` until the desktop saved one (or when a saved one cannot be read) |
 | PUT | `/api/desktop/session` | `{version: 1, windows: [{key, appId, params?, rect: {x,y,w,h}\|null, state, minimized}], focused: key\|null, stage: {w,h}\|null}` -> `{updatedAt}`; replaces the session and publishes `desktop.session` |
-
 | POST | `/api/desktop/session/changes` | `{base, changes}` -> `{updatedAt, session?}`: what changed on this page since version `base`, put into the session piece by piece, so that two pages that save at once keep both changes. `session` is the whole one when the page missed something. Publishes `desktop.session` |
 | GET (WebSocket) | `/api/desktop/live` | the connection between the account's open pages; see below |
 
@@ -1160,9 +1159,9 @@ JSON objects named by `t`:
 | `at {at}`, `off` | the others hear where it points: `at` is `{i: [x, y, w, h], w?, e?, o?, d?, touch?}`, a place in the window `w` (or the desktop) and in the element `e` under the pointer |
 | `grab {w}`, `move {w, r\|s}`, `drop {w}` | a window on its way; `held {w, p}` answers when somebody else has it |
 | `set {id, changes}` | changes of the session, as above; `ok {id, b, v}` or `no {id, error, v, session}` answers, and the others hear `set {p, b, v, changes}` |
-| `text {k, n, b, at, del, ins, start?, of?}` | `del` UTF-16 units at `at` of the text `k` (`<window>/<field>`) give way to `ins`, made for version `b` (`null`: for `start`, which nobody shared yet). `typed {k, n, v}` answers, or `whole {k, n, v, text, of, saved, has}` when the page has to put its words into that first; the others hear `text {p, k, v, at, del, ins, start?, of?}` |
-| `whole {k, n}` | `whole {k, n, v, text, of, saved, has}` answers (`v` is `null` without such a text). `n` numbers the page's questions; `has` is the number of its last words that are in the text, so that it knows after a broken line whether they arrived |
-| `end {k, v?, of}` | the text was saved as it was at `v`, as the file of the time `of`; without `v` it goes on under another name |
+| `text {k, n, b, edits, start?, of?, has?, file?}` | somebody typed in the text `k` (`<window>/<field>`): each of `edits`, `{at, del?, ins?}`, one after the other, puts `ins` in the place of `del` UTF-16 units at `at`. They were made for version `b`, or (`null`) for `start`, a change of the file as of `of`, which nobody shares yet. `typed {k, n, v, has?}` answers, or `whole {k, n, v, text, of, saved, has}` when the page has to put its words into that first; the others hear `text {p, page, n, k, v, edits, start?, of?, has?}` |
+| `whole {k, n}` | `whole {k, n, v, text, of, saved, has}` answers (`v` is `null` without such a text; `saved`: it is the file as of `of`) |
+| `end {k, v?, of}` | the text was saved as it was at `v`, as the file of the time `of`; the others hear `saved {k, of}` if that is new. Without `v` it goes on under another name |
 | `forget {k}` | the changes of the text are given up: all pages, this one too, hear `forget {p, k}` |
 | `in {k}` | the field it types in |
 | `me {name?, visible?, focus?, follow?}` | the others hear `who {who}` |
@@ -1174,7 +1173,14 @@ connection. The server says `hi` every 25 seconds, and the page answers `hi`.
 Pointers and windows on their way are passed on and never kept; texts are kept
 in memory while a page is connected.
 
-
+`n` numbers a page's questions about texts, and the answer has it too. `has`
+says whose words are in a text: `[[page, n], …]`, with the number of each page's
+last ones. By it a page that was away knows which of its words arrived, and what
+a text lacks that began again without it; it puts both together then, so that
+every word is there once. `p-file` stands there for words that came with a file,
+with the file's time as the number, and `file` says that a text has all of such
+a file. A text that is a change of a newer file takes the place of one of an
+older file; pages that have words in that one bring them along.
 
 ## Users, groups and access policy (admin)
 

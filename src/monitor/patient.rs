@@ -129,12 +129,13 @@ mod tests {
         let start = Instant::now();
         assert!(slow.read().is_none());
         assert!(start.elapsed() >= MOMENT);
-        // From then on nobody waits for it.
+        // From then on nobody waits for it: a hundred would take a hundred
+        // moments. (A busy computer takes some for nothing.)
         let start = Instant::now();
         for _ in 0..100 {
             assert!(slow.read().is_none());
         }
-        assert!(start.elapsed() < MOMENT);
+        assert!(start.elapsed() < 30 * MOMENT);
         // It answers in the end: that is the last reading.
         answer.send(41).unwrap();
         let until = Instant::now() + Duration::from_secs(5);

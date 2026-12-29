@@ -280,7 +280,10 @@ Station may open Notepad; it reads and writes files as you.
   **Keep mine**, and Save asks before writing over a newer file.
 - **Several people in one document**: with others on the same desktop, everybody
   sees the same tabs and types in the same text, new documents included. A save
-  is a save for all, and Undo takes back what you typed yourself.
+  is a save for all, and Undo takes back what you typed yourself. What you type
+  while your device is offline goes into the document when it is back. When
+  somebody discards changes you had too, **Bring them back** is in the message;
+  what you are typing in stays.
 - **Unsaved text stays in this browser** while you type: after a reload, or
   when Notepad opens again, its tabs come back, as in Windows Notepad, for
   30 days.

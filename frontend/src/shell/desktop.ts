@@ -539,8 +539,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
               get live() {
                 return together?.shares(windowKeys.get(windowId) ?? "", own.name) ?? false;
               },
+              origin: () => together?.origin(windowKeys.get(windowId) ?? "", own.name) ?? null,
               typed: () => withKey(windowId, (key) => together?.typed(key, own.name, "")),
               sent: () => together?.sent(windowKeys.get(windowId) ?? "", own.name) ?? Promise.resolve(),
+              saving: () => together?.saving(windowKeys.get(windowId) ?? "", own.name) ?? (() => undefined),
               settled: () => tell("settled"),
               fresh: () => tell("fresh"),
               dropped: () => tell("dropped"),

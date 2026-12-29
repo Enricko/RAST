@@ -2,7 +2,7 @@
 // words typed at two places are two changes, so that what somebody else types
 // between them at the same time stays.
 
-import { changesNothing, spliceBetween, type Splice } from "./text";
+import { applySplice, changesNothing, spliceBetween, type Splice } from "./text";
 
 /** More differences than this, and the piece is taken as one. */
 const MAX_LINES = 400;
@@ -107,4 +107,49 @@ export function splicesBetween(before: string, after: string): Splice[] {
   const whole = { ...all, at: 0 };
   const parts = old.includes("\n") || all.ins.includes("\n") ? pieces(old, all.ins, lines, MAX_LINES) : [whole];
   return (parts ?? [whole]).flatMap((piece) => letters(piece, old)).map((splice) => ({ ...splice, at: all.at + splice.at }));
+}
+
+/** Whether `after` is `text` with more in it, and lacks nothing of it. */
+export function hasAll(after: string, text: string): boolean {
+  return splicesBetween(text, after).every(({ del }) => del === 0);
+}
+
+/** Fewer letters than this between two changes are alike by chance. */
+const MIN_SAME = 4;
+
+/** Where two texts differ, from the end to the front: `splicesBetween`, but what is alike by chance is not told apart. */
+export function placesBetween(text: string, after: string): Splice[] {
+  const splices = splicesBetween(text, after);
+  if (splices.every(({ del }) => !del)) return splices;
+  const places: Splice[] = [];
+  for (const { at, del, ins } of splices) {
+    const last = places.at(-1);
+    const end = at + del;
+    if (last && last.at - end < MIN_SAME) places[places.length - 1] = { at, del: last.at + last.del - at, ins: ins + text.slice(end, last.at) + last.ins };
+    else places.push({ at, del, ins });
+  }
+  return places;
+}
+
+/**
+ * Both texts in one, when nobody knows which of them took something out:
+ * whatever stands in one of them stays. (Null: they have little in common.)
+ */
+export function joined(one: string, other: string): string | null {
+  const isAlike = (splices: Splice[], a: number, b: number): boolean => 2 * (a - splices.reduce((sum, { del }) => sum + del, 0)) >= Math.min(a, b);
+  const all = placesBetween(one, other);
+  if (!isAlike(all, one.length, other.length)) return null;
+  let text = one;
+  for (const piece of (one + other).includes("\n") ? (pieces(one, other, lines, MAX_LINES) ?? all) : all) {
+    const old = one.slice(piece.at, piece.at + piece.del);
+    const inside = placesBetween(old, piece.ins);
+    if (isAlike(inside, old.length, piece.ins.length)) {
+      for (const { at, del, ins } of inside) text = applySplice(text, { at: piece.at + at + del, del: 0, ins });
+      continue;
+    }
+    // Lines that are not alike follow each other.
+    const gap = old.includes("\n") || piece.ins.includes("\n") ? (old.endsWith("\n") ? "" : "\n") : "";
+    text = applySplice(text, { at: piece.at + piece.del, del: 0, ins: gap + piece.ins });
+  }
+  return text;
 }

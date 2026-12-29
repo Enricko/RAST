@@ -199,9 +199,11 @@ For an app this comes by itself, as long as it keeps to the rules above:
 * **Where the app is** (`ctx.saveState`, `ctx.onPlace`) is the same everywhere:
   save what somebody chose, not what the app did by itself.
 * **A text the app keeps itself**, such as a document, is shared with
-  `ctx.shareText(name, field, source)`. `settled()` after a save makes it a save
-  for all, `fresh()` goes with a text that was read anew, and `core/undo.ts`
-  takes back one's own words among those of others.
+  `ctx.shareText(name, field, source)`. `saving()` goes before a save, and what
+  it returns after it; `settled()` makes it a save for all; `fresh()` goes with
+  a text that was read anew; and `core/undo.ts` takes back one's own words among
+  those of others. `source.before()` says what the file was earlier, so that a
+  device which comes back with words for that file finds its place.
 * **`ctx.elsewhere`** is true in a window that somebody opened on another page
   just now: what the app starts by itself (a shell, a new document) starts
   there. `ctx.onLive` says whether others are here at all.

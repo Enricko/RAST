@@ -1,8 +1,8 @@
 // What makes one text of another (src/shell/together/diff.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { splicesBetween } from "../src/shell/together/diff";
-import { across, applySplice, type Splice } from "../src/shell/together/text";
+import { hasAll, joined, placesBetween, splicesBetween } from "../src/shell/together/diff";
+import { applySplice, cross, type Splice } from "../src/shell/together/text";
 
 const all = (text: string, splices: Splice[]): string => splices.reduce(applySplice, text);
 
@@ -45,7 +45,38 @@ test("what is typed between them at the same time stays", () => {
   const start = "one\ntwo\nthree\n";
   const mine = splicesBetween(start, "ONE one\ntwo\nthree 3\n");
   const theirs = splicesBetween(start, "one\ntwo and more\nthree\n");
-  assert.equal(all(all(start, mine), across(theirs, mine)), "ONE one\ntwo and more\nthree 3\n");
+  assert.equal(all(all(start, mine), cross(theirs, mine)[0]), "ONE one\ntwo and more\nthree 3\n");
+});
+
+test("what is alike by chance is not told apart", () => {
+  const [before, after] = ["one little word", "one other word"];
+  assert.ok(splicesBetween(before, after).length > 1);
+  assert.deepEqual(placesBetween(before, after), [{ at: 4, del: 6, ins: "other" }]);
+  assert.deepEqual(placesBetween("a word", "> a word!"), splicesBetween("a word", "> a word!"));
+  const roll = dice(8);
+  for (let round = 0; round < 4_000; round += 1) {
+    const make = (): string => Array.from({ length: roll(24) }, () => "abc\n"[roll(4)] ?? "").join("");
+    const [one, other] = [make(), make()];
+    assert.equal(all(one, placesBetween(one, other)), other, JSON.stringify([one, other]));
+  }
+});
+
+test("two texts of which nobody knows what they had in common become one", () => {
+  assert.equal(joined("shopping: milk, eggs", "My shopping: milk"), "My shopping: milk, eggs");
+  assert.equal(joined("one\ntwo\nthree\n", "one\nthree\nfour\n"), "one\ntwo\nthree\nfour\n");
+  // One line, changed on both sides in different places.
+  assert.equal(joined("a\nthe long line here!\nb", "a\n> the long line here\nb"), "a\n> the long line here!\nb");
+  // Lines that are not alike follow each other.
+  assert.equal(joined("top\nmine\nend, as it was\n", "top\nhers\nend, as it was\n"), "top\nmine\nhers\nend, as it was\n");
+  assert.equal(joined("same", "same"), "same");
+  // Quite another text: nobody can say what of it belongs together.
+  assert.equal(joined("a letter to my landlord", "0123456789 0123456789"), null);
+});
+
+test("a text that has all of another one, and more", () => {
+  assert.ok(hasAll("My shopping: milk, eggs\nand tea\n", "shopping: milk\nand tea\n"));
+  assert.ok(hasAll("same", "same") && hasAll("words", ""));
+  assert.ok(!hasAll("shopping: bread\n", "shopping: milk\n") && !hasAll("", "words"));
 });
 
 test("any two texts, and big ones in little time", () => {

@@ -4,6 +4,8 @@
 
 import type { SavedSession } from "../window-session";
 import type { SessionChanges } from "./changes";
+import type { Seen } from "./seen";
+import type { Splice } from "./text";
 
 /** One connected page, as the others see it. */
 export interface Who {
@@ -50,9 +52,10 @@ export type Heard =
   | { t: "ok"; id: number; b: number | null; v: number }
   | { t: "no"; id: number; error: string; v: number | null; session: SavedSession | null }
   | { t: "all"; v: number | null; session: SavedSession | null }
-  | { t: "text"; p: number; k: string; v: number; at: number; del: number; ins: string; start?: string; of?: number }
-  | { t: "typed"; k: string; n: number; v: number }
-  | { t: "whole"; k: string; n: number; v: number | null; text?: string; of?: number; saved?: boolean; has?: number | null }
+  | { t: "text"; p: number; page: string; n: number; k: string; v: number; edits: Array<Pick<Splice, "at"> & Partial<Splice>>; start?: string; of?: number; has?: Seen }
+  | { t: "typed"; k: string; n: number; v: number; has?: Seen }
+  | { t: "whole"; k: string; n: number; v: number | null; text?: string; of?: number; saved?: boolean; has?: Seen }
+  | { t: "saved"; k: string; of: number }
   | { t: "forget"; p: number; k: string }
   | { t: "in"; p: number; k: string | null }
   | { t: "say"; p: number; text: string }

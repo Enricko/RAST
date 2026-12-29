@@ -310,38 +310,91 @@ export interface SavedTab {
 /** What the window keeps (`ctx.saveState`) and accepts as `params`. */
 export interface Place {
   tabs?: SavedTab[];
-  /** There are more: these are as many as fit. */
-  more?: boolean;
+  /**
+   * There are more than fit: a mark of each (`tabMark`), one after the
+   * other. True: too many for that as well.
+   */
+  more?: string | true;
   /** Index of the tab in view. */
   active?: number;
   /** Open this file (File Station, RAST AI, other apps)… */
   path?: string;
   /** …at this line. */
   line?: number;
+  /** Unsaved words that somebody gave up on another screen come back here: they are a draft in this browser. */
+  back?: SavedTab;
 }
 
 /** The desktop keeps at most 4 KiB per window; this leaves room to spare. */
 export const MAX_PLACE_BYTES = 3500;
 
+/** Letters in a mark, and marks kept at most. */
+const MARK = 6;
+const MAX_MARKS = 150;
+
 function bytes(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).length;
 }
 
+/** What a tab is known by on every page: "f:<path>" for a file, "n:<id>" for a new document. */
+export function tabKey(tab: SavedTab): string {
+  return tab.path ? `f:${tab.path}` : `n:${tab.draft}`;
+}
+
+/** A tab's key in six letters: enough to say that it is open where its name does not fit. */
+export function tabMark(key: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 0x01000193) >>> 0;
+  return hash.toString(36).padStart(MARK, "0").slice(-MARK);
+}
+
+/** The marks of a cut list (null: it does not say). */
+export function marksOf({ more }: Place): string[] | null {
+  return more === true ? null : (more?.match(new RegExp(`.{${MARK}}`, "g")) ?? []);
+}
+
+/** Whether the window has a tab by this key (null: its list was cut, and does not say). */
+export function placeHas(place: Place, key: string): boolean | null {
+  if (place.tabs?.some((tab) => tabKey(tab) === key)) return true;
+  return marksOf(place)?.includes(tabMark(key)) ?? null;
+}
+
 /**
  * The window's place within `limit` bytes: the tab in view always, then as
- * many of the others as fit, in their order (`more`: that was not all).
+ * many of the others as fit, in their order, and marks of the rest.
+ * `others`: marks of tabs that only another page has by name (null: it may
+ * have some).
  */
-export function placeWithin(tabs: SavedTab[], active: number, limit = MAX_PLACE_BYTES): Place {
+export function placeWithin(tabs: SavedTab[], active: number, others: string[] | null = [], limit = MAX_PLACE_BYTES): Place {
   const kept = tabs.map((tab, index) => ({ tab, index }));
-  let place: Place = { tabs: kept.map((k) => k.tab), active: Math.max(0, kept.findIndex((k) => k.index === active)) };
-  while (bytes(place) > limit && kept.length > 1) {
+  const marks = [...(others ?? [])];
+  const place = (): Place => ({
+    tabs: kept.map((k) => k.tab),
+    ...(others === null || marks.length > MAX_MARKS ? { more: true } : marks.length ? { more: marks.join("") } : {}),
+    active: Math.max(0, kept.findIndex((k) => k.index === active)),
+  });
+  let now = place();
+  while (bytes(now) > limit && kept.length > 0) {
     let drop = kept.length - 1;
-    if (kept[drop]?.index === active) drop--;
-    kept.splice(drop, 1);
-    place = { tabs: kept.map((k) => k.tab), more: true, active: Math.max(0, kept.findIndex((k) => k.index === active)) };
+    if (drop > 0 && kept[drop]?.index === active) drop--;
+    for (const { tab } of kept.splice(drop, 1)) marks.push(tabMark(tabKey(tab)));
+    now = place();
   }
-  if (bytes(place) > limit) place = { tabs: [], more: true, active: 0 };
-  return place;
+  return now;
+}
+
+function readTab(tab: unknown): SavedTab | null {
+  if (!tab || typeof tab !== "object") return null;
+  const t = tab as Record<string, unknown>;
+  if (typeof t.path === "string" && t.path !== "") {
+    return { path: t.path, ...(typeof t.at === "number" && t.at > 0 ? { at: t.at } : {}) };
+  }
+  if (typeof t.draft !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(t.draft)) return null;
+  return {
+    draft: t.draft,
+    ...(typeof t.n === "number" && Number.isInteger(t.n) && t.n > 0 && t.n < 1000 ? { n: t.n } : {}),
+    ...(typeof t.name === "string" && t.name.trim() !== "" ? { name: t.name.slice(0, 120) } : {}),
+  };
 }
 
 /** `params` as a place: only the fields Notepad knows, of the right types. */
@@ -351,23 +404,11 @@ export function readPlace(params: unknown): Place {
   const place: Place = {};
   if (typeof raw.path === "string" && raw.path.trim() !== "") place.path = raw.path;
   if (typeof raw.line === "number" && Number.isInteger(raw.line) && raw.line > 0) place.line = raw.line;
+  const back = readTab(raw.back);
+  if (back) place.back = back;
   if (Array.isArray(raw.tabs)) {
-    place.tabs = raw.tabs
-      .map((tab): SavedTab | null => {
-        if (!tab || typeof tab !== "object") return null;
-        const t = tab as Record<string, unknown>;
-        if (typeof t.path === "string" && t.path !== "") {
-          return { path: t.path, ...(typeof t.at === "number" && t.at > 0 ? { at: t.at } : {}) };
-        }
-        if (typeof t.draft !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(t.draft)) return null;
-        return {
-          draft: t.draft,
-          ...(typeof t.n === "number" && Number.isInteger(t.n) && t.n > 0 && t.n < 1000 ? { n: t.n } : {}),
-          ...(typeof t.name === "string" && t.name.trim() !== "" ? { name: t.name.slice(0, 120) } : {}),
-        };
-      })
-      .filter((tab): tab is SavedTab => tab !== null);
-    if (raw.more === true) place.more = true;
+    place.tabs = raw.tabs.map(readTab).filter((tab): tab is SavedTab => tab !== null);
+    if (raw.more === true || (typeof raw.more === "string" && /^[0-9a-z]+$/.test(raw.more) && raw.more.length <= MARK * MAX_MARKS)) place.more = raw.more;
     if (typeof raw.active === "number" && Number.isInteger(raw.active)) place.active = raw.active;
   }
   return place;

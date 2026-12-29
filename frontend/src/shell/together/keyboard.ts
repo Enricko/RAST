@@ -8,7 +8,9 @@
 // all the same: it goes back at once.
 //
 // A finger is over nothing before it taps, and a tap goes past what is
-// `inert`. So for fingers the focus alone is watched, and goes back.
+// `inert`. So for fingers the focus alone is watched, and goes back. Only a
+// page in a frame that says nothing of a finger in it stays `inert`: the
+// first tap there brings its window forward.
 
 export interface KeyboardHost {
   /** The layer of the windows. */
@@ -24,6 +26,11 @@ function typedInto(el: Element | null): boolean {
   return el !== null && el.matches("input, textarea, select, iframe, [contenteditable]");
 }
 
+/** A frame in it is of another origin: what somebody does there is not heard of here. */
+function hasDeafFrame(content: HTMLElement): boolean {
+  return [...content.querySelectorAll("iframe")].some((frame) => frame.contentDocument === null);
+}
+
 export class Keyboard {
   private running = false;
   private over: Node | null = null;
@@ -33,6 +40,8 @@ export class Keyboard {
   private last: HTMLElement | null = null;
   /** The windows that take no focus now. */
   private readonly quiet = new Set<HTMLElement>();
+  /** The frame of one of them whose page took it all the same: it goes back in a moment. */
+  private due: HTMLElement | null = null;
 
   constructor(private readonly host: KeyboardHost) {}
 
@@ -55,19 +64,36 @@ export class Keyboard {
     document.removeEventListener("focusin", this.onFocus);
     this.over = null;
     this.last = null;
+    this.due = null;
     for (const content of this.quiet) content.inert = false;
     this.quiet.clear();
   }
 
+  /** Somebody pressed in the page of a frame: the focus it takes next is meant. */
+  pressed(frame: HTMLElement): void {
+    if (!this.running) return;
+    this.over = frame;
+    if (this.due === frame) this.due = null;
+    this.look();
+  }
+
   /** The page in a frame took the focus: false when it was not its turn. */
   took(frame: HTMLElement): boolean {
-    if (this.running && this.isQuiet(frame)) {
-      this.giveBack();
+    if (this.running && (frame === this.due || this.isQuiet(frame))) {
+      // Not at once: the browser is about to send the keys there, and would.
+      if (!this.due) window.setTimeout(this.goesBack, 0);
+      this.due = frame;
       return false;
     }
     this.last = frame;
     return true;
   }
+
+  private readonly goesBack = (): void => {
+    const { due } = this;
+    this.due = null;
+    if (due && document.activeElement === due) this.giveBack();
+  };
 
   private isQuiet(el: Element): boolean {
     return [...this.quiet].some((content) => content.contains(el));
@@ -77,27 +103,31 @@ export class Keyboard {
   private giveBack(): void {
     const front = this.host.front();
     const window = [...this.host.contents()].find(([id]) => id === front)?.[1].parentElement;
-    const to = this.last?.isConnected && !this.isQuiet(this.last) ? this.last : window;
-    if (to) to.focus({ preventScroll: true });
-    else if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    const last = this.last?.isConnected && !this.isQuiet(this.last) ? this.last : null;
+    for (const to of [last, window]) {
+      to?.focus({ preventScroll: true });
+      // (The page itself takes no focus, nor does a field that is closed now.)
+      if (to && document.activeElement === to) return;
+    }
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   }
 
   /** Another window is in front, one opened or closed, or the focus moved. */
   readonly look = (): void => {
     if (!this.running) return;
     if (document.activeElement instanceof HTMLIFrameElement) this.took(document.activeElement);
-    const active = document.activeElement;
+    const active = document.activeElement === this.due ? null : document.activeElement;
     // Typing in the start menu or a panel: every window is behind it.
     const elsewhere = typedInto(active) && !this.host.windows.contains(active);
     const front = elsewhere ? null : this.host.front();
     const open = new Set<HTMLElement>();
     for (const [id, content] of this.host.contents()) {
       open.add(content);
-      // (Never the one with the focus: it would lose it.)
+      // (Never the one with the focus, unless it gives it back: it would lose it.)
       const quiet = id !== front && !content.contains(active) && !(this.over && content.parentElement?.contains(this.over));
       if (quiet) this.quiet.add(content);
       else this.quiet.delete(content);
-      const inert = quiet && !this.touch;
+      const inert = quiet && (!this.touch || hasDeafFrame(content));
       if (content.inert !== inert) content.inert = inert;
     }
     for (const content of this.quiet) if (!open.has(content)) this.quiet.delete(content);

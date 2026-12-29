@@ -14,9 +14,9 @@
 //! | `at {at}`, `off` | the same with `p`, the page's number: where it points |
 //! | `grab {w}`, `move {w, r\|s}`, `drop {w}` | the same with `p`: a window on its way (`held {w, p}` when somebody else has it) |
 //! | `set {id, changes}` | `set {p, b, v, changes}`; the page gets `ok {id, b, v}`, or `no {id, error, v, session}` |
-//! | `text {k, n, b, at, del, ins, start?, of?}` | `text {p, k, v, at, del, ins, start?, of?}`; the page gets `typed {k, n, v}`, or `whole {k, n, v, text, of, saved, has}` when it has to put its words into that first |
+//! | `text {k, n, b, edits, start?, of?, has?, file?}` | `text {p, page, n, k, v, edits, start?, of?, has?}`; the page gets `typed {k, n, v, has?}`, or `whole {k, n, v, text, of, saved, has}` when it has to put its words into that first |
 //! | `whole {k, n}` | nothing; the page gets `whole {k, n, v, text, of, saved, has}` (`v` null: no such text) |
-//! | `end {k, v?, of}` | nothing: the text was saved as it was at `v`, as the file of the time `of` (without `v`: it goes on under another name) |
+//! | `end {k, v?, of}` | `saved {k, of}`: the text was saved as it was at `v`, as the file of the time `of` (nothing when they heard so already, or when it goes on under another name, without `v`) |
 //! | `forget {k}` | `forget {p, k}`, and the page hears it too: the changes of the text are given up, for everybody |
 //! | `in {k}` | `in {p, k}`: the field it types in |
 //! | `me {name?, visible?, focus?, follow?}` | `who {who}` |
@@ -24,9 +24,14 @@
 //! | `all` | nothing; the page gets `all {v, session}` |
 //! | `hi` | nothing: the answer to the server's `hi` |
 //!
-//! `n` numbers a page's questions about texts, and the answer has it too;
-//! `has` is the number of its last words that are in the text, so that it
-//! knows after a broken line whether they arrived.
+//! `n` numbers a page's questions about texts, and the answer has it too.
+//! `has` says whose words are in a text, `[[page, n], …]` with the number of
+//! each page's last ones: by it a page knows after a broken line whether its
+//! words arrived, and what a text lacks that began again while it was away.
+//! `p-file` stands there for words that came with a file, with its time as the
+//! number, and `file` says that a text has all of such a file. One that is a
+//! change of a newer file (`start` with a later `of`) takes the place of an
+//! older one; the pages that have words in that bring them along.
 //!
 //! `gone {p}` says that a page left. `b` is the version a change came after:
 //! a page that is at another one missed something and asks for `all`.
@@ -344,9 +349,12 @@ async fn take(state: &AppState, seat: &Seat, word: Word) {
         Word::Move { w, frame } if window(&w) && frame.is_valid() => room.moving(p, &w, &frame),
         Word::Drop { w } if window(&w) => room.let_go(p, &w),
         Word::Set { id, changes } => seat.change(state, id, &changes).await,
-        Word::Text { k, words } if key(&k) => room.edit(p, &k, words),
+        Word::Text { k, mut words } if key(&k) => {
+            words.has.retain(|(page, _)| page_id(page));
+            room.edit(p, &k, words);
+        }
         Word::Whole { k, n } if key(&k) => room.read(p, &k, n),
-        Word::End { k, v, of } if key(&k) => room.end(&k, v, of),
+        Word::End { k, v, of } if key(&k) => room.end(p, &k, v, of),
         Word::Forget { k } if key(&k) => room.give_up(p, &k),
         Word::In { k } if k.as_deref().is_none_or(key) => room.typing(p, k.as_deref()),
         Word::Me(mut update) => {
@@ -402,9 +410,9 @@ mod tests {
             Ok(Word::Move { frame, .. }) if frame.r == Some([1.0, 2.0, 3.0, 4.0]) && frame.s.is_none()
         ));
         assert!(matches!(
-            read(r#"{"t":"text","k":"w-1/x","n":9,"b":4,"at":2,"ins":"hi"}"#),
-            Ok(Word::Text { words: Words { n: 9, base: Some(4), splice, start: None, of: 0 }, .. })
-                if splice.at == 2 && splice.del == 0
+            read(r#"{"t":"text","k":"w-1/x","n":9,"b":4,"edits":[{"at":2,"ins":"hi"}],"has":[["p-1",3]],"file":7}"#),
+            Ok(Word::Text { words: Words { n: 9, base: Some(4), edits, start: None, of: 0, has, file: 7 }, .. })
+                if edits.len() == 1 && edits[0].at == 2 && edits[0].del == 0 && has == [("p-1".to_string(), 3)]
         ));
         assert!(matches!(
             read(r#"{"t":"me","focus":null,"visible":false}"#),

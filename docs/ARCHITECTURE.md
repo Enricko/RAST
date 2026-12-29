@@ -503,7 +503,11 @@ page is in it:
 * **Texts** are kept in order: every page sends what it typed as a splice of the
   text it knows, the server moves it over what others typed since, and each
   page moves the others' splices over its own words on their way. All end with
-  the same text, and nobody's words are lost (`text.rs`, `text.ts`).
+  the same text, and nobody's words are lost, also those typed where somebody
+  else takes text out (`text.rs`, `text.ts`). The server forgets a text when
+  nobody is there. Pages remember whose words they have (`seen.ts`): one that
+  typed while it was offline, or comes back to a file that was saved without it,
+  puts its words and the others' together.
 * **Shells** (`shells.rs`): RAST is the one viewer the root helper or the sandbox
   knows, and gives the output to every page that shows the shell.
 
