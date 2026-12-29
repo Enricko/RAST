@@ -300,7 +300,7 @@ others.
 | Memory | less than 40 % available, and a program that took 8 % or more in 15 minutes, or 16 % in a day | `memory.high` = what it has + what is left for it, long before it gets there. The kernel holds it at that ceiling whatever its speed |
 | | it pushes against the ceiling and nothing is left, or others wait | the one program inside the unit gets SIGSTOP when the unit goes on without it (other programs in it, or somebody's terminal), and the unit room for the others. A service that is the program itself stays at its ceiling, with `memory.max` a little above: past that the kernel ends it alone, and what starts it again starts it again |
 | | programs wait for memory (`full` ≥ 4–10 %) although some seems left | the one that took most gets no more, and later ceilings keep that distance |
-| Disk | all wait (30 % of 2 seconds), one program does 60 % of the traffic, another waits 10 % of the time | `io.max` at half of what it did, at a third when another one hardly runs; ×0.6 while others still wait, ×1.4 after a calm while. Left alone when that changes nothing |
+| Disk | all wait (30 % of 2 seconds), one program does 60 % of the traffic, another waits 10 % of the time, while that disk is as busy as it says | `io.max` at half of what it did, at a third when another one hardly runs; ×0.6 while others still wait, ×1.4 after a calm while. Left alone when that changes nothing |
 | Processor | all cores busy for 8 seconds, one unit uses 40 % | niceness +10 for the one program in it, so that its neighbours go first. Between units the kernel is fair by itself |
 | Processes | 2000 young processes of one name in a unit, or half of the server's maximum | `pids.max` = what the unit has; the young ones get SIGSTOP, and their neighbours room for 256 more |
 
@@ -316,6 +316,9 @@ others.
 - A program that an administrator let go on may take nearly all of it for an
   hour. When nothing is left it is held again, and that is told again.
 - A container at the limit its owner gave it is no lack of memory.
+- Waiting for a disk that has little to do is nobody's fault: some SSDs take a
+  minute to say how warm they are, and the kernel counts whoever asked as
+  waiting for the disk (`/proc/diskstats` tells the difference).
 
 A paused program goes on when its memory fits again, after 10 seconds at
 least and twice as long each time. One that is asked to end (Ctrl+C, a closed

@@ -320,6 +320,18 @@ pub(super) fn parse_traffic(text: &str) -> BTreeMap<Device, Traffic> {
     disks
 }
 
+/// The milliseconds each disk had something to do, from `/proc/diskstats`.
+fn parse_busy_disks(text: &str) -> BTreeMap<Device, u64> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let major = words.next()?.parse().ok()?;
+            let minor = words.next()?.parse().ok()?;
+            Some(((major, minor), words.nth(10)?.parse().ok()?))
+        })
+        .collect()
+}
+
 /// A program's memory from `memory.stat` and everything counted for it.
 fn needs(counted: u64, stat: &str) -> Needs {
     let value = |name: &str| stat_field(stat, name).unwrap_or(0);
@@ -436,6 +448,11 @@ impl World for Kernel {
     fn traffic(&mut self, path: &str) -> Option<BTreeMap<Device, Traffic>> {
         let file = self.file(path, "io.stat");
         Some(parse_traffic(&self.read(&file)?))
+    }
+
+    fn busy_disks(&mut self) -> BTreeMap<Device, u64> {
+        let file = self.proc.join("diskstats");
+        parse_busy_disks(&self.read(&file).unwrap_or_default())
     }
 
     fn tasks(&mut self, path: &str) -> Option<u64> {
@@ -654,6 +671,11 @@ pub(super) mod tests {
         let stall = parse_stall("some avg10=1.00 avg60=0 avg300=0 total=9\n").unwrap();
         assert_eq!((stall.some, stall.full), (1.0, 0.0));
         assert!(parse_stall("").is_none());
+
+        let busy = parse_busy_disks(
+            " 259       0 nvme0n1 2007422 1542191 106703059 607452 2809928 3263947 466144754 17905519 0 2283152 18618557 56030 0 148930320 25358 165661 80226\n 252 0 dm-0 1 2 3 4 5 6 7 8 9 10 11\nrubbish\n 8 0 sda 1\n",
+        );
+        assert_eq!(busy, [((259, 0), 2_283_152), ((252, 0), 10)].into());
 
         let disks = parse_traffic(
             "259:0 rbytes=100 wbytes=200 rios=3 wios=4 dbytes=0 dios=0\n7:1 rbytes=9 wbytes=9 rios=9 wios=9\n8:16 \nrubbish\n",

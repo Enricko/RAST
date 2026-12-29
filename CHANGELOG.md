@@ -142,6 +142,10 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Overload protection tells a slow sensor from a busy disk.** While an SSD
+  takes a minute to say how warm it is, the kernel counts whoever asked as
+  waiting for the disk, and the program that used the disk most was slowed for
+  it. Waiting counts now only while the disk has something to do.
 - **A slow temperature sensor or disk no longer holds RAST up.** RAST read them
   while every page load waited for the same lock. Some SSDs answer such a
   question only after a minute, several times a day, and a network folder whose
