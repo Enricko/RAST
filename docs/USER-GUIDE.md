@@ -379,7 +379,9 @@ Word-style documents (`.docx`, `.odt`, `.md` and more) and PDFs, installed
 from App Center.
 
 - **Open** a document from File Station (double-click or **Open with**), or
-  with the app's own **Open**, which shows your RAST files.
+  with the app's own **Open**, which shows your RAST files. Of two files with
+  the same name the second one shows its folder in the app
+  (`Report (Drafts).docx`); each is saved as itself.
 - **Save** writes back to that file; **Save As** and exports ask for a
   folder in your RAST files.
 - **AutoSave**: a document with a file saves itself about 2 seconds after

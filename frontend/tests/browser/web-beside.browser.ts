@@ -243,6 +243,114 @@ async function run(): Promise<void> {
     await done();
   }
 
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, done } = await pair(engine);
+    const [letter, theirs] = ["/letter.txt", "/b/letter.txt"].map((path) => () => files.all.get(path)?.text ?? "") as [() => string, () => string];
+    const inFront = async (): Promise<string | null> => (await one.app()).front.name;
+    // A file from the computer that has the letter's name: RAST knows no place for it.
+    one.drop("letter.txt", "from the computer");
+    one.type("mine, ");
+    await wait(1_500);
+    one.go(1, true);
+    check(`${name}: a file dropped on the page asks where it goes`, (await one.asked()) !== null);
+    await one.answers("/b/letter.txt");
+    check(`${name}: and goes there`, (await until(() => theirs() === "mine, from the computer")) && letter().startsWith("line 1"), [...files.all.keys()]);
+    await wait(1_000);
+    one.type("more, ");
+    check(`${name}: where it saves itself from then on`, await until(() => theirs() === "more, mine, from the computer"), theirs());
+    one.go(0);
+    one.type("in the letter, ");
+    check(`${name}: as the letter does`, (await until(() => letter().startsWith("in the letter, line 1"))) && theirs().startsWith("more, mine, "), letter().slice(0, 30));
+
+    // Saved, and in the other one of that name before the app says so: only its person knows which one it was.
+    await wait(3_000);
+    one.type("quickly, ");
+    await wait(50);
+    one.go(1, true);
+    check(`${name}: when nobody can tell which one was saved, it asks`, (await one.asked()) !== null);
+    await one.answers(null);
+    check(`${name}: and AutoSave stores each as itself when the dialog is closed`, (await until(() => letter().startsWith("quickly, in the letter, "), 15_000)) && theirs().startsWith("more, mine, ") && files.all.size === 2, [...files.all].map(([path, file]) => `${path}: ${file.text.slice(0, 20)}`));
+    await wait(3_000);
+    check(`${name}: with their person's document in front`, (await inFront()) === "letter.txt" && !one.title.startsWith("•"), one.title);
+
+    // The same, and the window is closed at once.
+    one.type("at last, ");
+    await wait(50);
+    one.go(0, true);
+    one.close();
+    check(`${name}: a closed window keeps it in a file of its own`, await until(() => files.all.get("/letter (2).txt")?.text.startsWith("at last, ") === true), [...files.all.keys()]);
+    check(`${name}: and writes over nothing`, letter().startsWith("quickly, ") && theirs().startsWith("more, mine, "), [letter().slice(0, 20), theirs().slice(0, 20)]);
+    await done();
+  }
+
+  {
+    const { files, one, done } = await pair();
+    // AutoSave is off: what somebody only tries out in another document of that name stays there.
+    files.put("/b/letter.txt", "another letter");
+    one.open("/b/letter.txt");
+    await one.shows("another letter");
+    check("a second file of that name has its folder beside it in the app", (await one.app()).front.name === "letter (b).txt", (await one.app()).front.name);
+    one.moved("/b/letter.txt", false);
+    await wait(1_000);
+    one.type("only a try, ");
+    await wait(1_500);
+    one.go(0);
+    one.type("for good, ");
+    await wait(1_500);
+    one.go(0, true);
+    check("a save stores its own document", await until(() => files.all.get("/letter.txt")!.text.startsWith("for good, ")));
+    await wait(8_000);
+    check("and no other while AutoSave is off", files.all.get("/b/letter.txt")!.text === "another letter" && (await one.app()).front.name === "letter.txt" && one.said.length === 0, files.all.get("/b/letter.txt")!.text);
+    await done();
+  }
+
+  {
+    const { files, one, done } = await pair();
+    // RAST AI saves the letter, and its person a new document right after.
+    await one.request("engine.execute", { command: "file.save" });
+    one.drop(null);
+    one.type("a new one");
+    await wait(50);
+    one.go(1, true);
+    await until(() => files.all.get("/new.txt")?.text === "a new one");
+    await wait(4_000);
+    one.go(0);
+    one.type("and the letter, ");
+    check("a new document does not take the letter's place in the window", (await until(() => files.all.get("/letter.txt")!.text.startsWith("and the letter, "))) && files.all.get("/new.txt")!.text === "a new one", [...files.all.keys()]);
+    await done();
+  }
+
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, done } = await pair(engine);
+    files.put("/other.txt", "another document");
+    one.open("/other.txt");
+    await one.shows("another document");
+    await wait(1_000);
+    // One is left with changes, and the app takes its time to hand it over. Their keyboard is in the page.
+    one.savesIn(1_500);
+    one.type("left so, ");
+    await wait(50);
+    one.dialog(false);
+    one.go(0);
+    await wait(3_500);
+    check(`${name}: who is in the page is left alone in their first pauses`, (await one.app()).front.name === "letter.txt" && files.all.get("/other.txt")!.text === "another document");
+    let behind = false;
+    for (let i = 0; i < 200 && !behind; i += 1) {
+      behind = (await one.app()).front.name === "other.txt";
+      if (!behind) await wait(20);
+    }
+    check(`${name}: the other one comes forward for its save`, behind);
+    one.look(0, 0);
+    one.type("");
+    await wait(150);
+    check(`${name}: and gives way to who types again`, (await one.app()).front.name === "letter.txt");
+    one.type("on and on, ");
+    check(`${name}: both are saved as themselves`, (await until(() => files.all.get("/other.txt")!.text.startsWith("left so, ") && files.all.get("/letter.txt")!.text.startsWith("on and on, line 1"), 15_000)) && files.all.size === 2, [...files.all].map(([path, file]) => `${path}: ${file.text.slice(0, 20)}`));
+    await done();
+  }
+
   {
     const { files, one, done } = await pair();
     const leaves = (): boolean => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
@@ -258,6 +366,24 @@ async function run(): Promise<void> {
     check("then it is saved", await until(() => files.all.get("/letter.txt")!.text.startsWith("on a line where nothing moves, "), 30_000));
     await wait(1_500);
     check("and nobody is asked any more", leaves() && one.title === "letter.txt — WordCraft", one.title);
+    await done();
+  }
+
+  {
+    const { files, one, done } = await pair(false);
+    // The letter is behind another document, older than its file, and the app is slow: they see what there is until it comes.
+    files.put("/other.txt", "another document");
+    one.open("/other.txt");
+    await one.shows("another document");
+    await wait(1_000);
+    files.put("/letter.txt", "the newer letter");
+    one.opensIn(9_000);
+    one.open("/letter.txt");
+    await wait(7_500);
+    check("a document that comes late: its older copy is in front meanwhile", (await one.app()).front.text.startsWith("line 1") && one.title === "letter.txt — WordCraft", [(await one.app()).front.name, one.title]);
+    check("and the newer one takes its place", await one.shows("the newer letter", 15_000));
+    await wait(1_500);
+    check("which is closed then", (await one.app()).documents.length === 2 && (await one.app()).front.text === "the newer letter", (await one.app()).documents.map((doc) => doc.text.slice(0, 16)));
     await done();
   }
 
@@ -375,7 +501,7 @@ async function run(): Promise<void> {
     await one.request("engine.execute", { command: "file.new" });
     await wait(4_000);
     one.go(9, true);
-    await wait(500);
+    await one.answers(null);
     one.go(0);
     await wait(500);
     const files0 = files.all.size;

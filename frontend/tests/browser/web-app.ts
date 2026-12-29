@@ -34,7 +34,7 @@ export async function until(so: () => boolean, ms = 8_000): Promise<boolean> {
 const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponent(`<script>
   const engine = ${engine};
   const say = (message, bytes) => parent.postMessage({ rastWeb: 1, ...message }, "*", bytes || []);
-  let documents = [], front = null, next = 1, handed = [], slowly = 0, dialog = false;
+  let documents = [], front = null, next = 1, handed = [], slowly = 0, saving = 0, dialog = false;
   const lines = () => front.text.split("\\n");
   const told = () => say({ kind: "dirty", dirty: Boolean(front && front.dirty) });
   const list = () => documents.map((doc) => engine
@@ -43,19 +43,22 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
   const save = () => {
     const bytes = new TextEncoder().encode(front.text).buffer;
     front.name = front.name || "new.txt";
-    say({ kind: "save", name: front.name, bytes }, [bytes]);
+    const hand = { kind: "save", name: front.name, bytes };
+    if (saving) setTimeout(say, saving, hand, [bytes]);
+    else say(hand, [bytes]);
     front.dirty = false; // As they do: handed over is saved.
     told();
   };
+  const fresh = (name, text) => (documents.push(front = { id: next++, name, text, dirty: false, line: 0, off: 0, scroll: 0, scale: 1 }), told());
   const close = (doc) => {
     if (doc.dirty) throw new Error("the document has unsaved changes");
     documents = documents.filter((other) => other !== doc);
     if (front === doc) front = documents[0] || null;
   };
-  const open = (name, bytes) => {
+  const open = (name, bytes, asked) => {
     const text = new TextDecoder().decode(bytes);
-    // (PdfCraft opens the same one again.)
-    const same = engine && documents.find((doc) => doc.name === name && doc.text === text);
+    // WordCraft shows the one with the same contents when it is handed one, and opens another one by its command, as PdfCraft always does.
+    const same = engine && !asked && documents.find((doc) => doc.text === text);
     const fresh = same || { id: next++, name, text, dirty: false, line: 0, off: 0, scroll: 0, scale: 1 };
     if (!same) documents.push(fresh);
     // (PdfCraft shows a second one behind the first.)
@@ -68,8 +71,8 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
     const doc = documents.find((doc) => doc.id === params.id);
     switch (command) {
       case "file.save": return save();
-      case "file.new": documents.push(front = { id: next++, name: null, text: "", dirty: false, line: 0, off: 0, scroll: 0, scale: 1 }); return told();
-      case "file.open": return open(params.path, Uint8Array.from(atob(params.data), (c) => c.charCodeAt(0)));
+      case "file.new": return fresh(null, "");
+      case "file.open": return open(params.path, Uint8Array.from(atob(params.data), (c) => c.charCodeAt(0)), true);
       case "file.closeDocument": return close(doc);
       case "view.switchWindows": front = doc; return told();
       case "view.zoom": front.scale = params.value / 100; return;
@@ -111,6 +114,8 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
   };
   onmessage = ({ data }) => {
     if (data.slowly !== undefined) { slowly = data.slowly; return; }
+    if (data.saving !== undefined && data.go === undefined) { saving = data.saving; return; }
+    if (data.drop !== undefined) { say({ kind: "activity" }); return fresh(data.drop, data.text); }
     if (data.dialog !== undefined) { dialog = data.dialog; return; }
     if (data.go !== undefined) {
       // The person saves what they see (Ctrl+S), or not, and goes to another document.
@@ -136,12 +141,19 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
     if (data.kind === "open") {
       // WordCraft reads a handed document at its next drawing: when somebody does something in it.
       if (engine && front) handed.push(data);
-      else if (slowly) setTimeout(() => open(data.name, data.bytes), slowly);
-      else open(data.name, data.bytes);
+      else inTurn(() => open(data.name, data.bytes));
     } else if (data.kind === "request") {
-      if (slowly && data.params?.command === "file.open") setTimeout(answer, slowly, data);
+      if (data.params?.command === "file.open") inTurn(() => answer(data));
       else answer(data);
     }
+  };
+  // What it takes its time to open comes in turn.
+  let line = Promise.resolve(), opening = 0;
+  const inTurn = (run) => {
+    if (!slowly && !opening) return run();
+    opening += 1;
+    const ms = slowly;
+    line = line.then(() => new Promise((done) => setTimeout(() => { opening -= 1; run(); done(); }, ms)));
   };
   say({ kind: "hello", started: true, documents: true, commands: true });
   say({ kind: "ready" });
@@ -176,6 +188,20 @@ export class Files {
     this.all.set(path, { text, at: this.clock });
     setTimeout(() => this.buses.forEach((tell) => tell("file.changed", { op: "upload", paths: [path] })), 10);
     return this.clock;
+  }
+
+  /** The file or folder at `path`, as RAST lists it. */
+  entry(path: string): Record<string, unknown> | null {
+    const file = this.all.get(path);
+    if (!file && ![...this.all.keys()].some((one) => one.startsWith(path === "/" ? "/" : `${path}/`))) return null;
+    return { name: path.slice(path.lastIndexOf("/") + 1), path, kind: file ? "file" : "dir", size: file?.text.length ?? 0, modifiedAt: file?.at ?? 1, mime: file ? "text/plain" : "", readable: true, writable: true, trashed: false };
+  }
+
+  list(folder: string): Record<string, unknown> {
+    const start = folder === "/" ? "/" : `${folder}/`;
+    const names = [...this.all.keys()].filter((path) => path.startsWith(start)).map((path) => path.slice(start.length).split("/")[0]);
+    const items = [...new Set(names)].map((name) => this.entry(start + name));
+    return { items, total: items.length, page: 1, perPage: 500, path: folder, breadcrumbs: [], quota: {} };
   }
 
   async upload(folder: string, file: File, options: { name: string; overwrite?: boolean; was?: number; signal?: AbortSignal }): Promise<unknown> {
@@ -231,6 +257,7 @@ export class Screen {
             return () => handlers.get(kind)?.delete(handler);
           },
           onResync: () => () => undefined,
+          onStatus: () => () => undefined,
         },
         onDispose: mount.onDispose,
         onReopen: (callback: (params: unknown) => void) => (this.reopen = callback),
@@ -242,14 +269,18 @@ export class Screen {
         setTitle: (next: string) => (this.title = next),
         notify: (item: { title: string }) => tell(`notify: ${item.title}`),
         desktop: { apps: () => [] },
-        store: { get: () => ({ user: this.user }) },
+        store: { get: () => ({ user: this.user, permissions: null }), subscribe: () => () => undefined },
+        openApp: () => undefined,
         toast: { error: tell, warning: tell, success: tell, info: tell },
         api: {
           get: async (url: string, query: { path: string }) => {
-            const file = files.all.get(query?.path ?? "");
+            const path = query?.path ?? "/";
+            if (url === "/api/files/roots") return [{ name: "Home", path: "/", kind: "home" }];
+            if (url === "/api/files") return files.list(path);
             if (url !== "/api/files/stat") return { items: {} };
-            if (!file) throw new ApiError(404, "not_found", "gone");
-            return { path: query.path, modifiedAt: file.at };
+            const entry = files.entry(path);
+            if (!entry) throw new ApiError(404, "not_found", "gone");
+            return entry;
           },
           post: async () => ({}),
           downloadUrl: (file: string) => `test:${file}`,
@@ -289,6 +320,16 @@ export class Screen {
     this.send({ slowly: ms });
   }
 
+  /** What the app saves comes `ms` after it said that it is saved. */
+  savesIn(ms: number): void {
+    this.send({ saving: ms });
+  }
+
+  /** The person drops a file from their computer on the page (null: a new document). */
+  drop(name: string | null, text = ""): void {
+    this.send({ drop: name, text });
+  }
+
   /** One of the app's dialogs is open, or closed again. */
   dialog(open: boolean): void {
     this.root.querySelector("iframe")?.focus();
@@ -300,9 +341,9 @@ export class Screen {
     this.reopen({ path });
   }
 
-  /** Another screen opened `path` in this window. */
-  moved(path: string): void {
-    this.place({ path });
+  /** Another screen opened `path` in this window (and turned its AutoSave). */
+  moved(path: string, autosave = true): void {
+    this.place({ path, ...(autosave ? {} : { autosave }) });
   }
 
   async app(): Promise<{ documents: AppDocument[]; front: AppDocument }> {
@@ -336,6 +377,28 @@ export class Screen {
 
   get rooted(): HTMLElement {
     return this.root;
+  }
+
+  /** The file dialog over this window, once it is there. */
+  async asked(ms = 1_500): Promise<HTMLElement | null> {
+    const dialog = (): HTMLElement | null => document.querySelector<HTMLElement>(".file-dialog:not(.closing)");
+    await until(() => dialog()?.querySelector(".fx-item") !== null && dialog() !== null, ms);
+    return dialog();
+  }
+
+  /** The person says where it goes (null: they close the dialog). */
+  async answers(path: string | null): Promise<void> {
+    const dialog = await this.asked();
+    const press = (label: RegExp, within: ParentNode = dialog ?? document): void => [...within.querySelectorAll<HTMLButtonElement>("button")].filter((button) => label.test(button.textContent ?? "")).at(-1)?.click();
+    const name = dialog?.querySelector<HTMLInputElement>(".fx-pick-name");
+    if (!name) return;
+    if (path === null) return press(/^Cancel$/);
+    name.value = path;
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    press(/^Save$/);
+    await wait(400);
+    press(/^Replace$/, document);
+    await wait(400);
   }
 
   close(): void {

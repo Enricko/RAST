@@ -48,37 +48,34 @@ test("two of a name that come late are what they were handed as, in turn", () =>
   assert.ok(!docs.awaits("Report.pdf"));
 });
 
-test("two files of one name are not taken for each other", (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+test("each file has a name of its own in the app", () => {
   const docs = new WebDocuments();
-  const [a, again, b] = [doc("/a/Report.docx"), doc("/a/Report.docx"), doc("/b/Report.docx")];
-  docs.is(1, a);
-  // The person opens the first again, which the app only brings to the front, and then the other one.
-  docs.hand(again, listed("Report.docx"));
-  t.mock.timers.tick(1_000);
-  docs.hand(b, listed("Report.docx"));
-  docs.seen(listed("Report.docx", "Report.docx"));
-  assert.equal(docs.of(2, "Report.docx"), undefined);
-  t.mock.timers.tick(2_500);
-  docs.seen(listed("Report.docx", "Report.docx"));
-  assert.equal(docs.of(2), b);
-  assert.equal(docs.of(1), a);
-  assert.deepEqual(docs.all(), [a, b]);
+  assert.equal(docs.nameFor("Report.docx", "/a/Report.docx"), "Report.docx");
+  docs.hand(doc("/a/Report.docx"), []);
+  assert.equal(docs.nameFor("Report.docx", "/a/Report.docx"), "Report.docx");
+  // Another file of that name has its folder beside it.
+  assert.equal(docs.nameFor("Report.docx", "/b/Report.docx"), "Report (b).docx");
+  assert.equal(docs.nameFor("Report.docx", "/Report.docx"), "Report (Home).docx");
+  docs.hand({ ...doc("/b/Report.docx"), name: "Report (b).docx" }, []);
+  assert.equal(docs.nameFor("Report.docx", "/2/b/Report.docx"), "Report (b 2).docx");
+  // One without a file is counted, and what the window knows nothing of has a name, too.
+  assert.equal(docs.nameFor("Report.docx", null), "Report (2).docx");
+  docs.seen(listed("Notes.txt"));
+  assert.equal(docs.nameFor("Notes.txt", "/a/Notes.txt"), "Notes (a).txt");
+  assert.equal(docs.nameFor("Notes.txt", null), "Notes (2).txt");
 });
 
 test("one that the app did not open is forgotten after a while", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const docs = new WebDocuments();
-  const [locked, other] = [doc("/a/Report.pdf"), doc("/b/Report.pdf")];
+  const [locked, newer] = [doc("/Report.pdf", 1), doc("/Report.pdf", 2)];
   docs.hand(locked, []);
   t.mock.timers.tick(30_000);
   assert.ok(docs.awaits("Report.pdf"));
-  docs.hand(other, []);
-  docs.seen(listed("Report.pdf"));
-  assert.equal(docs.of(1), undefined);
+  docs.hand(newer, []);
   t.mock.timers.tick(31_000);
   docs.seen(listed("Report.pdf"));
-  assert.equal(docs.of(1), other);
+  assert.equal(docs.of(1), newer);
 });
 
 test("closed ones are forgotten, and their ids", () => {
@@ -109,43 +106,74 @@ test("when the app does not say which one it is, a known one of that name is not
   assert.equal(docs.of(5), other);
 });
 
-test("a save is the front document's, or that of the name", () => {
-  const saved = (list: AppDocument[] | null, name: string, ...known: Doc[]): [unknown, string | null | undefined, number] => {
+test("a save is the document's of that name", () => {
+  /** What `known` (ids from 1) and the app's `list` say of a save: `front` was in front when it came (`dropped`: the window knew only its name). */
+  const saved = (list: AppDocument[] | null, name: string, known: Doc[], { told, front, dropped }: { told?: unknown; front?: number; dropped?: string } = {}): [unknown, string | null | undefined, number] => {
     const docs = new WebDocuments();
     known.forEach((one, index) => docs.is(index + 1, one));
-    const { id, doc, among = [] } = docs.savedOne(list, name);
+    docs.seen(listed(...known.map((one) => one.name), ...(dropped ? [dropped] : [])).map((one) => ({ ...one, active: one.id === front })));
+    const then = docs.now();
+    // (Another answer of the app may have come before this one.)
+    docs.seen(list ?? []);
+    const { id, doc, among = [] } = docs.savedOne(list, name, told, then);
     return [id, doc?.file, among.length];
   };
   const [a, b, a2] = [doc("/a.txt"), doc("/b.txt"), doc("/2/a.txt")];
-  assert.deepEqual(saved(listed("a.txt", "b.txt"), "b.txt", a, b), [2, "/b.txt", 0]);
-  // They went to another one just then.
-  assert.deepEqual(saved(listed("a.txt", "b.txt"), "a.txt", a, b), [1, "/a.txt", 0]);
-  assert.deepEqual(saved(listed(null, "b.txt"), "A new letter.docx"), [undefined, undefined, 0]);
-  // Or closed it: another one of that name is not sure to be it.
-  assert.deepEqual(saved([], "a.txt", a), [1, "/a.txt", 0]);
-  assert.deepEqual(saved([{ id: 2, name: "b.txt", dirty: false, active: true }], "a.txt", a, b), [1, "/a.txt", 0]);
-  assert.deepEqual(saved([{ id: 3, name: "a.txt", dirty: false, active: true }], "a.txt", a, b, a2), [undefined, undefined, 2]);
-  // Of two of that name nobody can tell, whichever is in front.
-  assert.deepEqual(saved(listed("a.txt", "b.txt", "a.txt", "c.txt"), "a.txt", a, b, a2), [undefined, undefined, 2]);
-  assert.deepEqual(saved(listed("a.txt", "b.txt", "a.txt"), "a.txt", a, b, a2), [undefined, undefined, 2]);
-  // A new one, and one that is saved as another kind of file.
-  assert.deepEqual(saved(listed("a.txt", null), "A new letter.docx", a), [2, undefined, 0]);
-  assert.deepEqual(saved(listed("a.txt", "old.doc"), "old.docx", a, doc("/old.doc")), [2, "/old.doc", 0]);
+  assert.deepEqual(saved(listed("a.txt", "b.txt"), "b.txt", [a, b]), [2, "/b.txt", 0]);
+  // They went to another one just then, or closed it with its save.
+  assert.deepEqual(saved(listed("a.txt", "b.txt"), "a.txt", [a, b]), [1, "/a.txt", 0]);
+  assert.deepEqual(saved([{ id: 2, name: "b.txt", dirty: false, active: true }], "a.txt", [a, b]), [1, "/a.txt", 0]);
+  assert.deepEqual(saved([], "a.txt", [a], { front: 1 }), [1, "/a.txt", 0]);
+
+  // The app has two of that name (one was dropped on its page): the one in front, as long as nobody moved.
+  const two = listed("a.txt", "b.txt", "a.txt");
+  assert.deepEqual(saved(two, "a.txt", [a, b], { dropped: "a.txt", front: 3 }), [3, undefined, 0]);
+  assert.deepEqual(saved(two, "a.txt", [a, b, a2], { front: 3 }), [3, "/2/a.txt", 0]);
+  assert.deepEqual(saved(two, "a.txt", [a, b, a2], { front: 1 }), [undefined, undefined, 2]);
+  assert.deepEqual(saved(two, "a.txt", [a, b]), [undefined, undefined, 1]);
+  const other = [{ id: 3, name: "a.txt", dirty: false, active: true }];
+  assert.deepEqual(saved(other, "a.txt", [a, b, a2], { front: 1 }), [1, "/a.txt", 0]);
+  assert.deepEqual(saved(other, "a.txt", [a, b, a2], { front: 2 }), [undefined, undefined, 2]);
+
+  // Saved and closed in one go, and never a file of this window.
+  assert.deepEqual(saved([{ id: 1, name: "a.txt", dirty: false, active: true }], "a.txt", [a], { dropped: "a.txt", front: 2 }), [2, undefined, 0]);
+  assert.deepEqual(saved([{ id: 1, name: "a.txt", dirty: false, active: true }], "a.txt", [a], { dropped: "a.txt", front: 1 }), [1, "/a.txt", 0]);
+
+  // A new one has no name yet: it is not the one that was closed before.
+  assert.deepEqual(saved(listed("a.txt", null), "A new letter.docx", [a]), [2, undefined, 0]);
+  assert.deepEqual(saved(listed(null, "b.txt"), "A new letter.docx", []), [undefined, undefined, 0]);
+  assert.deepEqual(saved([{ id: 5, name: null, dirty: false, active: true }], "a.txt", [a], { front: 1 }), [1, "/a.txt", 0]);
+  assert.deepEqual(saved([{ id: 5, name: null, dirty: false, active: true }], "a.txt", [a]), [undefined, undefined, 1]);
+  // One that is saved as another kind of file.
+  assert.deepEqual(saved(listed("a.txt", "old.doc"), "old.docx", [a, doc("/old.doc")]), [2, "/old.doc", 0]);
+
   // One that was asked to save itself, whatever is in front by then.
-  const asked = (list: AppDocument[] | null, name: string, told: unknown, ...known: Doc[]): [unknown, string | null | undefined, number] => {
-    const docs = new WebDocuments();
-    known.forEach((one, index) => docs.is(index + 1, one));
-    const { id, doc, among = [] } = docs.savedOne(list, name, told);
-    return [id, doc?.file, among.length];
-  };
-  assert.deepEqual(asked(listed("a.txt", "b.txt"), "a.txt", 1, a, b), [1, "/a.txt", 0]);
-  assert.deepEqual(asked(listed("old.doc", "b.txt"), "old.docx", 1, doc("/old.doc"), b), [1, "/old.doc", 0]);
-  assert.deepEqual(asked(null, "a.txt", 1, a, b), [1, "/a.txt", 0]);
-  // (Unless one of the same name is there: it may have been that one's turn.)
-  assert.deepEqual(asked(listed("a.txt", "a.txt"), "a.txt", 1, a, a2), [undefined, undefined, 2]);
-  // An app that does not say.
-  assert.deepEqual(saved(null, "a.txt", a, b), [undefined, "/a.txt", 0]);
-  assert.deepEqual(saved(null, "a.txt", a, b, a2), [undefined, undefined, 0]);
+  assert.deepEqual(saved(listed("a.txt", "b.txt"), "a.txt", [a, b], { told: 1 }), [1, "/a.txt", 0]);
+  assert.deepEqual(saved(listed("a.txt", "a.txt"), "a.txt", [a, a2], { told: 1, front: 2 }), [1, "/a.txt", 0]);
+  assert.deepEqual(saved(listed("old.doc", "b.txt"), "old.docx", [doc("/old.doc"), b], { told: 1 }), [1, "/old.doc", 0]);
+  assert.deepEqual(saved(null, "a.txt", [a, b], { told: 1 }), [1, "/a.txt", 0]);
+});
+
+test("what the window itself brought forward or closed counts at once", () => {
+  const docs = new WebDocuments();
+  const [mine, theirs] = [doc("/a (2).txt"), doc("/a.txt")].map((one) => ({ ...one, name: "a.txt" })) as [Doc, Doc];
+  docs.is(1, mine);
+  docs.seen(listed("a.txt"));
+  docs.is(2, theirs);
+  docs.moved(2, "a.txt");
+  // Their person saves and closes it before the app was asked again.
+  assert.equal(docs.savedOne(listed("a.txt"), "a.txt").doc, theirs);
+  docs.moved(1);
+  assert.equal(docs.savedOne([1, 2].map((id) => ({ id, name: "a.txt", dirty: false, active: id === 1 })), "a.txt").doc, mine);
+  docs.moved(1, null, false);
+  assert.equal(docs.savedOne([1, 2].map((id) => ({ id, name: "a.txt", dirty: false, active: id === 2 })), "a.txt").among?.length, 2);
+});
+
+test("without a list a save is known by its name", () => {
+  const docs = new WebDocuments();
+  for (const file of ["/a.txt", "/b.txt"]) docs.is(undefined, doc(file));
+  assert.equal(docs.savedOne(null, "a.txt").doc?.file, "/a.txt");
+  assert.deepEqual(docs.savedOne(null, "c.txt"), {});
 });
 
 test("the sum tells files apart", () => {

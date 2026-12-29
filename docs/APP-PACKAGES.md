@@ -84,6 +84,11 @@ an `app` section; the `runtime` section is optional:
   The window opens `{ path }` in the app, stores its saves (Save writes the
   open file; Save As and exports ask for a folder), and answers other apps'
   requests (`ctx.desktop.request`) through the app's page command API.
+  A save says a name only, so each document gets a name of its own: while
+  the app has another file called `Report.docx`, the one from `/Drafts` is
+  handed over as `Report (Drafts).docx`. The app says by its list, asked
+  right after a save, which document it was; what stays unclear asks the
+  person where it goes.
   Autosave: a document with a file (opened from the person's files, or
   saved once) saves itself 2 s after the person (or RAST AI) paused, and
   every 30 s while they keep typing. The window finds the document in front
@@ -105,7 +110,9 @@ an `app` section; the `runtime` section is optional:
   others are on the desktop AutoSave comes 1 s after a pause and every 4 s
   while somebody types. Such an app's window shows an AutoSave switch
   in its title bar (`WindowHandle.setTitleTools`); the window saves the
-  person's choice with its state (`{path, autosave: false}`). In
+  person's choice with its state (`{path, autosave: false}`). A document
+  left behind with changes comes forward for its save, after 5 s of rest
+  while the keyboard is in the app. In
   WordCraft, whose own AutoSave switch a browser locks, the page's bridge
   finds that switch in the app's `screenshot()` and lays the window's
   switch over it (`autosave` / `autosave-set` / `autosave-placed`
