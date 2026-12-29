@@ -61,6 +61,10 @@ struct Server {
     waited_disk: u64,
     /// What a disk does in a second.
     disk: u64,
+    /// The milliseconds it had something to do.
+    disk_worked: f64,
+    /// This one waits for the disk to say how warm it is.
+    asks_the_sensor: Option<&'static str>,
     busy_us: u64,
     next: u32,
     /// Every limit and signal, in order.
@@ -93,6 +97,8 @@ impl Server {
             wait_disk: 0.0,
             waited_disk: 0,
             disk: 100 * MIB,
+            disk_worked: 0.0,
+            asks_the_sensor: None,
             busy_us: 0,
             next: 100,
             log: Vec::new(),
@@ -268,15 +274,21 @@ impl Server {
         };
         let all: u64 = self.units.iter().map(copies).sum();
         let full = all as f64 / self.disk as f64;
-        let waits = if full >= 0.9 { 60.0 } else { 0.0 };
+        self.disk_worked += full.min(1.0) * step * 1000.0;
+        let mut waits = if full >= 0.9 { 60.0 } else { 0.0 };
         for unit in &mut self.units {
             let did = copies(unit) as f64 * step;
             unit.disk.read += did as u64;
             unit.disk.reads = unit.disk.read / 65536;
-            if did > 0.0 {
+            let asks = self.asks_the_sensor == Some(unit.path.as_str());
+            let waits = if asks { 100.0 } else { waits };
+            if did > 0.0 || asks {
                 unit.disk_waits += (waits - unit.disk_waits) * (step / 10.0).min(1.0);
                 unit.disk_waited += (waits / 100.0 * step * 1e6) as u64;
             }
+        }
+        if self.asks_the_sensor.is_some() {
+            waits = f64::max(waits, 75.0);
         }
         self.wait_disk += (waits - self.wait_disk) * (step / 10.0).min(1.0);
         self.waited_disk += (waits / 100.0 * step * 1e6) as u64;
@@ -369,6 +381,10 @@ impl World for Server {
     fn traffic(&mut self, path: &str) -> Option<BTreeMap<Device, Traffic>> {
         let traffic = self.unit(path).disk;
         Some([(DISK, traffic)].into())
+    }
+
+    fn busy_disks(&mut self) -> BTreeMap<Device, u64> {
+        [(DISK, self.disk_worked as u64)].into()
     }
 
     fn tasks(&mut self, path: &str) -> Option<u64> {
@@ -855,6 +871,32 @@ fn a_copy_nobody_waits_for_runs_at_full_speed() {
     play.server.program(TERMINAL, "cp").copies = 400 * MIB;
     play.run(60.0);
     assert!(play.server.log.is_empty() && play.engine.events.is_empty());
+}
+
+#[test]
+fn waiting_for_a_sensor_of_the_disk_is_nobodys_fault() {
+    // An SSD that takes a minute to say how warm it is: who asks waits for
+    // the disk, as the kernel counts, although that has little to do.
+    let mut play = Play::new(Server::new());
+    play.server.program(SHOP, "shop").copies = MIB;
+    play.server.asks_the_sensor = Some(SHOP);
+    play.server.start(TERMINAL, 2, "make", 4 * MIB);
+    play.server.program(TERMINAL, "make").copies = 60 * MIB;
+    play.run(300.0);
+    assert!(play.server.log.is_empty() && play.engine.events.is_empty());
+
+    // A copy the database waits for is slowed all the same, and goes on when
+    // the database is fine.
+    play.server.program(TERMINAL, "make").copies = 0;
+    play.server.program(DATABASE, "database").copies = MIB;
+    play.server.start(TERMINAL, 2, "cp", 4 * MIB);
+    play.server.program(TERMINAL, "cp").copies = 400 * MIB;
+    play.server.program(TERMINAL, "cp").process.waiting = true;
+    play.run(40.0);
+    assert_eq!(play.engine.shown()[0].culprit.as_ref().unwrap().name, "cp");
+    play.server.program(TERMINAL, "cp").copies = 0;
+    play.run(60.0);
+    assert_eq!(play.whats(), [What::Began, What::Eased]);
 }
 
 #[test]

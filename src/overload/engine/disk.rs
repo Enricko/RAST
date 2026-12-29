@@ -25,6 +25,10 @@ const FIRST_LOOK: f64 = 2.0;
 /// fine.
 const SUFFERS: f64 = 10.0;
 const FINE: f64 = 4.0;
+/// Who waits for a disk waits while it has something to do. Waiting this much
+/// longer, in percent of the time, is for something else: some SSDs take a
+/// minute to say how warm they are, and the kernel counts that too.
+const WITHOUT_IT: f64 = 15.0;
 /// The one does this share of the traffic, in percent.
 const MOST: u64 = 60;
 /// It gets this share of what it did at first, and this one when another
@@ -46,6 +50,10 @@ pub(super) struct Watch {
     /// When the waiting was last read, and all there was until then.
     waited: Option<(f64, u64)>,
     look: Option<(f64, HashMap<u64, Seen>)>,
+    /// How long each disk had something to do until that look, and which
+    /// share of the time between the last two, in percent.
+    worked: BTreeMap<Device, u64>,
+    busy: BTreeMap<Device, f64>,
     /// All the waiting until that look.
     waited_then: u64,
     /// Programs that were slowed for nothing, and until when they are left
@@ -127,14 +135,22 @@ fn times(traffic: &Traffic) -> u64 {
 }
 
 /// How long the longest waiting of the others waited that use one of these
-/// disks too. The server's own housekeeping has time.
-fn others_waited(did: &HashMap<u64, Did>, but: u64, disks: &[(Device, Traffic)]) -> f64 {
+/// disks too, while it was as busy as they say. The server's own housekeeping
+/// has time.
+fn others_waited(
+    did: &HashMap<u64, Did>,
+    but: u64,
+    disks: &[(Device, Traffic)],
+    busy: &BTreeMap<Device, f64>,
+) -> f64 {
     did.iter()
         .filter(|(id, other)| **id != but && !exempt::housekeeping(&other.path))
         .filter(|(_, other)| {
-            disks
-                .iter()
-                .any(|(disk, _)| other.traffic.get(disk).is_some_and(|t| times(t) > 0))
+            disks.iter().any(|(disk, _)| {
+                let busy = busy.get(disk).copied().unwrap_or(100.0);
+                other.waited <= busy + WITHOUT_IT
+                    && other.traffic.get(disk).is_some_and(|t| times(t) > 0)
+            })
         })
         .map(|(_, other)| other.waited)
         .fold(0.0, f64::max)
@@ -211,6 +227,15 @@ impl Engine {
         }
         let (then, before) = self.disk.look.take().unwrap_or_default();
         let seconds = (self.now - then).max(0.001);
+        let worked = w.busy_disks();
+        self.disk.busy = worked
+            .iter()
+            .filter_map(|(disk, now)| {
+                let then = self.disk.worked.get(disk)?;
+                Some((*disk, now.saturating_sub(*then) as f64 / seconds / 10.0))
+            })
+            .collect();
+        self.disk.worked = worked;
         let a_second = |now: u64, then: u64| (now.saturating_sub(then) as f64 / seconds) as u64;
         let mut did = HashMap::new();
         for (id, seen) in &look {
@@ -286,7 +311,7 @@ impl Engine {
         let Some(Busiest { id, measured, .. }) = most else {
             return;
         };
-        let others = others_waited(did, id, &measured);
+        let others = others_waited(did, id, &measured, &self.disk.busy);
         if others < SUFFERS {
             return;
         }
@@ -317,7 +342,7 @@ impl Engine {
     fn adjust(&mut self, w: &mut dyn World, at: usize, did: &HashMap<u64, Did>) {
         let h = &self.held[at];
         let (id, share) = (h.cgroup, h.disk.share);
-        let others = others_waited(did, id, &h.disk.measured);
+        let others = others_waited(did, id, &h.disk.measured, &self.disk.busy);
         let used = did.get(&id).map_or(0, |did| {
             h.disk
                 .measured
