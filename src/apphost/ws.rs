@@ -792,10 +792,10 @@ async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
         Who::Account(user) => user,
         // (Closed and allowed again is another time.)
         Who::Guest { since, .. } => {
-            let now = super::guests::allowed_since(&ctx.state, &ctx.app).await;
-            return match now == Some(*since) {
-                true => replaced(ctx),
-                false => Some(ACCESS_LOST),
+            return match super::guests::allowed_since(&ctx.state, &ctx.app).await {
+                Ok(now) if now != Some(*since) => Some(ACCESS_LOST),
+                // A database error ends nothing.
+                _ => replaced(ctx),
             };
         }
     };
@@ -1790,10 +1790,10 @@ mod tests {
         let rig = Rig::start().await;
         let_guests_in(&rig, true).await;
         let since = || super::super::guests::allowed_since(&rig.state, &rig.app);
-        let first = since().await.unwrap();
+        let first = since().await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
         let_guests_in(&rig, true).await;
-        assert_eq!(since().await, Some(first), "said twice");
+        assert_eq!(since().await.unwrap(), Some(first), "said twice");
         let mut socket = known_guest(&rig).await;
         // Closed and allowed again before anybody looked.
         db::set_setting(&rig.state.db, "apps.guests.agent", &(first + 1).to_string())
@@ -1804,7 +1804,22 @@ mod tests {
             .publish(super::super::guests::EVENT, json!({}));
         assert_eq!(close_code(&mut socket).await, 4403);
         super::super::guests::forget(&rig.state.db, "agent").await;
-        assert_eq!(since().await, None, "removed with its app");
+        assert_eq!(since().await.unwrap(), None, "removed with its app");
+
+        // A database that does not answer sends nobody away, and lets nobody in.
+        let_guests_in(&rig, true).await;
+        let mut inside = known_guest(&rig).await;
+        rig.state.db.close().await;
+        rig.state
+            .events
+            .publish(super::super::guests::EVENT, json!({}));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        inside.send(Msg::Text("still".into())).await.unwrap();
+        assert_eq!(next_text(&mut inside).await, "still");
+        let new = rig
+            .connect("/guest/agent/live", None, Some("https://rast.test"))
+            .await;
+        assert_eq!(status_of(new).0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

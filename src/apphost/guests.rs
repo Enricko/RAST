@@ -60,13 +60,24 @@ fn key(app_id: &str) -> String {
 /// allowed it then, and the app is installed and has one. `None`: closed.
 /// The app hears the time, so that an invitation from before it was closed
 /// stays dead when it is allowed again.
-pub async fn allowed_since(state: &AppState, app: &App) -> Option<i64> {
-    app.spec.guests.as_ref()?;
-    if !access::app_installed(&state.db, &app.app_id).await {
-        return None;
+///
+/// An error is no answer: nobody new comes in then, and who is inside stays.
+pub async fn allowed_since(state: &AppState, app: &App) -> Result<Option<i64>, sqlx::Error> {
+    if app.spec.guests.is_none() {
+        return Ok(None);
     }
-    let since = db::get_setting(&state.db, &key(&app.app_id)).await?;
-    since.parse().ok().filter(|since| *since > 0)
+    let installed = access::app_installed(&state.db, &app.app_id).await;
+    let since: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(key(&app.app_id))
+        .fetch_optional(&state.db)
+        .await?;
+    // (That one takes an error for "no": asked again once the database answers.)
+    if !installed && !access::app_installed(&state.db, &app.app_id).await {
+        return Ok(None);
+    }
+    Ok(since
+        .and_then(|since| since.parse().ok())
+        .filter(|since| *since > 0))
 }
 
 /// The app was removed: installed again, its page starts closed.
@@ -110,7 +121,8 @@ fn too_often(ip: IpAddr) -> Option<Response> {
 
 async fn open_app(state: &AppState, app_id: &str) -> Option<Arc<App>> {
     let app = state.apps.get(app_id)?;
-    allowed_since(state, &app).await.map(|_| app)
+    let since = allowed_since(state, &app).await.ok().flatten();
+    since.map(|_| app)
 }
 
 /// Headers of everything a visitor gets.
@@ -234,8 +246,9 @@ pub async fn live(
         return missing();
     };
     match allowed_since(&state, &app).await {
-        Some(since) => ws::open_guest(&state, &app, ip, since, request).await,
-        None => missing(),
+        Ok(Some(since)) => ws::open_guest(&state, &app, ip, since, request).await,
+        Ok(None) => missing(),
+        Err(_) => AppError::unavailable("try again in a moment").into_response(),
     }
 }
 
@@ -254,14 +267,14 @@ async fn the_app(state: &AppState, user: &AuthUser, app_id: &str) -> AppResult<A
     Ok(app)
 }
 
-async fn view(state: &AppState, app: &App) -> Value {
-    let since = allowed_since(state, app).await;
-    json!({
+async fn view(state: &AppState, app: &App) -> AppResult<Value> {
+    let since = allowed_since(state, app).await?;
+    Ok(json!({
         "allowed": since.is_some(),
         "since": since,
         "path": format!("/guest/{}", app.app_id),
         "origin": state.config.public_url.as_deref().map(|url| url.trim_end_matches('/')),
-    })
+    }))
 }
 
 /// GET /api/appguests/{app}: whether people without an account may open the
@@ -272,7 +285,7 @@ pub async fn get(
     Path(app_id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let app = the_app(&state, &user, &app_id).await?;
-    Ok(Json(view(&state, &app).await))
+    Ok(Json(view(&state, &app).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,7 +304,7 @@ pub async fn put(
     Json(change): Json<Change>,
 ) -> AppResult<Json<Value>> {
     let app = the_app(&state, &admin.0, &app_id).await?;
-    let value = match (change.allowed, allowed_since(&state, &app).await) {
+    let value = match (change.allowed, allowed_since(&state, &app).await?) {
         (false, _) => 0,
         // Said twice, it changes nothing for those who were invited since.
         (true, Some(since)) => since,
@@ -314,5 +327,5 @@ pub async fn put(
     )
     .await;
     state.events.publish(EVENT, json!({ "app": app.app_id }));
-    Ok(Json(view(&state, &app).await))
+    Ok(Json(view(&state, &app).await?))
 }
