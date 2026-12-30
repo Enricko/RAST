@@ -76,6 +76,17 @@ async function run(): Promise<void> {
   const words = (): string => (view.capture()?.fields ?? []).map(({ field, value }) => `${field}=${value}`).join(" ");
   check("and told when the person chose another", words().includes('=view="tiles"'), words());
 
+  // An app that draws its part anew, and names the button after what it does.
+  const fold = at(late, ".fold");
+  const drawn = fold.cloneNode(true) as HTMLElement;
+  fold.replaceWith(drawn);
+  check("a part drawn anew is still followed", words().includes("#open|Folder a|0=1"), words());
+  drawn.title = "Hide Folder b";
+  const hide = settingName(drawn, late.root);
+  drawn.title = "Show Folder b";
+  check("a button that says what it does next keeps its name", hide === settingName(drawn, late.root) && hide === "#open|Folder b|0", String(hide));
+  drawn.title = "Folder a";
+
   // Once its app saves something, the form's boxes are the app's; what is folded stays.
   countChanges(window);
   const before = changesSent();

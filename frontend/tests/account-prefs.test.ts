@@ -93,3 +93,65 @@ test("what counts as a change", () => {
   assert.equal(isChange("PUT", "/api/desktop/session"), false);
   assert.equal(isChange("POST", "https://x.example/api/prefs"), false);
 });
+
+test("what belongs to another account of this browser stays its own", async () => {
+  const kept = copy({ "rast.files.quickAccess.7": '["/mine"]', "rast.files.quickAccess.70": '["/theirs"]', "rast.desktop.files.3": "{}", "rast.prefs.account": "3" });
+  const { api, sent } = server({});
+  const prefs = new AccountPrefs(() => kept);
+  await prefs.start(api, 7);
+  await prefs.send();
+  assert.deepEqual(sent.map((body) => Object.keys(body.set)), [["rast.files.quickAccess.7"]]);
+  assert.equal(kept.getItem("rast.files.quickAccess.70"), '["/theirs"]');
+  assert.equal(kept.getItem("rast.desktop.files.3"), "{}");
+});
+
+test("a choice removed on another device stays removed", async () => {
+  const kept = copy({ "rast.desktop.keybindings.v1": "{}", "rast.prefs.account": "7" });
+  const { api, sent } = server({});
+  const prefs = new AccountPrefs(() => kept);
+  await prefs.start(api, 7);
+  await prefs.send();
+  assert.equal(prefs.getItem("rast.desktop.keybindings.v1"), null);
+  assert.equal(kept.getItem("rast.desktop.keybindings.v1"), null);
+  assert.deepEqual(sent, []);
+});
+
+test("what is chosen without a connection is sent later, also by the next start", async () => {
+  const kept = copy({ "rast.prefs.account": "7" });
+  const { api, items } = server({ "rast.files.view": "details" });
+  let down = true;
+  const shaky = { get: (api as unknown as { get(): unknown }).get, request: (...given: unknown[]) => (down ? Promise.reject(Object.assign(new Error("away"), { status: 503 })) : (api as unknown as { request(...all: unknown[]): unknown }).request(...given)) } as never;
+  const first = new AccountPrefs(() => kept);
+  await first.start(shaky, 7);
+  first.setItem("rast.files.view", "large");
+  await first.send();
+  assert.equal(items["rast.files.view"], "details");
+  first.stop();
+  await new Promise((done) => setTimeout(done, 0));
+  down = false;
+  const next = new AccountPrefs(() => kept);
+  await next.start(shaky, 7);
+  await next.send();
+  assert.equal(next.getItem("rast.files.view"), "large");
+  assert.equal(items["rast.files.view"], "large");
+  assert.equal(kept.getItem("rast.prefs.unsent"), null);
+});
+
+test("one that the server refuses takes no other with it", async () => {
+  const items: Record<string, string> = {};
+  const api = {
+    get: () => Promise.resolve({ items: { ...items } }),
+    request: (_method: string, _path: string, body: { set: Record<string, string> }) => {
+      if (Object.values(body.set).some((value) => value.length > 10)) return Promise.reject(Object.assign(new Error("too large"), { status: 400 }));
+      Object.assign(items, body.set);
+      return Promise.resolve({});
+    },
+  } as never;
+  const prefs = new AccountPrefs(() => copy());
+  await prefs.start(api, 7);
+  prefs.setItem("rast.desktop.files.7", "x".repeat(20));
+  prefs.setItem("rast.notifications.dnd.v1", "1");
+  await prefs.send();
+  assert.deepEqual(items, { "rast.notifications.dnd.v1": "1" });
+  assert.equal(prefs.getItem("rast.desktop.files.7"), "x".repeat(20));
+});

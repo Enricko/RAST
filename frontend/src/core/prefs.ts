@@ -18,8 +18,6 @@ const NAMES = [
   "rast.files.pane",
   "rast.files.checkboxes",
   "rast.files.sort",
-  "rast.files.quickAccess.",
-  "rast.desktop.files.",
   "rast.desktop.keybindings.",
   "rast.notepad.prefs",
   "rast.terminal.prefs",
@@ -27,12 +25,18 @@ const NAMES = [
   "rast.launcher.layout",
   "rast.recentApps",
   "rast.notifications.dnd.",
-  "rast.autosave.",
 ];
+/** The same for names that say whose they are: the account's number comes next. */
+const OWN_NAMES = ["rast.files.quickAccess.", "rast.desktop.files.", "rast.autosave."];
 /** Whose the copy in this browser is. */
 const OWNER = "rast.prefs.account";
+/** The names of those that are not at the server yet, for the next start. */
+const UNSENT = "rast.prefs.unsent";
 const PATH = "/api/prefs";
 const SEND_MS = 250;
+/** Until it is tried again, twice as long each time. */
+const AGAIN_MS = 4000;
+const AGAIN_MOST_MS = 120_000;
 
 /** Lists that two browsers may have added to before the account kept them: together they are the account's. */
 const JOINED = "rast.files.quickAccess.";
@@ -46,7 +50,11 @@ interface Copy {
   readonly length: number;
 }
 
-const belongs = (name: string): boolean => NAMES.some((start) => name.startsWith(start));
+/** Whether `name` is a choice of `account`: another one that uses this browser keeps its own. */
+function belongs(name: string, account: number): boolean {
+  if (NAMES.some((start) => name.startsWith(start))) return true;
+  return OWN_NAMES.some((start) => name === `${start}${account}` || name.startsWith(`${start}${account}.`));
+}
 
 function browserCopy(): Copy | null {
   try {
@@ -76,6 +84,7 @@ export class AccountPrefs {
   private account = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private starts = 0;
+  private wait = 0;
 
   constructor(private readonly copy: () => Copy | null = browserCopy) {}
 
@@ -108,11 +117,18 @@ export class AccountPrefs {
     this.account = account;
     this.items = null;
     this.fresh.clear();
+    this.wait = 0;
     const copy = this.copy();
     try {
       // Somebody else's choices are not this account's.
       const owner = copy?.getItem(OWNER) ?? null;
-      if (copy && owner !== null && owner !== String(account)) for (const name of this.names(copy)) copy.removeItem(name);
+      if (copy && owner !== null && owner !== String(account)) {
+        for (const name of this.names(copy)) if (!OWN_NAMES.some((start) => name.startsWith(start))) copy.removeItem(name);
+        copy.removeItem(UNSENT);
+      }
+      // Chosen here without a connection, the last time.
+      const unsent = owner === String(account) ? (JSON.parse(copy?.getItem(UNSENT) ?? "[]") as unknown) : [];
+      if (Array.isArray(unsent)) for (const name of unsent) if (typeof name === "string" && belongs(name, account)) this.fresh.set(name, this.kept(name));
     } catch {
       /* A browser that keeps nothing. */
     }
@@ -141,9 +157,9 @@ export class AccountPrefs {
       for (const [name, value] of before) {
         if (value === null) continue;
         const theirs = items.get(name);
-        // The first browsers bring what they have.
-        if (theirs === undefined) this.setItem(name, value);
-        else if (first && name.startsWith(JOINED)) this.setItem(name, joined(theirs, value) ?? theirs);
+        // Browsers bring what they have the first time. Later, what the server lacks was removed elsewhere.
+        if (first && theirs === undefined) this.setItem(name, value);
+        else if (first && theirs !== undefined && name.startsWith(JOINED)) this.setItem(name, joined(theirs, value) ?? theirs);
       }
       this.keep(OWNER, String(account));
     }
@@ -153,6 +169,7 @@ export class AccountPrefs {
       if (!this.fresh.has(name)) this.keep(name, now);
       if (before.get(name) !== now) this.tell(name);
     }
+    if (this.fresh.size) void this.send();
   }
 
   stop(): void {
@@ -181,15 +198,29 @@ export class AccountPrefs {
     this.timer = undefined;
     const { api } = this;
     if (!api || !this.items || this.fresh.size === 0) return;
-    const sent = new Map(this.fresh);
+    await this.post(api, new Map(this.fresh), leaving);
+    this.keepUnsent();
+    if (!this.fresh.size) this.wait = 0;
+    else if (this.api === api && this.timer === undefined) {
+      this.wait = Math.min(AGAIN_MOST_MS, this.wait ? this.wait * 2 : AGAIN_MS);
+      this.timer = setTimeout(() => void this.send(), this.wait);
+    }
+  }
+
+  private async post(api: ApiClient, sent: Map<string, string | null>, leaving: boolean): Promise<void> {
     const set = Object.fromEntries([...sent].filter((entry): entry is [string, string] => entry[1] !== null));
     const remove = [...sent].filter(([, value]) => value === null).map(([name]) => name);
     try {
       await api.request("POST", PATH, { set, remove }, { keepalive: leaving, headers: { "X-RAST-Desktop": PAGE_ID } });
     } catch (error) {
-      // Offline for a moment: they go with the next one. What the server does not take stays here.
+      // Offline for a moment, or signed out: they are sent again.
       const status = (error as { status?: number }).status ?? 0;
-      if (status < 400 || status >= 500) return;
+      if (status !== 400 && status !== 413) return;
+      // One of them is not taken: that one stays in this browser, the others go.
+      if (sent.size > 1) {
+        for (const [name, value] of sent) if (!leaving) await this.post(api, new Map([[name, value]]), leaving);
+        return;
+      }
     }
     for (const [name, value] of sent) {
       if (this.fresh.get(name) !== value) continue;
@@ -202,6 +233,13 @@ export class AccountPrefs {
   private change(name: string, value: string | null): void {
     this.keep(name, value);
     this.fresh.set(name, value);
+    this.keepUnsent();
+    if (this.wait) {
+      // (Something new is worth a try at once.)
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.wait = 0;
+    }
     if (this.timer === undefined) this.timer = setTimeout(() => void this.send(), SEND_MS);
   }
 
@@ -219,9 +257,13 @@ export class AccountPrefs {
     const names: string[] = [];
     for (let at = 0; at < copy.length; at += 1) {
       const name = copy.key(at);
-      if (name && belongs(name)) names.push(name);
+      if (name && belongs(name, this.account)) names.push(name);
     }
     return names;
+  }
+
+  private keepUnsent(): void {
+    this.keep(UNSENT, this.fresh.size ? JSON.stringify([...this.fresh.keys()]) : null);
   }
 
   private kept(name: string): string | null {

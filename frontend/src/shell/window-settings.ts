@@ -59,6 +59,11 @@ function labelOf(el: Element): string {
   return plain(el.getAttribute("title") || el.textContent).slice(0, MAX_LABEL);
 }
 
+/** What a button does with the part it opens changes with it ("Show web", "Hide web"): not a part of its name. */
+const DOES = /^(show|hide|open|close|expand|collapse|fold|unfold)\s+(?=\S)/i;
+
+const nameOf = (el: Element, kind: Kind): string => (kind === "open" ? labelOf(el).replace(DOES, "") : labelOf(el));
+
 /** The choices of a group, by what they are called. */
 const choicesOf = (group: Element, kind: "pick" | "tab"): Element[] => Array.from(group.querySelectorAll(kind === "pick" ? '[role="radio"]' : '[role="tab"]'));
 const chosenIn = (group: Element, kind: "pick" | "tab"): Element | undefined =>
@@ -82,13 +87,13 @@ export const isFormSetting = (name: string): boolean => SAVED.test(name);
 export function settingName(el: Element, root: Element): string | null {
   const kind = kindOf(el);
   if (!kind) return null;
-  const label = labelOf(el);
+  const label = nameOf(el, kind);
   // Radio buttons of one name are told apart by what each stands for.
   const value = el instanceof HTMLInputElement && kind === "one" ? `=${el.value.slice(0, 80)}` : "";
   let index = 0;
   for (const other of root.querySelectorAll(FIND[kind])) {
     if (other === el) return `${SETTING}${kind}|${label}${value}|${index}`;
-    if (kindOf(other) === kind && labelOf(other) === label && (!value || (other as HTMLInputElement).value === (el as HTMLInputElement).value)) index += 1;
+    if (kindOf(other) === kind && nameOf(other, kind) === label && (!value || (other as HTMLInputElement).value === (el as HTMLInputElement).value)) index += 1;
   }
   return null;
 }

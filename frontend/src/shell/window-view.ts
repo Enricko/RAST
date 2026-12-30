@@ -73,8 +73,8 @@ const EMPTIED_MS = 10_000;
 const GLIDE_MS = 300;
 /** What somebody sets is looked at once its app has dealt with it. */
 const SET_MS = 60;
-/** An app saves what was set within this time: from then on its own word counts. */
-const SAVES_WITHIN_MS = 10_000;
+/** An app saves what was set within this time: from then on its own word counts. (What is sent later is likely somebody else's.) */
+const SAVES_WITHIN_MS = 1500;
 
 const TEXT_TYPES = new Set(["text", "search", "email", "url", "tel", "number"]);
 /** Classes that tell state, not what an element is (ignored in names). */
@@ -249,9 +249,11 @@ export class ViewTracker {
   private readonly scrolled = new Set<Element>();
   private readonly edited = new Set<TextField>();
   /** What was set here or by another page: boxes, lists, parts that fold. */
-  private readonly settings = new Set<Element>();
-  /** When a person last set something here. */
+  private readonly settings = new Map<string, Element>();
+  /** When a person last set something, or pressed a button, here. */
   private setAt = 0;
+  /** What a control was set to before the key that is held down. */
+  private beforeKey: { el: Element; value: string | null } | null = null;
   private readonly typedAt = new WeakMap<Element, number>();
   /** Saved positions shown here, kept while the area stays where it was put. */
   private readonly kept = new Map<string, { el: Element; x: number; y: number; saved: ScrollPosition }>();
@@ -352,10 +354,20 @@ export class ViewTracker {
     listen("change", (event) => event.isTrusted && this.sets(event.target));
     this.cleanup.push(onChangeSent(() => this.wasSaved()));
     listen("click", (event) => {
-      if (event.isTrusted && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) this.sets(event.target);
+      if (!event.isTrusted) return;
+      this.setNow();
+      if (!(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) this.sets(event.target);
+    });
+    const arrows = (event: Event): boolean => event.isTrusted && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
+    listen("keydown", (event) => {
+      const el = arrows(event) ? settingAt(event.target, root) : null;
+      if (el && this.beforeKey?.el !== el) this.beforeKey = { el, value: readSetting(el) };
     });
     listen("keyup", (event) => {
-      if (event.isTrusted && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key)) this.sets(event.target);
+      if (!arrows(event)) return;
+      const held = this.beforeKey;
+      this.beforeKey = null;
+      this.sets(event.target, held);
     });
     if (texts) {
       const nameOf = (target: EventTarget | null): string | null =>
@@ -460,20 +472,19 @@ export class ViewTracker {
   private wasSaved(): void {
     if (this.disposed || Date.now() - this.setAt > SAVES_WITHIN_MS) return;
     let forgot = false;
-    for (const el of [...this.settings]) {
-      const name = el.isConnected ? settingName(el, this.root) : null;
-      if (name && !isFormSetting(name)) continue;
-      this.settings.delete(el);
+    for (const name of [...this.settings.keys()]) {
+      if (!isFormSetting(name)) continue;
+      this.settings.delete(name);
       forgot = true;
     }
     if (forgot) this.onChange("look");
   }
 
-  private sets(target: EventTarget | null): void {
+  private sets(target: EventTarget | null, held: { el: Element; value: string | null } | null = null): void {
     const el = settingAt(target, this.root);
     const name = el && settingName(el, this.root);
     if (!el || !name) return;
-    const before = readSetting(el);
+    const before = held && held.el === el ? held.value : readSetting(el);
     this.setNow();
     const [sent, asked] = [changesSent(), dialogsOpen()];
     window.setTimeout(() => {
@@ -485,10 +496,10 @@ export class ViewTracker {
         const value = now && readSetting(now);
         if (!now || value === null) return;
         const box = now instanceof HTMLInputElement || now instanceof HTMLSelectElement;
-        if (value === before && !box && !this.settings.has(now)) return;
+        if (value === before && !box && !this.settings.has(name)) return;
         this.pendingFields.delete(name);
         this.elsewhereFields.delete(name);
-        this.settings.add(now);
+        this.settings.set(name, now);
         this.onChange("look");
       }, SET_MS);
     }, 0);
@@ -611,14 +622,17 @@ export class ViewTracker {
       const name = fieldName(field, this.root);
       if (name && name.length <= MAX_NAME) fields.set(name, field.value);
     }
-    for (const el of this.settings) {
-      if (!el.isConnected || !this.root.contains(el)) {
-        this.settings.delete(el);
+    for (const [name, was] of [...this.settings]) {
+      // Its app may have drawn it anew: it is the one of that name now.
+      const here = was.isConnected && this.root.contains(was) && settingName(was, this.root) === name;
+      const el = here ? was : findSetting(this.root, name);
+      const value = el && readSetting(el);
+      if (!el || value === null || value === undefined) {
+        this.settings.delete(name);
         continue;
       }
-      const name = settingName(el, this.root);
-      const value = readSetting(el);
-      if (name && value !== null && name.length <= MAX_NAME) fields.set(name, value);
+      this.settings.set(name, el);
+      if (name.length <= MAX_NAME) fields.set(name, value);
     }
     for (const waiting of [this.pendingFields, this.elsewhereFields]) {
       for (const [name, value] of waiting) if (!fields.has(name)) fields.set(name, value);
@@ -688,9 +702,8 @@ export class ViewTracker {
       this.elsewhereFields.delete(name);
       this.pendingFields.delete(name);
       if (isSetting(name)) {
-        const el = value === null ? findSetting(this.root, name) : null;
         if (value !== null) this.pendingFields.set(name, value);
-        else if (el) this.settings.delete(el);
+        else this.settings.delete(name);
         continue;
       }
       if (this.texts?.shares(name)) continue;
@@ -772,7 +785,7 @@ export class ViewTracker {
         if (!el || !writeSetting(el, value)) continue;
         this.pendingFields.delete(name);
         // (Drawn anew by its app, it is the one of that name now.)
-        this.settings.add(el.isConnected ? el : (findSetting(this.root, name) ?? el));
+        this.settings.set(name, el);
         continue;
       }
       const field = findField(this.root, name);

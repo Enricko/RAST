@@ -141,6 +141,7 @@ const SORT_KEY = "rast.files.sort";
 const MOST_OPEN = 200;
 /** Items a dialog kept with the window is about, at most. */
 const MOST_TOLD = 30;
+const MOST_TOLD_LETTERS = 1200;
 /** A selection is told by its paths up to this many characters; a longer one by where it is in the list. */
 const SPOKEN_PATHS = 10_000;
 
@@ -378,11 +379,16 @@ export class FileStation {
   /** Says that the person changed how the window shows files: the account's other pages show the same (`shareLooks`). */
   private readonly told: Partial<Record<"view" | "sort" | "pane" | "checks" | "tree" | "page" | "filter" | "selection" | "large" | "bin", () => void>> = {};
   /** The preview that is open. */
+  private largeAsked = 0;
   private large: { path: string; quick: boolean; dialog: OpenPreview } | null = null;
   /** It shows something: what is chosen now is drawn right away. */
   private started = false;
   /** What another page has selected, until this one shows the same items. */
   private wanted: SharedSelection | null = null;
+  /** The page of a place that another page opened, until this one is there. */
+  private wantedPage: { at: string; page: number; per: number } | null = null;
+  /** A place opens that the other pages know already. */
+  private quiet = false;
   /** Somebody chose whether there are boxes to tick; else it depends on the device. */
   private checksChosen = false;
   /** Identity of the view the panel currently shows (scroll is kept within it). */
@@ -522,14 +528,8 @@ export class FileStation {
 
     this.pager = new Pager({
       onChange: (page, perPage) => {
-        if (this.section === "trash") {
-          this.trashPage = page;
-          this.perPage = perPage;
-          void this.loadTrash();
-        } else {
-          this.showPage(page, perPage);
-          this.told.page?.();
-        }
+        this.showPage(page, perPage);
+        this.told.page?.();
       },
       perPageOptions: PER_PAGE_CHOICES,
       label: "File pages",
@@ -537,7 +537,8 @@ export class FileStation {
 
     const addressBar = this.buildAddressBar();
     const commandBar = this.buildCommandBar();
-    this.navPane = h("nav", { class: "fx-navpane", ariaLabel: "Navigation pane" });
+    // (What is open in it is told by `shareLooks`: a click on a folder goes there.)
+    this.navPane = h("nav", { class: "fx-navpane", ariaLabel: "Navigation pane", dataset: { looks: "own" } });
     this.usageHost = h("div", { class: "fx-usage" });
     this.panel = h("div", { class: "fx-panel", role: "region", ariaLabel: "Files", tabIndex: -1 });
     this.detailPane = h("aside", { class: "fx-detailpane", ariaLabel: "Details pane" });
@@ -880,6 +881,8 @@ export class FileStation {
     });
     this.ctx.onDialog("empty-bin", () => void this.emptyBin());
     this.ctx.onDialog("properties", async (params) => {
+      // (None: the folder itself. Without a list the dialog had more to say than a window keeps.)
+      if (!Array.isArray((params as { paths?: unknown } | null)?.paths)) return;
       const paths = stringList(params, "paths") ?? [];
       const entries = await Promise.all(paths.map((path) => this.entryByPath(path) ?? this.ctx.api.get<FileEntry>("/api/files/stat", { path }).catch(() => null)));
       if (!this.disposed) this.openPropertiesOf(entries.filter((entry): entry is FileEntry => entry !== null));
@@ -901,10 +904,13 @@ export class FileStation {
     const place = this.history.location;
     if (!place.startsWith("/")) {
       // Loading: the page is drawn once, when its parts are there.
-      await Promise.all([this.loadRoots(), this.loadUsage(), this.loadShared(), this.openPlace(place)]);
+      const opened = this.quietly(() => this.openPlace(place));
+      if (!this.pick) this.sharePlaceLooks();
+      await Promise.all([this.loadRoots(), this.loadUsage(), this.loadShared(), opened]);
       return;
     }
     this.path = place;
+    if (!this.pick) this.sharePlaceLooks();
     await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage(), this.loadShared()]);
     this.revealInTree(this.path);
   }
@@ -946,17 +952,39 @@ export class FileStation {
       else this.showChecks = value;
     });
     look("tree", () => [...this.treeOpen].slice(0, MOST_OPEN), (value) => this.showTree(value));
-    look("page", () => ({ at: this.history.location, page: this.page, per: this.perPage }), (value) => {
+    // Pinned or unpinned on another page.
+    this.lc.add(
+      accountPrefs.on(pinsKey(this.userId()), () => {
+        this.pins = readPins(this.userId());
+        this.renderNav();
+        this.renderPanel();
+        this.updateSelectionUi();
+      }),
+    );
+  }
+
+  /** The same for what belongs to the place that is shown: known once it is open. */
+  private sharePlaceLooks(): void {
+    const look = (name: keyof typeof this.told, read: () => unknown, show: (value: unknown) => void): void => {
+      this.told[name] = this.ctx.look?.(name, { read, show });
+    };
+    look("page", () => ({ at: this.history.location, page: this.section === "trash" ? this.trashPage : this.page, per: this.perPage }), (value) => {
       const { at, page, per } = (value ?? {}) as { at?: unknown; page?: unknown; per?: unknown };
-      if (typeof page !== "number" || typeof per !== "number") return;
-      if (at !== this.history.location || (page === this.page && per === this.perPage)) return;
-      if (this.started) return this.showPage(page, per);
-      this.page = page;
-      this.perPage = per;
+      if (typeof at !== "string" || typeof page !== "number" || typeof per !== "number") return;
+      this.wantedPage = at === this.history.location ? null : { at, page, per };
+      if (!this.wantedPage && (page !== (this.section === "trash" ? this.trashPage : this.page) || per !== this.perPage)) this.showPage(page, per);
     });
     // (Words typed in the search box are shared by the desktop.)
     look("filter", () => (this.folderFilter ? { at: this.path, name: this.query } : null), (value) => {
       const { at, name } = (value ?? {}) as { at?: unknown; name?: unknown };
+      if (value === null && this.folderFilter) {
+        this.folderFilter = false;
+        this.query = "";
+        this.searchInput.value = "";
+        this.page = 1;
+        void this.loadListing();
+        return;
+      }
       if (typeof name !== "string" || at !== this.path || (this.folderFilter && this.query === name)) return;
       this.query = name;
       this.folderFilter = true;
@@ -974,15 +1002,6 @@ export class FileStation {
       this.trashSelection = new Set(value.filter((id): id is string => typeof id === "string"));
       if (this.section === "trash") this.updateSelectionUi();
     });
-    // Pinned or unpinned on another page.
-    this.lc.add(
-      accountPrefs.on(pinsKey(this.userId()), () => {
-        this.pins = readPins(this.userId());
-        this.renderNav();
-        this.renderPanel();
-        this.updateSelectionUi();
-      }),
-    );
   }
 
   private showTree(value: unknown): void {
@@ -993,8 +1012,13 @@ export class FileStation {
   }
 
   private showPage(page: number, per: number): void {
-    this.page = page;
     this.perPage = per;
+    if (this.section === "trash") {
+      this.trashPage = page;
+      void this.loadTrash();
+      return;
+    }
+    this.page = page;
     this.selection.clear();
     void this.loadListing();
   }
@@ -1019,6 +1043,11 @@ export class FileStation {
   private showWanted(): void {
     const { wanted } = this;
     if (!wanted || this.section !== "files" || this.loading || wanted.at !== this.history.location) return;
+    // The gallery always has one in front: by itself the first, on every page.
+    if (this.view === "gallery" && this.selection.size && !wanted.paths?.length && !wanted.runs?.length) {
+      this.wanted = null;
+      return;
+    }
     const known = new Set(this.items.map((entry) => entry.path));
     // (One that was just made shows here with the next look at the folder.)
     this.wanted = wanted.paths?.some((path) => !known.has(path)) ? wanted : null;
@@ -1029,9 +1058,31 @@ export class FileStation {
     this.updateSelectionUi();
   }
 
+  /**
+   * Open a place that is known on every page already: the window starts, or
+   * another page went there. (What a place begins with is set before `open`
+   * waits for anything.)
+   */
+  private quietly(open: () => Promise<void>): Promise<void> {
+    this.quiet = true;
+    try {
+      return open();
+    } finally {
+      this.quiet = false;
+    }
+  }
+
   /** Somewhere else now: there, nothing is chosen yet. */
   private toldPlace(): void {
-    if (this.wanted && this.wanted.at !== this.history.location) this.wanted = null;
+    const { wantedPage } = this;
+    if (wantedPage?.at === this.history.location) {
+      if (this.section === "trash") this.trashPage = wantedPage.page;
+      else this.page = wantedPage.page;
+      this.perPage = wantedPage.per;
+    }
+    this.wantedPage = null;
+    if (this.quiet) return;
+    this.wanted = null;
     for (const name of ["page", "filter", "selection", "bin"] as const) this.told[name]?.();
   }
 
@@ -1236,7 +1287,7 @@ export class FileStation {
       // The open tab went there: its way back stays.
       this.tabs = tabs;
       this.history.visit(place);
-      await this.openPlace(place);
+      await this.quietly(() => this.openPlace(place));
       return;
     }
     const open = tabs[at] as FileTab<KeptPlace>;
@@ -2489,12 +2540,14 @@ export class FileStation {
       folder = joinPath(folder, part);
       chain.push(folder);
     }
+    const known = this.treeOpen.size;
     for (const step of chain) {
       if (this.treeOpen.has(step)) continue;
       this.treeOpen.add(step);
       if (!Array.isArray(this.treeKids.get(step))) void this.loadTreeKids(step);
     }
     this.renderNav();
+    if (this.treeOpen.size !== known) this.told.tree?.();
   }
 
   /** Folders whose contents changed: reload their tree branches soon. */
@@ -4260,6 +4313,7 @@ export class FileStation {
     }
     this.query = query;
     this.folderFilter = false;
+    this.told.filter?.();
     this.page = 1;
     this.selection.clear();
     this.focusPath = null;
@@ -4709,6 +4763,7 @@ export class FileStation {
   /** One item large: the file that was opened, or (`quick`) any item, folders too. */
   private showOne(entry: FileEntry, quick: boolean): void {
     this.large?.dialog.close();
+    this.largeAsked += 1;
     const large = { path: entry.path, quick, dialog: null as unknown as OpenPreview };
     this.large = large;
     const look: QuickLook = {
@@ -4737,6 +4792,7 @@ export class FileStation {
 
   /** What another page shows large (null: nothing). */
   private async showLarge(value: unknown): Promise<void> {
+    const asked = ++this.largeAsked;
     const { path, quick } = (value ?? {}) as { path?: unknown; quick?: unknown };
     if (!isSafePath(path)) {
       this.large?.dialog.close();
@@ -4747,7 +4803,8 @@ export class FileStation {
       if (this.large?.path === path) return;
     }
     const entry = this.entryByPath(path) ?? (await this.ctx.api.get<FileEntry>("/api/files/stat", { path }).catch(() => null));
-    if (entry && !this.disposed) this.showOne(entry, quick === true);
+    // (Closed there meanwhile, or already at the next one.)
+    if (entry && !this.disposed && asked === this.largeAsked) this.showOne(entry, quick === true);
   }
 
   /** Space: the item large; the arrows go on to the ones around it. */
@@ -4856,7 +4913,7 @@ export class FileStation {
       entries,
       folder: { path: this.path, name: placeName(this.path, this.roots), itemCount: this.total },
       locationLabel: (path) => rootOf(path, this.roots)?.name ?? "Home",
-      ...(entries.length <= MOST_TOLD ? { session: this.ctx.dialog("properties", { paths: entries.map((entry) => entry.path) }) } : {}),
+      ...(entries.length <= MOST_TOLD && entries.reduce((sum, entry) => sum + entry.path.length + 3, 0) <= MOST_TOLD_LETTERS ? { session: this.ctx.dialog("properties", { paths: entries.map((entry) => entry.path) }) } : {}),
     });
   }
 
@@ -5132,6 +5189,7 @@ export class FileStation {
       this.searchInput.value = "";
       this.query = "";
       this.folderFilter = false;
+      this.told.filter?.();
     }
     const folder = this.path;
     const taken = new Set(this.items.map((entry) => entry.name));
