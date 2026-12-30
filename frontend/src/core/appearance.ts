@@ -6,7 +6,7 @@
 // accounts on a shared browser.
 
 import type { ApiClient } from "./api";
-import { ApiError } from "./api";
+import { ApiError, clientOf } from "./api";
 import { getRealtime } from "./realtime";
 import { MAX_WIDGETS, widgetAppId } from "./widget-ids";
 import type { EventStream } from "./sse";
@@ -1361,10 +1361,10 @@ const SYNC_MAP = new WeakMap<ApiClient, AppearanceSync>();
 
 /** Shared cross-session appearance coordinator for this tab. */
 export function getAppearanceSync(api: ApiClient, events: EventStream): AppearanceSync {
-  let sync = SYNC_MAP.get(api);
+  let sync = SYNC_MAP.get(clientOf(api));
   if (!sync) {
     sync = new AppearanceSync(getAppearanceService(api), events);
-    SYNC_MAP.set(api, sync);
+    SYNC_MAP.set(clientOf(api), sync);
   }
   return sync;
 }
@@ -1377,10 +1377,10 @@ export function getAppearanceSync(api: ApiClient, events: EventStream): Appearan
 const SERVICE_MAP = new WeakMap<ApiClient, AppearanceService>();
 
 export function getAppearanceService(api: ApiClient): AppearanceService {
-  let service = SERVICE_MAP.get(api);
+  let service = SERVICE_MAP.get(clientOf(api));
   if (!service) {
-    service = new AppearanceService(api);
-    SERVICE_MAP.set(api, service);
+    service = new AppearanceService(clientOf(api));
+    SERVICE_MAP.set(clientOf(api), service);
   }
   return service;
 }

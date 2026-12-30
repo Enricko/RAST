@@ -226,7 +226,7 @@ For an app this comes by itself, as long as it keeps to the rules above:
   covers a dialog that opens within 1.5 s of a click, when that click sends no
   changing request until 250 ms after. The other page finds the control by its
   name and its row, waits until nobody works in that window, and the window's
-  app can send no change for 3 s (`shell/window-hold.ts`: `ctx.api`, and
+  app can send no change until its dialog is open and 0.6 s after (`shell/window-hold.ts`: `ctx.api`, and
   `fetch` below the package's `apiPrefix`); a dialog that asks about something
   else there closes at once. For any other dialog, or to have it back in a list
   that changed, name it: `sharedDialog()` (`core/shared-dialog.ts`), or

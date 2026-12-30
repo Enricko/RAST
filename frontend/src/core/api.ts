@@ -8,6 +8,12 @@
 import { changeSent } from "./requests";
 import type { FileEntry } from "./types";
 
+/** Clients that stand for another one (a window's own, shell/window-hold.ts). */
+const behind = new WeakMap<object, object>();
+export const standsFor = (guarded: object, api: object): void => void behind.set(guarded, api);
+/** The one client behind it, for what all windows share. */
+export const clientOf = <T extends object>(api: T): T => (behind.get(api) as T | undefined) ?? api;
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;

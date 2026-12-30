@@ -1,29 +1,32 @@
 // While another page's click is done again in a window, that window changes
 // nothing: it shows what the click showed there. Its app may ask the server
-// something first and go on after that, so the hold lasts for a while, or
-// until the person here does something in the window themselves.
+// something first and go on after that, so the hold lasts a little longer than
+// the click, or until the person here does something in the window themselves.
+// It begins only once they rest: what they wrote is saved by then.
 
 import { byPerson } from "../core/dom";
+import { standsFor } from "../core/api";
 import { holdChanges, refusal } from "../core/requests";
 
-/** What a click may still do after it: later it is no longer the click's. */
-const HOLD_MS = 3_000;
-/** The person here is at work in the window. */
+/** What a click may still do after it. */
+const HOLD_MS = 600;
+/** The person here is at work in the window: writing (an app saves about 2 s after that), or with the mouse. */
+const WRITES_MS = 2_500;
 const BUSY_MS = 1_000;
 
 /** What of `ApiClient` changes something on the server. */
-const CHANGES = new Set<PropertyKey>(["post", "put", "patch", "del", "uploadRaw"]);
+const CHANGES = new Set<PropertyKey>(["post", "put", "patch", "del", "upload", "uploadRaw"]);
 
 export class WindowHold {
   private until = 0;
-  private usedAt = 0;
+  private busyUntil = 0;
   private readonly stop: Array<() => void> = [];
 
   /** `prefix`: where the app's own server listens (`/api/ai`), for requests it sends by itself. */
   constructor(frame: HTMLElement, prefix?: string) {
     const used = (event: Event): void => {
       if (!byPerson(event)) return;
-      this.usedAt = Date.now();
+      this.busyUntil = Math.max(this.busyUntil, Date.now() + (event.type === "keydown" ? WRITES_MS : BUSY_MS));
       this.until = 0;
     };
     for (const type of ["pointerdown", "keydown"]) {
@@ -39,16 +42,21 @@ export class WindowHold {
 
   /** Whether the person here is doing something in the window. */
   get busy(): boolean {
-    return Date.now() - this.usedAt < BUSY_MS;
+    return Date.now() < this.busyUntil;
   }
 
-  begin(): void {
-    this.until = Date.now() + HOLD_MS;
+  begin(ms = HOLD_MS): void {
+    this.until = Date.now() + ms;
+  }
+
+  /** Its dialog is open: what follows right after belongs to the click still. */
+  ends(): void {
+    if (this.on) this.until = Date.now() + HOLD_MS;
   }
 
   /** `api` for the window's app. */
   guard<T extends object>(api: T): T {
-    return new Proxy(api, {
+    const guarded = new Proxy(api, {
       get: (target, name) => {
         const value: unknown = Reflect.get(target, name, target);
         if (typeof value !== "function") return value;
@@ -60,6 +68,8 @@ export class WindowHold {
       },
       set: (target, name, value) => Reflect.set(target, name, value, target),
     });
+    standsFor(guarded, api);
+    return guarded;
   }
 
   dispose(): void {

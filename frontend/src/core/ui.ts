@@ -283,6 +283,7 @@ export function modal(given: ModalOptions): () => void {
 
   // Move focus inside the dialog once it is attached.
   window.setTimeout(() => {
+    if (closed) return;
     if (!((session ?? given.session) as DialogSession | undefined)?.elsewhere || !writes()) focusInitial();
   }, 20);
   return close;

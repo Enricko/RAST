@@ -27,7 +27,7 @@ import { byPerson } from "../core/dom";
 import type { LookSource, TextSource } from "../core/app";
 import { changesSent, onChangeSent } from "../core/requests";
 import type { WindowHold } from "./window-hold";
-import { SETTING, findSetting, isFormSetting, isPassing, isToggle, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
+import { SETTING, findSetting, isClicked, isFormSetting, isPassing, isToggle, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
 
 export interface ScrollPosition {
   path: string;
@@ -258,6 +258,8 @@ export class ViewTracker {
   private readonly said = new Map<string, string>();
   /** Panels another page opened: a click beside one here closes it here only. */
   private readonly lent = new Set<string>();
+  /** What another page set and the app here has not shown (yet): theirs counts. */
+  private readonly given = new Map<string, string>();
   /** When a person last set something, or pressed a button, here. */
   private setAt = 0;
   /** What a control was set to before the key that is held down. */
@@ -482,7 +484,7 @@ export class ViewTracker {
     if (this.disposed) return;
     for (const [name, el] of this.settings) {
       const was = this.said.get(name);
-      if (was !== undefined && el.isConnected && !this.lent.has(name) && !this.pendingFields.has(name) && readSetting(el) !== was) return this.onChange("look");
+      if (was !== undefined && el.isConnected && !this.lent.has(name) && !this.given.has(name) && !this.pendingFields.has(name) && readSetting(el) !== was) return this.onChange("look");
     }
   }
 
@@ -514,6 +516,7 @@ export class ViewTracker {
     if (!el || !name) return;
     const before = held && held.el === el ? held.value : readSetting(el);
     this.lent.delete(name);
+    this.given.delete(name);
     this.setNow();
     const [sent, asked] = [changesSent(), dialogsOpen()];
     // (A star or a mute button may ask the server something before it says so.)
@@ -690,6 +693,12 @@ export class ViewTracker {
         this.settings.delete(name);
         continue;
       }
+      const given = this.given.get(name);
+      if (given !== undefined && given !== value) {
+        if (name.length <= MAX_NAME) fields.set(name, given);
+        continue;
+      }
+      this.given.delete(name);
       if (this.lent.has(name) && value !== this.said.get(name)) {
         // Still open where it was opened.
         this.lent.delete(name);
@@ -849,8 +858,11 @@ export class ViewTracker {
     for (const [name, value] of Array.from(this.pendingFields)) {
       if (isSetting(name)) {
         const el = findSetting(this.root, name);
-        if (!el || !writeSetting(el, value, this.hold)) continue;
+        // (Not while somebody works here: the click would hold up what they do.)
+        if (!el || (this.hold?.busy && isClicked(name) && readSetting(el) !== value) || !writeSetting(el, value, this.hold)) continue;
         this.pendingFields.delete(name);
+        if (isClicked(name) && readSetting(el) !== value) this.given.set(name, value);
+        else this.given.delete(name);
         this.said.set(name, value);
         if (isPassing(name) && value === "1") this.lent.add(name);
         else this.lent.delete(name);

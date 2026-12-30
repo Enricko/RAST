@@ -27,7 +27,7 @@ const SETTLE_MS = 250;
 /** A menu stays open this long before something in it is chosen. */
 const MENU_MS = 30_000;
 /** How long the control, and a quiet moment, are waited for on the other page. */
-const FIND_MS = 5_000;
+const FIND_MS = 12_000;
 const MAX_LABEL = 160;
 /** A long list is not read through for this. */
 const MAX_CONTROLS = 5_000;
@@ -207,6 +207,7 @@ export class WindowClicks {
       ...session,
       elsewhere: true,
       opened: (el, close) => {
+        this.hold.ends();
         same = aboutOf(el) === clicked.d;
         if (same) session.opened(el, close);
         else close();
@@ -233,7 +234,7 @@ export class WindowClicks {
     if ((el as HTMLButtonElement).disabled || el.closest(APART)) return;
     this.last = null;
     if (!clicked.m) this.again = clicked;
-    this.hold.begin();
+    this.hold.begin(OPENS_MS);
     if (r) {
       const box = el.getBoundingClientRect();
       el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.left + Math.min(12, box.width / 2), clientY: box.top + box.height / 2 }));
@@ -244,7 +245,7 @@ export class WindowClicks {
       for (const end = Date.now() + 800; !(item = find()) && Date.now() < end; ) await wait(20);
       if (!item) return;
       this.again = clicked;
-      this.hold.begin();
+      this.hold.begin(OPENS_MS);
       item.click();
     }
     // It opens now or once it has loaded something; later it is no longer the same click's.

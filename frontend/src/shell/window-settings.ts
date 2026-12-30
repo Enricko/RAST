@@ -97,6 +97,9 @@ export function settingAt(target: EventTarget | null, root: Element): Element | 
 /** Something that lies over the window for a while: it opens with it on other pages, and stays closed when the window is opened again. */
 export const isPassing = (name: string): boolean => name.startsWith("#pop|");
 
+/** Set by a click on it, which its app deals with in its own time. */
+export const isClicked = (name: string): boolean => /^#(press|open|pop)\|/.test(name);
+
 /** A button that stays pressed. */
 export const isToggle = (name: string): boolean => name.startsWith("#press|");
 

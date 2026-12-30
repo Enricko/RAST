@@ -37,7 +37,7 @@ function page(changed: (saved: SavedDialog[]) => void): Page {
   clicks.set(frame, new WindowClicks(frame, dialogs, hold));
   dialogs.mounted();
   const sent: string[] = [];
-  const api = hold.guard({ get: () => wait(30).then(() => made.answer), post: (what: string) => window.fetch("/api/x", { method: "POST" }).then(() => void sent.push(what)) });
+  const api = hold.guard({ get: () => wait(30).then(() => made.answer), post: (what: string) => window.fetch("/api/x", { method: "POST" }).then(() => void sent.push(what)), upload: (what: string) => Promise.resolve(void sent.push(what)) });
   const show = (title: string, words = "") => modal({ title, body: h(title, words), within: root });
   const h = (title: string, words: string): HTMLElement => {
     const body = document.createElement("div");
@@ -66,6 +66,7 @@ function page(changed: (saved: SavedDialog[]) => void): Page {
     void api.get().then((there) => {
       if (there) return show("Replace?");
       void api.post("written").catch(() => sent.push("refused"));
+      void api.upload("uploaded").catch(() => sent.push("refused"));
       void window.fetch("/api/own/write", { method: "PUT" }).then(() => sent.push("written, too"), () => sent.push("refused, too"));
       return undefined;
     });
@@ -165,7 +166,7 @@ async function run(): Promise<void> {
   there.answer = "";
   click(at(here, ".ask"));
   await wait(900);
-  check("done again, a click sends nothing, now or later", here.open().join() === "Replace?" && there.sent.sort().join() === "refused,refused, too", both());
+  check("done again, a click sends nothing, now or later", here.open().join() === "Replace?" && there.sent.sort().join() === "refused,refused,refused, too", both());
   there.sent.length = 0;
   await close();
   there.answer = "there";
@@ -185,7 +186,7 @@ async function run(): Promise<void> {
   click(at(here, ".new"));
   await wait(400);
   const soon = there.open().length;
-  await wait(1100);
+  await wait(2700);
   check("it opens once they pause", soon === 0 && there.open().join() === "New connection", both());
   await close();
   text.blur();

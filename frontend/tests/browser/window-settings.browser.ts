@@ -159,6 +159,18 @@ async function run(): Promise<void> {
   check("opened again later, the window has no panel over it", again.root.querySelector(".panel") === null && at(again, ".press").getAttribute("aria-pressed") === "true");
   for (const one of [...views, later]) one.dispose();
 
+  // An app that shows it in its own time, and one that never does: the other page keeps what was pressed there.
+  const slow = [app(), app()] as const;
+  const seen = slow.map((one, index) => new ViewTracker(one.root, () => window.setTimeout(() => seen[1 - index]!.apply(seen[index]!.capture(), true)))) as [ViewTracker, ViewTracker];
+  const never = at(slow[1], ".press").cloneNode(true) as HTMLElement;
+  at(slow[1], ".press").replaceWith(never);
+  press(slow[0], ".press");
+  await wait(500);
+  press(slow[1], ".fold");
+  await wait(400);
+  check("what an app does not show yet is not taken back", at(slow[0], ".press").getAttribute("aria-pressed") === "true" && at(slow[0], ".fold").getAttribute("aria-expanded") === "true");
+  for (const one of seen) one.dispose();
+
   // A button of the app's that brings another tab to the front.
   const go = document.createElement("button");
   go.textContent = "Unlock";

@@ -97,7 +97,9 @@ export class WindowDialogs {
     let stored = plainParams(params);
     let key = dialogKey(name, stored);
     let entry: OpenDialog | null = null;
+    const elsewhere = this.pending.some((p) => p.key === key && p.expires === Number.POSITIVE_INFINITY);
     const session: DialogSession = {
+      ...(elsewhere ? { elsewhere } : {}),
       ...(this.host ? { host: this.host } : {}),
       update: (next) => {
         stored = plainParams(next);

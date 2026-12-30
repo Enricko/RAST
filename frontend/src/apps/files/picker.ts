@@ -193,6 +193,8 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
     options.signal?.addEventListener("abort", dialog.close);
     dialog.el.classList.add("file-dialog");
     shared?.opened(dialog.el, dialog.close);
+    // (It asked for something else on the other page.)
+    if (closed) return;
     dialog.body.append(root, foot, ...(computerInput ? [computerInput] : []));
 
     const fail = (message: string): void => {
