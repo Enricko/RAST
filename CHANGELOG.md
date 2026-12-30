@@ -189,6 +189,9 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Restarting RAST is quicker with a graphics card.** The apps stop first when
+  RAST restarts. While the graphics card's meter took its time to stop, RAST
+  started them again and then waited three seconds for them.
 - **A document open on two devices keeps what both wrote.** WordCraft and
   PdfCraft saved over what the other device had saved since: the last one to
   write won, without a word.
