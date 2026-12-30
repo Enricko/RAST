@@ -70,9 +70,15 @@ pub(crate) async fn over(state: &AppState, visits: Vec<Ended>, why: &str) {
                 .await
                 .ok()
                 .flatten();
+            let name = account.map(|user| user.username).unwrap_or_default();
+            // What they started with files stops where it is.
+            let actor = format!("{name} ({} visiting)", visit.name);
+            if let Err(error) = state.jobs.cancel_of(visit.user_id, &actor).await {
+                tracing::warn!(%error, "could not stop the jobs of a visit");
+            }
             let log = AuditLog::new("visit.end")
                 .object("user", visit.user_id.to_string())
-                .anonymous(account.map(|user| user.username).unwrap_or_default())
+                .anonymous(name)
                 .success()
                 .detail(format!("{} on {}: {why}", visit.name, visit.device));
             audit::record_with_events(&state.db, &state.events, log).await;

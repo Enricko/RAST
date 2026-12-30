@@ -288,7 +288,7 @@ async fn deliverable(
     // Somebody who visits the desktop hears of it and of what is open to
     // them, and carries out nothing that apps ask of the account's pages.
     let visitor = user.visit.as_deref();
-    if visitor.is_some_and(|scope| !visit::hears(scope, &event.kind, &event.data)) {
+    if visitor.is_some_and(|scope| !visit::hears(user, scope, &event.kind, &event.data)) {
         return None;
     }
     // An app window's session hears its own app's events and nothing else

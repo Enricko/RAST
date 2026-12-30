@@ -36,7 +36,10 @@
 //! `gone {p}` says that a page left. `b` is the version a change came after:
 //! a page that is at another one missed something and asks for `all`.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{
@@ -61,7 +64,7 @@ use crate::{
     together::{
         changes::SessionChanges,
         closed::{is_server_text, window_of},
-        Arrival, Frame, Pointer, Room, Seat, Update, Words, MAX_BROUGHT, PAGES_EVENT,
+        Arrival, Frame, Pointer, Room, Seat, Sight, Update, Words, MAX_BROUGHT, PAGES_EVENT,
     },
 };
 
@@ -85,6 +88,9 @@ const MAX_LABEL: usize = 40;
 const MAX_WINDOW: usize = 64;
 const MAX_TEXT_KEY: usize = 1200;
 const MAX_WORDS: usize = 280;
+/// What waits for its window, and how long.
+const MAX_EARLY: usize = 64;
+const EARLY: Duration = Duration::from_secs(30);
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/desktop/live", get(connect))
@@ -174,16 +180,27 @@ enum Word {
 }
 
 impl Word {
-    /// Whether it is about a window or a file that is closed to this visitor.
-    fn is_shut(&self, room: &Room, p: u32) -> bool {
-        let text = match self {
+    /// What the window or the file this is about is to a visitor.
+    fn sight(&self, room: &Room, p: u32) -> Sight {
+        match self {
             Self::Text { k, .. }
             | Self::Whole { k, .. }
             | Self::End { k, .. }
-            | Self::Forget { k } => is_server_text(k),
-            _ => false,
-        };
-        text || self.window().is_some_and(|w| room.is_closed_to(p, w))
+            | Self::Forget { k }
+                if is_server_text(k) =>
+            {
+                Sight::Closed
+            }
+            _ => self.window().map_or(Sight::Open, |w| room.sight(p, w)),
+        }
+    }
+
+    /// Whether it still counts when its window is known later: what was typed.
+    fn keeps(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. } | Self::Whole { .. } | Self::End { .. } | Self::Forget { .. }
+        )
     }
 
     /// The window this is about.
@@ -198,6 +215,52 @@ impl Word {
             | Self::In { k: Some(k) } => Some(window_of(k)),
             _ => None,
         }
+    }
+}
+
+/// What a visitor typed in a window the session does not have yet: their page
+/// sends the window a moment later. (Until then it may be a closed one.)
+#[derive(Default)]
+struct Early {
+    words: VecDeque<(Word, usize, Instant)>,
+    size: usize,
+}
+
+impl Early {
+    fn keep(&mut self, word: Word, size: usize) {
+        while let Some((_, _, since)) = self.words.front() {
+            if since.elapsed() < EARLY {
+                break;
+            }
+            self.next();
+        }
+        if self.words.len() < MAX_EARLY && self.size + size <= MAX_MESSAGE {
+            self.size += size;
+            self.words.push_back((word, size, Instant::now()));
+        }
+    }
+
+    fn next(&mut self) -> Option<Word> {
+        let (word, size, _) = self.words.pop_front()?;
+        self.size -= size;
+        Some(word)
+    }
+
+    /// Those whose window is known now, in their order.
+    fn known(&mut self, room: &Room, p: u32) -> Vec<Word> {
+        let mut known = Vec::new();
+        for (word, size, since) in std::mem::take(&mut self.words) {
+            match word.sight(room, p) {
+                Sight::Unknown => self.words.push_back((word, size, since)),
+                sight => {
+                    self.size -= size;
+                    if sight == Sight::Open {
+                        known.push(word);
+                    }
+                }
+            }
+        }
+        known
     }
 }
 
@@ -301,6 +364,7 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
     let mut hi = tokio::time::interval(HI_EVERY);
     hi.tick().await;
     let mut heard = Instant::now();
+    let mut early = Early::default();
     let (mut second, mut taken) = (Instant::now(), 0u32);
     loop {
         tokio::select! {
@@ -315,6 +379,9 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
                         tokio::time::sleep(Duration::from_secs(1).saturating_sub(second.elapsed())).await;
                     }
                     match serde_json::from_str(text.as_str()) {
+                        Ok(word) if visitor => {
+                            take_from_visitor(&state, &seat, &mut early, word, text.len()).await
+                        }
                         Ok(word) => take(&state, &seat, visitor, word).await,
                         // A newer page's word, or none: the rest goes on.
                         Err(error) => tracing::debug!(user = user.id, %error, "not a word of the live desktop"),
@@ -370,16 +437,34 @@ async fn settle(mut sending: tokio::task::JoinHandle<()>) {
     }
 }
 
+/// The same from somebody who visits: what concerns a window that is closed to
+/// them does not count, and what they typed in a new one waits for it.
+async fn take_from_visitor(
+    state: &AppState,
+    seat: &Seat,
+    early: &mut Early,
+    word: Word,
+    size: usize,
+) {
+    for word in early.known(&seat.room, seat.p) {
+        take(state, seat, true, word).await;
+    }
+    match word.sight(&seat.room, seat.p) {
+        Sight::Open => take(state, seat, true, word).await,
+        Sight::Unknown if word.keeps() => early.keep(word, size),
+        Sight::Unknown | Sight::Closed => return,
+    }
+    for word in early.known(&seat.room, seat.p) {
+        take(state, seat, true, word).await;
+    }
+}
+
 /// `visitor`: somebody who visits the account's desktop (`auth::visit`).
 async fn take(state: &AppState, seat: &Seat, visitor: bool, word: Word) {
     let room = &seat.room;
     let p = seat.p;
     if !room.is_here(p) {
         // The page connected anew: what it said here last does not count.
-        return;
-    }
-    // What concerns a window that is closed to a visitor does not count.
-    if visitor && word.is_shut(room, p) {
         return;
     }
     let window = |w: &str| !w.is_empty() && w.len() <= MAX_WINDOW;
@@ -434,6 +519,23 @@ mod tests {
         let start = Instant::now();
         settle(tokio::spawn(std::future::pending())).await;
         assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn what_a_visitor_types_early_waits_within_limits() {
+        let word = |k: &str| -> Word {
+            serde_json::from_value(json!({"t": "whole", "k": k, "n": 1})).unwrap()
+        };
+        assert!(word("w/f").keeps());
+        let mut early = Early::default();
+        for _ in 0..MAX_EARLY + 5 {
+            early.keep(word("w/f"), 10);
+        }
+        assert_eq!((early.words.len(), early.size), (MAX_EARLY, MAX_EARLY * 10));
+        while early.next().is_some() {}
+        early.keep(word("w/f"), MAX_MESSAGE);
+        early.keep(word("w/f"), 1);
+        assert_eq!((early.words.len(), early.size), (1, MAX_MESSAGE));
     }
 
     #[test]

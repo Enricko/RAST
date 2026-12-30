@@ -11,7 +11,7 @@ use sqlx::Row;
 
 use crate::{
     audit::{self, AuditLog},
-    auth::{visit, AuthUser},
+    auth::AuthUser,
     error::{AppError, AppResult},
     jobs::job_json,
     state::AppState,
@@ -42,6 +42,8 @@ pub async fn list_jobs(
     let per_page = q.per_page.unwrap_or(25).clamp(1, 100);
     let offset = (page - 1) * per_page;
     let status_filter = q.status.as_deref().unwrap_or("");
+    // Somebody who visits the account sees the jobs they started.
+    let own = user.visit.as_ref().map(|_| user.known_as());
     let (total, rows) = if user.is_admin() {
         let total: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE (? = '' OR status = ?)")
@@ -64,11 +66,12 @@ pub async fn list_jobs(
         (total, rows)
     } else {
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM jobs WHERE user_id = ? AND (? = 0 OR kind LIKE 'file.%')
+            "SELECT COUNT(*) FROM jobs WHERE user_id = ? AND (? IS NULL OR username = ?)
              AND (? = '' OR status = ?)",
         )
         .bind(user.id)
-        .bind(user.visit.is_some())
+        .bind(&own)
+        .bind(&own)
         .bind(status_filter)
         .bind(status_filter)
         .fetch_one(&state.db)
@@ -76,12 +79,13 @@ pub async fn list_jobs(
         let rows = sqlx::query(
             "SELECT id, kind, status, progress, total, message, user_id, username, created_at,
                     started_at, finished_at, error
-             FROM jobs WHERE user_id = ? AND (? = 0 OR kind LIKE 'file.%')
+             FROM jobs WHERE user_id = ? AND (? IS NULL OR username = ?)
              AND (? = '' OR status = ?)
              ORDER BY created_at DESC LIMIT ? OFFSET ?",
         )
         .bind(user.id)
-        .bind(user.visit.is_some())
+        .bind(&own)
+        .bind(&own)
         .bind(status_filter)
         .bind(status_filter)
         .bind(per_page)
@@ -114,6 +118,11 @@ pub async fn list_jobs(
     ))
 }
 
+/// Somebody who visits the account has a part in the jobs they started.
+fn theirs(user: &AuthUser, job: &Value) -> bool {
+    user.visit.is_none() || job["username"].as_str() == Some(&user.known_as())
+}
+
 /// GET /api/jobs/{id}
 pub async fn get_job(
     State(state): State<AppState>,
@@ -124,9 +133,7 @@ pub async fn get_job(
         .await?
         .ok_or(AppError::NotFound("job not found"))?;
     let owner = job.get("userId").and_then(|v| v.as_i64());
-    let kind = job.get("kind").and_then(Value::as_str).unwrap_or_default();
-    let closed = user.visit.is_some() && !visit::is_file_job(kind);
-    if closed || (!user.is_admin() && owner != Some(user.id)) {
+    if !theirs(&user, &job) || (!user.is_admin() && owner != Some(user.id)) {
         return Err(AppError::NotFound("job not found"));
     }
     Ok(Json(job))
@@ -147,16 +154,11 @@ pub async fn cancel_job(
         .get("kind")
         .and_then(|v| v.as_str())
         .is_some_and(|k| k.starts_with("package"));
-    if !user.is_admin()
-        && owner != Some(user.id)
-        && !(package_job && crate::api::packages::can_manage(&state, &user).await?)
-    {
+    let may = user.is_admin()
+        || owner == Some(user.id)
+        || (package_job && crate::api::packages::can_manage(&state, &user).await?);
+    if !theirs(&user, &job) || !may {
         return Err(AppError::NotFound("job not found"));
-    }
-    // A visitor's part in the account's jobs is that in its files.
-    let kind = job.get("kind").and_then(Value::as_str).unwrap_or_default();
-    if user.visit.is_some() && !visit::is_file_job(kind) {
-        return Err(AppError::Forbidden("a visitor cannot stop this"));
     }
     let cancelled = state.jobs.cancel(&id);
     audit::record_with_events(

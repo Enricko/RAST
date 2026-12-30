@@ -37,7 +37,7 @@ fn names_server(text: &str) -> bool {
         .is_some_and(|first| first.eq_ignore_ascii_case("server"))
 }
 
-fn names_server_in(value: Option<&Value>) -> bool {
+pub fn names_server_in(value: Option<&Value>) -> bool {
     match value {
         Some(Value::String(text)) => names_server(text),
         Some(Value::Array(all)) => all.iter().any(|one| names_server_in(Some(one))),
@@ -142,7 +142,11 @@ pub fn changes_from(
         let mut windows = session.iter().flat_map(|session| &session.windows);
         windows.any(|window| window.key == key)
     };
-    let count = session.map_or(0, |session| session.windows.len());
+    let count = session
+        .iter()
+        .flat_map(|session| &session.windows)
+        .filter(|window| !taken.closed.contains(&window.key))
+        .count();
     let mut free = MAX_WINDOWS.saturating_sub(count);
     taken.windows.retain(|window| {
         there(&window.key) || {
@@ -273,6 +277,11 @@ mod tests {
         let there = session();
         let taken = changes_from(&asked, Some(&there), &scope(false));
         assert_eq!(taken.windows.len(), MAX_WINDOWS - there.windows.len());
+        // One they close makes room.
+        let mut asked = asked;
+        asked.closed = vec!["fs".into()];
+        let taken = changes_from(&asked, Some(&there), &scope(false));
+        assert_eq!(taken.windows.len(), MAX_WINDOWS - there.windows.len() + 1);
     }
 
     #[test]

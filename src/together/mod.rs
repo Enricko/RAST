@@ -308,6 +308,15 @@ impl Person {
     }
 }
 
+/// What a window is to a page: all are open to the account's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sight {
+    Open,
+    /// Nobody saved it yet: it may be one the visitor just opened.
+    Unknown,
+    Closed,
+}
+
 struct Shared {
     text: SharedText,
     /// What the text is a change of: the file as it was at this time (for a
@@ -894,12 +903,14 @@ impl Room {
         }
     }
 
-    /// Whether this window is closed to the page: somebody visits from it.
-    pub fn is_closed_to(&self, p: u32, window: &str) -> bool {
-        lock(&self.inside)
-            .people
-            .iter()
-            .any(|person| person.who.p == p && person.is_shut(window))
+    /// What this window is to a page.
+    pub fn sight(&self, p: u32, window: &str) -> Sight {
+        let inside = lock(&self.inside);
+        match inside.people.iter().find(|person| person.who.p == p) {
+            Some(person) if !person.is_shut(window) => Sight::Open,
+            Some(person) if !person.closed.contains(window) => Sight::Unknown,
+            _ => Sight::Closed,
+        }
     }
 }
 
@@ -1255,6 +1266,9 @@ impl Seat {
             .visitor
             .as_ref()
             .map(|scope| closed::changes_from(changes, doc.session.as_ref(), scope));
+        let left_out = own
+            .as_ref()
+            .is_some_and(|own| own.windows.len() < changes.windows.len());
         let changes = own.as_ref().unwrap_or(changes);
         let merged = match loaded {
             Ok(()) => changes.merged(doc.session.as_ref()),
@@ -1272,6 +1286,12 @@ impl Seat {
                 }
                 self.out
                     .say(&json!({"t": "ok", "id": id, "b": before, "v": version}));
+                if left_out {
+                    // The visitor's page shows windows that nobody else has.
+                    let session = self.session_of(&doc);
+                    self.out
+                        .say(&json!({"t": "all", "v": version, "session": session}));
+                }
                 self.save_soon(state, &mut doc);
             }
             // The page goes back to what the others have.
@@ -1506,8 +1526,10 @@ mod tests {
         }))
         .unwrap();
         room.tell_session(1, &session);
-        assert!(room.is_closed_to(b, "w-cp") && !room.is_closed_to(b, "w-fs"));
-        assert!(!room.is_closed_to(a, "w-cp"));
+        assert_eq!(room.sight(b, "w-cp"), Sight::Closed);
+        assert_eq!(room.sight(b, "w-fs"), Sight::Open);
+        assert_eq!(room.sight(b, "w-new"), Sight::Unknown);
+        assert_eq!(room.sight(a, "w-cp"), Sight::Open);
         let typed = Splice {
             at: 0,
             del: 0,

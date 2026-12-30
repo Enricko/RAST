@@ -37,11 +37,7 @@ impl AuditLog {
 
     pub fn actor(mut self, user: &AuthUser) -> Self {
         self.user_id = Some(user.id);
-        // Somebody who visits the account's desktop is named beside it.
-        self.username = match &user.visit {
-            Some(visit) => format!("{} ({} visiting)", user.username, visit.name),
-            None => user.username.clone(),
-        };
+        self.username = user.known_as();
         self
     }
 

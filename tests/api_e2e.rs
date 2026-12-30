@@ -16096,6 +16096,20 @@ async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
         .request("POST", "/api/jobs/others/cancel", None, writes.clone())
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // Their own go by both names, and the account sees them too.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/compress",
+            Some(json!({"paths": ["/from-a-visitor"]})),
+            writes.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for cookie in [&host.cookie, &visitor] {
+        let (_, _, jobs) = get("/api/jobs", cookie.clone()).await;
+        assert!(jobs.to_string().contains("(Budi visiting)"), "{jobs}");
+    }
     let (status, _, _) = open(writes.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a visitor lets nobody in");
 

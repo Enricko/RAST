@@ -74,6 +74,15 @@ impl AuthUser {
         self.role == Role::Admin && self.visit.is_none()
     }
 
+    /// Who did something, for Activity Logs and jobs: somebody who visits the
+    /// account's desktop is named beside it.
+    pub fn known_as(&self) -> String {
+        match &self.visit {
+            Some(visit) => format!("{} ({} visiting)", self.username, visit.name),
+            None => self.username.clone(),
+        }
+    }
+
     /// The role as apps with a server of their own hear it: a visitor's.
     pub fn acts_as(&self) -> &'static str {
         if self.visit.is_some() {

@@ -337,7 +337,7 @@ pub fn opens(scope: &Scope, app_id: &str) -> bool {
 
 /// Whether a visitor hears an event of this kind: those of the desktop and of
 /// files, and those of open apps, whose kinds begin with their name.
-pub fn hears(scope: &Scope, kind: &str, data: &serde_json::Value) -> bool {
+pub fn hears(user: &super::AuthUser, scope: &Scope, kind: &str, data: &serde_json::Value) -> bool {
     match kind {
         "hello" | "ping" | "resync" | "notice" | "monitor" | "access.changed"
         | "appearance.changed" | "prefs.changed" | "session.changed" | "session.revoked"
@@ -347,9 +347,10 @@ pub fn hears(scope: &Scope, kind: &str, data: &serde_json::Value) -> bool {
     }
     let (family, _) = kind.split_once('.').unwrap_or((kind, ""));
     match family {
-        // Of the account's jobs, those with files.
-        "job" => data["kind"].as_str().is_some_and(is_file_job),
-        "file" | "files" => true,
+        // Their own jobs. (Those of the account may be with files they do not
+        // have.)
+        "job" => data["username"].as_str() == Some(&user.known_as()),
+        "file" | "files" => !crate::together::closed::names_server_in(Some(data)),
         "code" => opens(scope, crate::codeserver::APP_ID),
         "webbrowser" => opens(scope, BROWSER),
         family => match access::event_app(kind, data) {
@@ -359,11 +360,6 @@ pub fn hears(scope: &Scope, kind: &str, data: &serde_json::Value) -> bool {
             }
         },
     }
-}
-
-/// Whether a job is one of File Station's.
-pub fn is_file_job(kind: &str) -> bool {
-    kind.starts_with("file.")
 }
 
 /// What a visitor may ask of the routes under `/api/<name>`.
@@ -444,6 +440,13 @@ mod tests {
             quota_bytes: 0,
             must_change_password: false,
             visit: None,
+        }
+    }
+
+    fn visitor(scope: &Scope) -> AuthUser {
+        AuthUser {
+            visit: Some(Arc::new(scope.clone())),
+            ..user(1)
         }
     }
 
@@ -608,7 +611,8 @@ mod tests {
                 admin,
                 ..scope(full)
             };
-            let hears = |kind: &str| hears(&budi, kind, &none);
+            let user = visitor(&budi);
+            let hears = |kind: &str| hears(&user, &budi, kind, &none);
             for kind in ["desktop.session", "file.changed", "session.changed"] {
                 assert!(hears(kind), "{kind}");
             }
@@ -629,10 +633,13 @@ mod tests {
             assert_eq!(hears("mail.changed"), full);
             assert_eq!(hears("webbrowser.tab"), full);
             assert_eq!(hears("ai.message"), full && !admin);
-            let job = |kind: &str| serde_json::json!({ "kind": kind });
-            assert!(super::hears(&budi, "job.progress", &job("file.copy")));
-            assert!(!super::hears(&budi, "job.progress", &job("backup.create")));
-            assert!(!super::hears(&budi, "job.done", &job("studio.deploy")));
+            let told = |kind: &str, data| super::hears(&user, &budi, kind, &data);
+            let job = |who: &str| serde_json::json!({ "kind": "file.copy", "username": who });
+            assert!(told("job.progress", job(&user.known_as())));
+            assert!(!told("job.progress", job(&user.username)));
+            let file = |path: &str| serde_json::json!({ "op": "delete", "paths": [path] });
+            assert!(told("file.changed", file("/projects/a")));
+            assert!(!told("file.changed", file("/server/etc/a")));
         }
     }
 

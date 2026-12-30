@@ -635,6 +635,12 @@ struct Progress {
 /// changed since the job was queued (deactivated, demoted, or folder access
 /// revoked). Jobs must never mutate with stale privileges.
 pub(crate) async fn revalidate_actor(pool: &SqlitePool, actor: &AuthUser) -> AppResult<AuthUser> {
+    // What a visitor started ends with the visit.
+    if actor.visit.is_some() && crate::auth::visit::of(&actor.session_id).is_none() {
+        return Err(AppError::Forbidden(
+            "the visit is over; the operation was cancelled",
+        ));
+    }
     let row = sqlx::query(
         "SELECT username, display_name, role, active, quota_bytes, must_change_password
          FROM users WHERE id = ?",

@@ -100,6 +100,9 @@ terminal: it runs in the account's own container, with its files and network,
 and programs started there go on after the visit. So make a visit `full` only
 for somebody trusted with that.
 
+What a visitor copies, moves, packs or deletes in File Station stops with the
+visit. They see their own jobs only.
+
 Nobody is an administrator during a visit, also on an administrator's desktop.
 Closed to every visitor: the account's sign-in, users, groups, shares, share
 links, settings, security, network, updates, App Center, Docker, backups,
