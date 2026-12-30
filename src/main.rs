@@ -1217,6 +1217,7 @@ async fn serve(
     rast::security::spawn(state.clone());
     // Overload protection: its guard, and what it does.
     rast::overload::spawn(state.clone());
+    rast::api::visits::watch(state.clone());
     // Hardware: the inventory at once, test encodes through the root helper
     // shortly after (only when drivers or userspace changed).
     rast::hardware::spawn(state.clone());

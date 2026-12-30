@@ -160,6 +160,13 @@ pub async fn require_auth(
         req.extensions_mut().insert(scope.clone());
     }
 
+    // A visitor's session (auth::visit) reaches what its account opened.
+    if let Some(scope) = crate::auth::visit::of(&record.session_id) {
+        if !crate::auth::visit::allows(&scope, req.method(), req.uri().path()) {
+            return Err(AppError::Forbidden("this is closed to visitors"));
+        }
+    }
+
     if crate::codeserver::proxy::is_program_path(req.uri().path()) {
         // The account's code-server or phpMyAdmin
         // (`crate::codeserver::proxy`): their pages carry no CSRF token, so

@@ -15955,3 +15955,249 @@ async fn overload_protection_carries_on_after_a_restart() {
     let full = "The server's memory is full".to_string();
     assert!(told.contains(&full), "{told:?}");
 }
+
+/// The cookies an answer sets, by name; an emptied one is gone.
+fn cookies_set(headers: &HeaderMap) -> std::collections::BTreeMap<String, String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok()?.split(';').next()?.split_once('='))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+fn with_cookie(cookie: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().expect("cookie"));
+    headers
+}
+
+/// A visit: a ticket of the account signs another browser in to its desktop,
+/// to what is open to visitors, until the account ends it; then the visitor's
+/// own sign-in is back.
+#[tokio::test]
+async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
+    let server = TestServer::start().await;
+    server
+        .create_user("visited", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("visiting", USER_PASSWORD, Role::User)
+        .await;
+    let host = server.login("visited", ADMIN_PASSWORD).await;
+    let guest = server.login("visiting", USER_PASSWORD).await;
+
+    let asked = json!({"name": "Budi\u{202e}", "device": "Mac (M2)"});
+    let open = |headers| server.request("POST", "/api/visits", Some(asked.clone()), headers);
+    let (status, _, _) = open(host.headers()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "needs the page's CSRF token");
+    let (status, _, made) = open(host.headers_with_csrf()).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let enter = |ticket: Value, headers| {
+        server.request(
+            "POST",
+            "/api/visit/enter",
+            Some(json!({"ticket": ticket})),
+            headers,
+        )
+    };
+
+    // Another site's page gets nowhere, and does not use the ticket up.
+    let mut elsewhere = guest.headers();
+    elsewhere.insert("sec-fetch-site", "cross-site".parse().unwrap());
+    let (status, _, _) = enter(made["ticket"].clone(), elsewhere).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, headers, body) = enter(made["ticket"].clone(), guest.headers()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["host"], "visited");
+    let set = cookies_set(&headers);
+    let own = guest.cookie.split_once('=').unwrap().1;
+    assert_eq!(set["rast_session_home"], own, "the own sign-in is put away");
+    assert_ne!(set["rast_session"], own);
+    let (status, _, _) = enter(made["ticket"].clone(), guest.headers()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a ticket works once");
+
+    // Signed in as the account, by the visitor's name.
+    let visitor = format!("rast_session={}", set["rast_session"]);
+    let at = &server;
+    let get = |path: &'static str, cookie: String| async move {
+        at.request("GET", path, None, with_cookie(&cookie)).await
+    };
+    let (status, _, me) = get("/api/auth/me", visitor.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["username"], "visited");
+    assert_eq!(me["visit"]["name"], "Budi");
+    let apps = &me["permissions"]["apps"];
+    assert_eq!(apps["files"]["allowed"], true);
+    assert_eq!(apps["controlpanel"]["allowed"], false);
+    assert_eq!(apps["terminal"]["allowed"], false);
+    let (status, _, you) = get("/api/visits", visitor.clone()).await;
+    assert_eq!(
+        (status, &you["you"]["host"]),
+        (StatusCode::OK, &json!("visited"))
+    );
+
+    // It is the same desktop, and the account's settings stay closed.
+    let mut writes = with_cookie(&visitor);
+    writes.insert(
+        "x-csrf-token",
+        me["csrfToken"].as_str().unwrap().parse().unwrap(),
+    );
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/from-a-visitor"})),
+            writes.clone(),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    for path in [
+        "/api/users",
+        "/api/auth/sessions",
+        "/api/auth/2fa",
+        "/api/settings",
+        "/api/security/policy",
+        "/api/terminal/sessions",
+    ] {
+        let (status, _, body) = get(path, visitor.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+    let (status, _, _) = open(writes.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a visitor lets nobody in");
+
+    // The account sees who is there; a neighbour can neither keep nor end it.
+    let (_, _, list) = get("/api/visits", host.cookie.clone()).await;
+    assert_eq!(list["visits"][0]["name"], "Budi");
+    assert_eq!(list["visits"][0]["entered"], true);
+    let visit = format!("/api/visits/{}", made["id"].as_str().unwrap());
+    let (status, _, _) = server
+        .request("DELETE", &visit, None, guest.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let keep = format!("{visit}/keep");
+    let (status, _, _) = server
+        .request("POST", &keep, None, host.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Ended: at once, and the visitor's browser goes back to its own account.
+    let (status, _, _) = server
+        .request("DELETE", &visit, None, host.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = get("/api/auth/me", visitor.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let both = format!("{visitor}; rast_session_home={own}");
+    let (status, headers, body) = server
+        .request("POST", "/api/visit/leave", None, with_cookie(&both))
+        .await;
+    assert_eq!((status, &body["home"]), (StatusCode::OK, &json!(true)));
+    let set = cookies_set(&headers);
+    assert_eq!(
+        (
+            set["rast_session"].as_str(),
+            set["rast_session_home"].as_str()
+        ),
+        (own, "")
+    );
+
+    // Activity Logs name both.
+    let lines: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, username || ' ' || detail FROM audit_logs WHERE action LIKE 'visit.%' OR username LIKE '%visiting)' ORDER BY id",
+    )
+    .fetch_all(&server.state.db)
+    .await
+    .expect("logs");
+    assert!(
+        lines
+            .iter()
+            .any(|(action, who)| action == "visit.enter" && who.contains("Budi (Mac (M2))")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|(_, who)| who.starts_with("visited (Budi visiting)")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|(action, _)| action == "visit.end"),
+        "{lines:?}"
+    );
+}
+
+/// A visit ends with the sign-in that made it, and somebody without an
+/// account goes back to nothing.
+#[tokio::test]
+async fn a_visit_ends_with_the_sign_in_that_made_it() {
+    let server = TestServer::start().await;
+    server
+        .create_user("leaving", USER_PASSWORD, Role::User)
+        .await;
+    let host = server.login("leaving", USER_PASSWORD).await;
+    let (at, own) = (&server, &host);
+    let enter = |full: bool| async move {
+        let (server, host) = (at, own);
+        let (_, _, made) = server
+            .request(
+                "POST",
+                "/api/visits",
+                Some(json!({"name": "Citra", "full": full})),
+                host.headers_with_csrf(),
+            )
+            .await;
+        let (status, headers, body) = server
+            .request(
+                "POST",
+                "/api/visit/enter",
+                Some(json!({"ticket": made["ticket"]})),
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        format!("rast_session={}", cookies_set(&headers)["rast_session"])
+    };
+    let visitor = enter(true).await;
+    let (status, _, me) = server
+        .request("GET", "/api/auth/me", None, with_cookie(&visitor))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    let (status, _, _) = server
+        .request("GET", "/api/users", None, with_cookie(&visitor))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The host's own browser cannot visit itself.
+    let (_, _, made) = server
+        .request(
+            "POST",
+            "/api/visits",
+            Some(json!({"name": "Me"})),
+            host.headers_with_csrf(),
+        )
+        .await;
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/visit/enter",
+            Some(json!({"ticket": made["ticket"]})),
+            host.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _, _) = server
+        .request("POST", "/api/auth/logout", None, host.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = server
+        .request("GET", "/api/auth/me", None, with_cookie(&visitor))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, headers, body) = server
+        .request("POST", "/api/visit/leave", None, with_cookie(&visitor))
+        .await;
+    assert_eq!(body["home"], false);
+    assert_eq!(cookies_set(&headers)["rast_session"], "");
+}

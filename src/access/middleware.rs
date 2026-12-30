@@ -164,6 +164,11 @@ mod tests {
             "/api/system",
             "says less to those who are not administrators",
         ),
+        (
+            "/api/visit",
+            "public: the ticket the account's page got, once",
+        ),
+        ("/api/visits", "the account's own visitors"),
         ("/api/webstorage", "asks about the app it belongs to"),
         ("/api/{segment}", "an app package's own rule"),
     ];

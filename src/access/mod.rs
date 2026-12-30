@@ -823,6 +823,18 @@ pub async fn app_access(pool: &SqlitePool, user: &AuthUser, app_id: &str) -> App
             fallback: "not-installed".into(),
         });
     }
+    // A visitor has what the account opened to them (auth::visit).
+    if crate::auth::visit::of(&user.session_id)
+        .is_some_and(|scope| !crate::auth::visit::opens(&scope, app_id))
+    {
+        return Ok(AppAccess {
+            app_id: app_id.to_string(),
+            allowed: false,
+            read_only: false,
+            sources: Vec::new(),
+            fallback: "visitor".into(),
+        });
+    }
     if user.is_admin() {
         return Ok(AppAccess {
             app_id: app_id.to_string(),
@@ -1272,7 +1284,7 @@ pub async fn event_allowed(
     kind: &str,
     data: &serde_json::Value,
 ) -> bool {
-    if user.is_admin() {
+    if user.is_admin() && crate::auth::visit::of(&user.session_id).is_none() {
         return true;
     }
     match event_app(kind, data) {

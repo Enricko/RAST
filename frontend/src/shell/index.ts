@@ -19,6 +19,7 @@ import { applyDocumentBrand, setDocumentTitle, setFavicon } from "./brand";
 import { startDesktop } from "./desktop";
 import { forcePasswordChange } from "./dialogs";
 import type { DesktopController, SessionSnapshot, ShellDeps } from "./shared";
+import { hearVisits, onVisit } from "./visit-news";
 
 /**
  * The app whose window alone this page shows: `?window=<appId>` in a session
@@ -65,11 +66,29 @@ export async function boot(root: HTMLElement): Promise<void> {
   let desktop: DesktopController | null = null;
   let pendingRestore: SessionSnapshot | null = null;
   let handlingLostSession = false;
+  /** This page shows somebody else's desktop, for as long as they allow. */
+  let visiting = false;
+  const goHome = (how: "left" | "ended"): void => {
+    desktop?.dispose();
+    desktop = null;
+    events.stop();
+    void import("./visit").then((visit) => visit.goHome(root, how));
+  };
+  // Another tab went onto somebody's desktop: the browser is signed in there now.
+  hearVisits((at) => {
+    if (visiting) return;
+    if (at === null) window.location.reload();
+    else void import("./visit").then((visit) => visit.pause(root, at));
+  });
 
   // Package Center apps are known before the desktop opens saved windows.
   let signIn = 0;
-  const onAuthenticated = (me: MeResponse): void => {
+  const onAuthenticated = async (me: MeResponse): Promise<void> => {
     handlingLostSession = false;
+    if (me.visit && !visiting) {
+      visiting = true;
+      (await import("./visit")).begin(me);
+    }
     // A domain for people with an account sent this visitor here to sign in.
     const back = enterAddress(window.location.search);
     if (back && !me.user.mustChangePassword && !me.mustSetupTwoFactor) {
@@ -94,10 +113,12 @@ export async function boot(root: HTMLElement): Promise<void> {
       restore: pendingRestore,
       solo: soloApp(me),
       onSignedOut: (notice) => {
+        if (visiting) return goHome("left");
         pendingRestore = null;
         showLogin(notice);
       },
       onSessionRevoked: (reason) => {
+        if (visiting) return goHome("ended");
         if (handlingLostSession) return;
         handlingLostSession = true;
         pendingRestore = null;
@@ -109,6 +130,7 @@ export async function boot(root: HTMLElement): Promise<void> {
       },
     });
     pendingRestore = null;
+    if (me.visit) void import("./visit").then((visit) => visit.visitPanel(root, me));
   };
 
   const showLogin = (notice?: string): void => {
@@ -127,6 +149,7 @@ export async function boot(root: HTMLElement): Promise<void> {
   };
 
   api.onSessionLost(() => {
+    if (visiting) return goHome("ended");
     if (!desktop || handlingLostSession) return;
     handlingLostSession = true;
     // Preserve the workspace: remember which apps were open, then re-open them
@@ -149,12 +172,14 @@ export async function boot(root: HTMLElement): Promise<void> {
   }
 
   if (!bootstrap.authenticated) {
-    showLogin();
+    // A visit that ended while no page was open: one's own sign-in may be back.
+    if (onVisit()) goHome("ended");
+    else showLogin();
     return;
   }
   try {
     const me = await api.get<MeResponse>("/api/auth/me");
-    onAuthenticated(me);
+    await onAuthenticated(me);
   } catch (error) {
     if (error instanceof ApiError && (error.isUnauthorized || error.isForbidden)) {
       showLogin();

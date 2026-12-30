@@ -500,6 +500,7 @@ async fn show(
 ) {
     let mut session_check = tokio::time::interval(SESSION_CHECK);
     session_check.tick().await;
+    let mut events = state.events.subscribe();
     let (page, hands) = viewer.hands();
     // One at a time: the shell's output goes on while it waits.
     let mut hand: Option<Hand> = None;
@@ -530,7 +531,7 @@ async fn show(
                 }
                 None => break,
             },
-            _ = session_check.tick() => {
+            () = crate::auth::session::check_due(&mut session_check, &mut events, user.id) => {
                 let allowed = match mode {
                     Mode::Root => still_admin(state, user).await,
                     Mode::Sandbox => {

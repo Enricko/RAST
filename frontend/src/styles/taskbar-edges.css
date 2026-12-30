@@ -215,7 +215,7 @@
 
 .desktop .toast-center {
   right: calc(var(--desk-right) + 16px);
-  bottom: calc(var(--desk-bottom) + 16px);
+  bottom: calc(var(--desk-bottom) + var(--corner-h, 0px) + 16px);
 }
 
 @container rast-stage (max-width: 820px) {
@@ -233,7 +233,7 @@
   .desktop .toast-center {
     left: calc(var(--desk-left) + 8px);
     right: calc(var(--desk-right) + 8px);
-    bottom: calc(var(--desk-bottom) + 8px);
+    bottom: calc(var(--desk-bottom) + var(--corner-h, 0px) + 8px);
   }
 }
 

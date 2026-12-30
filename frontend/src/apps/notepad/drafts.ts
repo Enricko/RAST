@@ -104,6 +104,18 @@ function strip(row: Row): Draft {
   return draft;
 }
 
+/** Drafts of an account whose desktop somebody visited in this browser go with the visit. */
+export async function forgetDrafts(owner: string): Promise<void> {
+  const db = await openDb().catch(() => null);
+  if (!db) return;
+  try {
+    const store = db.transaction(STORE, "readwrite").objectStore(STORE);
+    for (const key of await done(store.index("owner").getAllKeys(owner))) await done(store.delete(key));
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * The drafts of account `owner`. Without IndexedDB (a private window that
  * refuses it) they live in memory, which still covers switching tabs.

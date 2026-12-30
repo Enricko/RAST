@@ -45,6 +45,8 @@ export interface MeResponse {
   window?: boolean;
   /** The one app a window session opens (host API 8). */
   windowApp?: string;
+  /** Somebody else works on this account's desktop here, by this name (docs/API.md, Visits). */
+  visit?: { name: string };
   /** Sign out after this many minutes without input; 0 = never (Control Panel → Security). */
   idleLogoutMinutes?: number;
 }
@@ -219,6 +221,8 @@ export interface AppPermission {
   readOnly: boolean;
   /** False when the app was uninstalled in App Center (closed for everyone). */
   installed?: boolean;
+  /** Closed to whoever visits this account's desktop. */
+  closed?: boolean;
 }
 
 export interface Permissions {

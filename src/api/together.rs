@@ -226,10 +226,16 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
     if !csrf::verify_token(&start.csrf, &state.secrets, &user.session_id) || !page_id(&start.page) {
         return close(socket, "session").await;
     }
+    let visit = crate::auth::visit::of(&user.session_id);
+    let visitor = visit.is_some();
     let arrival = Arrival {
         page: start.page,
         session: user.session_id.clone(),
-        name: label(&start.name, MAX_LABEL),
+        // A visitor goes by the name the account let in.
+        name: match visit {
+            Some(visit) => visit.name,
+            None => label(&start.name, MAX_LABEL),
+        },
         device: label(&start.device, MAX_LABEL),
         color: start.color,
         visible: start.visible,
@@ -279,7 +285,7 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
                         tokio::time::sleep(Duration::from_secs(1).saturating_sub(second.elapsed())).await;
                     }
                     match serde_json::from_str(text.as_str()) {
-                        Ok(word) => take(&state, &seat, word).await,
+                        Ok(word) => take(&state, &seat, visitor, word).await,
                         // A newer page's word, or none: the rest goes on.
                         Err(error) => tracing::debug!(user = user.id, %error, "not a word of the live desktop"),
                     }
@@ -334,7 +340,8 @@ async fn settle(mut sending: tokio::task::JoinHandle<()>) {
     }
 }
 
-async fn take(state: &AppState, seat: &Seat, word: Word) {
+/// `visitor`: somebody who visits the account's desktop (`auth::visit`).
+async fn take(state: &AppState, seat: &Seat, visitor: bool, word: Word) {
     let room = &seat.room;
     let p = seat.p;
     if !room.is_here(p) {
@@ -360,7 +367,11 @@ async fn take(state: &AppState, seat: &Seat, word: Word) {
         Word::Forget { k } if key(&k) => room.give_up(p, &k),
         Word::In { k } if k.as_deref().is_none_or(key) => room.typing(p, k.as_deref()),
         Word::Me(mut update) => {
-            update.name = update.name.map(|name| label(&name, MAX_LABEL));
+            // (A visitor keeps the name the account let in.)
+            update.name = update
+                .name
+                .filter(|_| !visitor)
+                .map(|name| label(&name, MAX_LABEL));
             update.focus = update.focus.map(|w| w.filter(|w| window(w)));
             room.update(p, update);
         }
