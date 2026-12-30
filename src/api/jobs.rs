@@ -11,7 +11,7 @@ use sqlx::Row;
 
 use crate::{
     audit::{self, AuditLog},
-    auth::AuthUser,
+    auth::{visit, AuthUser},
     error::{AppError, AppResult},
     jobs::job_json,
     state::AppState,
@@ -64,9 +64,11 @@ pub async fn list_jobs(
         (total, rows)
     } else {
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM jobs WHERE user_id = ? AND (? = '' OR status = ?)",
+            "SELECT COUNT(*) FROM jobs WHERE user_id = ? AND (? = 0 OR kind LIKE 'file.%')
+             AND (? = '' OR status = ?)",
         )
         .bind(user.id)
+        .bind(user.visit.is_some())
         .bind(status_filter)
         .bind(status_filter)
         .fetch_one(&state.db)
@@ -74,10 +76,12 @@ pub async fn list_jobs(
         let rows = sqlx::query(
             "SELECT id, kind, status, progress, total, message, user_id, username, created_at,
                     started_at, finished_at, error
-             FROM jobs WHERE user_id = ? AND (? = '' OR status = ?)
+             FROM jobs WHERE user_id = ? AND (? = 0 OR kind LIKE 'file.%')
+             AND (? = '' OR status = ?)
              ORDER BY created_at DESC LIMIT ? OFFSET ?",
         )
         .bind(user.id)
+        .bind(user.visit.is_some())
         .bind(status_filter)
         .bind(status_filter)
         .bind(per_page)
@@ -120,7 +124,9 @@ pub async fn get_job(
         .await?
         .ok_or(AppError::NotFound("job not found"))?;
     let owner = job.get("userId").and_then(|v| v.as_i64());
-    if !user.is_admin() && owner != Some(user.id) {
+    let kind = job.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let closed = user.visit.is_some() && !visit::is_file_job(kind);
+    if closed || (!user.is_admin() && owner != Some(user.id)) {
         return Err(AppError::NotFound("job not found"));
     }
     Ok(Json(job))
@@ -149,7 +155,7 @@ pub async fn cancel_job(
     }
     // A visitor's part in the account's jobs is that in its files.
     let kind = job.get("kind").and_then(Value::as_str).unwrap_or_default();
-    if user.visit.is_some() && !kind.starts_with("file.") {
+    if user.visit.is_some() && !visit::is_file_job(kind) {
         return Err(AppError::Forbidden("a visitor cannot stop this"));
     }
     let cancelled = state.jobs.cancel(&id);

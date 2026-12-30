@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::changes::SessionChanges;
 use crate::{
-    api::desktop::{DesktopSession, SavedDialog},
+    api::desktop::{DesktopSession, SavedDialog, MAX_WINDOWS},
     auth::visit::{opens, Scope},
 };
 
@@ -73,9 +73,10 @@ pub fn keys(session: Option<&DesktopSession>, scope: &Scope) -> HashSet<String> 
 /// The session as a visitor gets it.
 pub fn session_for(session: Option<&DesktopSession>, scope: &Scope) -> Option<DesktopSession> {
     let mut session = session?.clone();
+    let closed = keys(Some(&session), scope);
     session
         .windows
-        .retain(|window| opens(scope, &window.app_id));
+        .retain(|window| !closed.contains(&window.key));
     session.dialogs.clear();
     if let Some(focused) = &session.focused {
         if !session.windows.iter().any(|window| window.key == *focused) {
@@ -136,9 +137,22 @@ pub fn changes_from(
 ) -> SessionChanges {
     let closed = keys(session, scope);
     let mut taken = changes_for(changes, &closed, scope);
+    // New windows take free places: those at the bottom would give way.
+    let there = |key: &str| {
+        let mut windows = session.iter().flat_map(|session| &session.windows);
+        windows.any(|window| window.key == key)
+    };
+    let count = session.map_or(0, |session| session.windows.len());
+    let mut free = MAX_WINDOWS.saturating_sub(count);
+    taken.windows.retain(|window| {
+        there(&window.key) || {
+            let fits = free > 0;
+            free = free.saturating_sub(1);
+            fits
+        }
+    });
     if let (Some(order), Some(session)) = (&mut taken.order, session) {
-        let there = |key: &String| session.windows.iter().any(|window| window.key == *key);
-        let (known, new): (Vec<String>, Vec<String>) = order.drain(..).partition(there);
+        let (known, new): (Vec<String>, Vec<String>) = order.drain(..).partition(|key| there(key));
         let mut known = known.into_iter();
         // The places of open windows get them in the visitor's order.
         for window in &session.windows {
@@ -251,6 +265,17 @@ mod tests {
     }
 
     #[test]
+    fn a_visitor_pushes_no_window_out() {
+        let windows: Vec<Value> = (0..MAX_WINDOWS)
+            .map(|i| json!({"key": format!("n{i}"), "appId": "notepad"}))
+            .collect();
+        let asked: SessionChanges = serde_json::from_value(json!({ "windows": windows })).unwrap();
+        let there = session();
+        let taken = changes_from(&asked, Some(&there), &scope(false));
+        assert_eq!(taken.windows.len(), MAX_WINDOWS - there.windows.len());
+    }
+
+    #[test]
     fn no_window_shows_a_visitor_the_servers_own_files() {
         for path in [
             "/server",
@@ -292,5 +317,7 @@ mod tests {
         let mut there = session();
         there.windows[0].params = Some(json!({"path": "/server/etc"}));
         assert!(keys(Some(&there), &scope(true)).contains("fs"));
+        let seen = session_for(Some(&there), &scope(true)).unwrap();
+        assert!(seen.windows.iter().all(|window| window.key != "fs"));
     }
 }

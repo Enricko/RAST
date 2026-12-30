@@ -823,7 +823,7 @@ async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
         session_id: user.session_id.clone(),
         quota_bytes,
         must_change_password: must_change != 0,
-        visit: None,
+        visit: user.visit.clone(),
     };
     if current.username != user.username
         || current.display_name != user.display_name

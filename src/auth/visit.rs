@@ -308,17 +308,62 @@ const NEVER: &[&str] = &[
     "phpmyadmin",
     access::SERVER_FILES,
 ];
-/// Closed on an administrator's desktop as well. The account's own pages show
-/// what a visitor opens, and there these work with administrator rights.
-const NEVER_THERE: &[&str] = &["terminal", "agent", "db"];
+/// With the account's own apps, on an administrator's desktop: these only.
+/// The account's pages show what a visitor opens, and there an app works with
+/// administrator rights.
+const THERE: &[&str] = &[
+    "mail",
+    crate::codeserver::APP_ID,
+    crate::codeserver::EDITOR.app_id,
+    crate::circuit::APP_ID,
+    BROWSER,
+];
+const BROWSER: &str = "web-browser";
 
 /// Whether a visitor may use this app. An app nobody thought of here is one
-/// of the account's own apps: open with those only.
+/// of the account's own apps: open with those, and on nobody's desktop who is
+/// an administrator.
 pub fn opens(scope: &Scope, app_id: &str) -> bool {
-    if NEVER.contains(&app_id) || (scope.admin && NEVER_THERE.contains(&app_id)) {
-        return false;
+    if FILES.contains(&app_id) {
+        return true;
     }
-    scope.full || FILES.contains(&app_id)
+    let own = if scope.admin {
+        THERE.contains(&app_id)
+    } else {
+        !NEVER.contains(&app_id)
+    };
+    scope.full && own
+}
+
+/// Whether a visitor hears an event of this kind: those of the desktop and of
+/// files, and those of open apps, whose kinds begin with their name.
+pub fn hears(scope: &Scope, kind: &str, data: &serde_json::Value) -> bool {
+    match kind {
+        "hello" | "ping" | "resync" | "notice" | "monitor" | "access.changed"
+        | "appearance.changed" | "prefs.changed" | "session.changed" | "session.revoked"
+        | "desktop.session" | "desktop.pages" => return true,
+        "links.changed" => return false,
+        _ => {}
+    }
+    let (family, _) = kind.split_once('.').unwrap_or((kind, ""));
+    match family {
+        // Of the account's jobs, those with files.
+        "job" => data["kind"].as_str().is_some_and(is_file_job),
+        "file" | "files" => true,
+        "code" => opens(scope, crate::codeserver::APP_ID),
+        "webbrowser" => opens(scope, BROWSER),
+        family => match access::event_app(kind, data) {
+            Some(app) => opens(scope, app),
+            None => {
+                access::is_app_id(family) && !access::app_admin_only(family) && opens(scope, family)
+            }
+        },
+    }
+}
+
+/// Whether a job is one of File Station's.
+pub fn is_file_job(kind: &str) -> bool {
+    kind.starts_with("file.")
 }
 
 /// What a visitor may ask of the routes under `/api/<name>`.
@@ -337,14 +382,13 @@ enum Gate {
 fn gate(name: &str) -> Option<Gate> {
     Some(match name {
         "access" | "appearance" | "appfiles" | "appweb" | "bootstrap" | "desktop" | "events"
-        | "files" | "fonts" | "jobs" | "monitor" | "notifications" | "prefs" | "public"
-        | "webstorage" => Gate::Open,
-        "appguests" | "appsites" | "system" => Gate::Read,
-        "ai" | "android" | "circuit-studio" | "code" | "dbstudio" | "domains" | "links"
-        | "logs" | "mail" | "mysql" | "rast-code" | "terminal" => Gate::Full,
-        "alerts" | "apps" | "auth" | "backups" | "docker" | "groups" | "hardware" | "network"
-        | "overload" | "packages" | "phpmyadmin" | "security" | "settings" | "setup" | "shares"
-        | "studio" | "users" | "visit" | "visits" => Gate::Never,
+        | "files" | "fonts" | "jobs" | "monitor" | "prefs" | "public" | "webstorage" => Gate::Open,
+        "appguests" | "appsites" | "notifications" | "system" => Gate::Read,
+        "ai" | "android" | "circuit-studio" | "code" | "dbstudio" | "logs" | "mail" | "mysql"
+        | "rast-code" | "terminal" => Gate::Full,
+        "alerts" | "apps" | "auth" | "backups" | "docker" | "domains" | "groups" | "hardware"
+        | "links" | "network" | "overload" | "packages" | "phpmyadmin" | "security"
+        | "settings" | "setup" | "shares" | "studio" | "users" | "visit" | "visits" => Gate::Never,
         _ => return None,
     })
 }
@@ -381,6 +425,7 @@ pub fn allows(scope: &Scope, method: &Method, path: &str) -> bool {
         Some(Gate::Read) => read,
         Some(Gate::Full) => scope.full,
         Some(Gate::Never) => false,
+        None if name == "webbrowser" => opens(scope, BROWSER),
         None => opens(scope, name),
     }
 }
@@ -518,24 +563,76 @@ mod tests {
                 "/code/",
                 "/api/code/start",
                 "/api/rast-code/x",
-                "/api/web-browser/x",
-                "/api/some-app-of-later/x",
+                "/api/webbrowser/x",
                 "/api/mail/send",
-                "/api/links",
-                "/api/logs",
-                "/api/domains/enter",
             ] {
                 assert_eq!(allows(&budi, &get, path), full, "GET {path}");
                 assert_eq!(allows(&budi, &post, path), full, "POST {path}");
             }
             assert!(!opens(&budi, access::SERVER_FILES) && opens(&budi, "files"));
-            // On the desktop of somebody who is no administrator these are theirs.
+            // On the desktop of somebody who is no administrator, these are theirs.
             let theirs = Scope {
                 admin: false,
-                ..budi
+                ..budi.clone()
             };
-            assert_eq!(allows(&theirs, &get, "/api/terminal/sessions"), full);
-            assert_eq!(allows(&theirs, &post, "/api/ai/conversations"), full);
+            for path in [
+                "/api/terminal/sessions",
+                "/api/ai/conversations",
+                "/api/db/servers",
+                "/api/logs",
+                "/api/mysql/databases",
+                "/api/some-app-of-later/x",
+            ] {
+                assert!(!allows(&budi, &get, path), "GET {path}");
+                assert_eq!(allows(&theirs, &get, path), full, "GET {path}");
+                assert_eq!(allows(&theirs, &post, path), full, "POST {path}");
+            }
+            // What would be left behind: a link, a ticket to a domain.
+            for path in ["/api/links", "/api/links/rules", "/api/domains/enter"] {
+                assert!(!allows(&theirs, &get, path), "GET {path}");
+                assert!(!allows(&theirs, &post, path), "POST {path}");
+            }
+            // An administrator's page would open these.
+            for app in ["android", "mysql", "db", "logs", "terminal", "agent", "x"] {
+                assert!(!opens(&budi, app), "{app}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_visitor_hears_of_the_desktop_and_of_open_apps() {
+        let none = serde_json::Value::Null;
+        for (full, admin) in [(false, true), (true, true), (true, false)] {
+            let budi = Scope {
+                full,
+                admin,
+                ..scope(full)
+            };
+            let hears = |kind: &str| hears(&budi, kind, &none);
+            for kind in ["desktop.session", "file.changed", "session.changed"] {
+                assert!(hears(kind), "{kind}");
+            }
+            for kind in [
+                "desktop.request",
+                "notification.created",
+                "pro.changed",
+                "remote.live",
+                "studio.changed",
+                "security.changed",
+                "docker.changed",
+                "links.changed",
+                "visits.changed",
+                "something.new",
+            ] {
+                assert!(!hears(kind), "{kind}");
+            }
+            assert_eq!(hears("mail.changed"), full);
+            assert_eq!(hears("webbrowser.tab"), full);
+            assert_eq!(hears("ai.message"), full && !admin);
+            let job = |kind: &str| serde_json::json!({ "kind": kind });
+            assert!(super::hears(&budi, "job.progress", &job("file.copy")));
+            assert!(!super::hears(&budi, "job.progress", &job("backup.create")));
+            assert!(!super::hears(&budi, "job.done", &job("studio.deploy")));
         }
     }
 

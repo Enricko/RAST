@@ -93,15 +93,21 @@ that it goes on, together with the sign-in that made it, after 12 hours, or
 when RAST restarts.
 
 A visitor reaches the account's files, with File Station, Notepad, WordCraft
-and PdfCraft, and the Resource Monitor. A `full` visit also opens its other
-apps, such as Mail, VS Code and RAST Code. Nobody is an administrator during a
-visit, also on an administrator's desktop: the account's sign-in, users,
-groups, shares, settings, security, network, updates, App Center, Docker,
-backups, Server folders, RAST Remote, RAST Pro and RAST Deploy stay closed. On
-an administrator's desktop Terminal, RAST AI and RAST DB Studio stay closed as
-well. What a visitor sends about a window of a closed app, or one that shows
-the server's own files, is left out, and they hear nothing of it: the
-account's pages would repeat it with the account's rights.
+and PdfCraft, and the Resource Monitor. A `full` visit also opens the
+account's other apps; on an administrator's desktop these are Mail, VS Code,
+RAST Code, RAST Circuit Studio and RAST Browser. VS Code and RAST Code have a
+terminal: it runs in the account's own container, with its files and network,
+and programs started there go on after the visit. So make a visit `full` only
+for somebody trusted with that.
+
+Nobody is an administrator during a visit, also on an administrator's desktop.
+Closed to every visitor: the account's sign-in, users, groups, shares, share
+links, settings, security, network, updates, App Center, Docker, backups,
+Server folders, tickets for domains, notifications, RAST Remote, RAST Pro and
+RAST Deploy. What a visitor sends about a window of a closed app, or one that
+shows the server's own files, is left out, and they hear nothing of it: the
+account's pages would repeat it with the account's rights. Of events they get
+those of the desktop, of files and of open apps (`visit::hears`).
 `GET /api/auth/me` has `visit: {name}`, and `closed: true` for each closed app.
 Activity Logs name both: `ani (Budi visiting)`.
 

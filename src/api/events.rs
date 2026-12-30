@@ -29,7 +29,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     access,
-    auth::{self, session, window::WindowScope, AuthUser},
+    auth::{self, session, visit, window::WindowScope, AuthUser},
     db,
     state::AppState,
 };
@@ -285,6 +285,12 @@ async fn deliverable(
     window: Option<&WindowScope>,
     event: crate::events::Event,
 ) -> Option<Event> {
+    // Somebody who visits the desktop hears of it and of what is open to
+    // them, and carries out nothing that apps ask of the account's pages.
+    let visitor = user.visit.as_deref();
+    if visitor.is_some_and(|scope| !visit::hears(scope, &event.kind, &event.data)) {
+        return None;
+    }
     // An app window's session hears its own app's events and nothing else
     // of the account's.
     if let Some(scope) = window {
@@ -314,12 +320,6 @@ async fn deliverable(
     // inventory and the GPUs' identity per connection with the account's
     // *current* role and Applications access (cached, generation-aware), so a revocation applies to the very
     // next sample without reconnecting.
-    // Somebody who visits the desktop hears of the windows open to them, and
-    // carries out nothing that apps ask of the account's pages.
-    let visitor = user.visit.as_deref();
-    if visitor.is_some() && event.kind == "desktop.request" {
-        return None;
-    }
     let payload = if let (Some(scope), "desktop.session") = (visitor, event.kind.as_str()) {
         let mut data = event.data.clone();
         crate::together::closed::cut(&mut data["session"], scope);

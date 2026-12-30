@@ -295,19 +295,16 @@ struct Person {
     out: Arc<Outbox>,
     /// Somebody who visits this desktop.
     visitor: Option<Scope>,
-    /// For them: the windows closed to them (`None` until they have the
-    /// session: all of them), and those they see.
-    closed: Option<HashSet<String>>,
+    /// For them: the windows closed to them, and those they see. (None until
+    /// they have the session.)
+    closed: HashSet<String>,
     seen: HashSet<String>,
 }
 
 impl Person {
+    /// (A window nobody saved yet may be any app's: closed until it is there.)
     fn is_shut(&self, window: &str) -> bool {
-        self.visitor.is_some()
-            && self
-                .closed
-                .as_ref()
-                .is_none_or(|closed| closed.contains(window))
+        self.visitor.is_some() && !self.seen.contains(window)
     }
 }
 
@@ -405,7 +402,7 @@ impl Inside {
     fn close_windows(&mut self, session: Option<&DesktopSession>) {
         for person in &mut self.people {
             if let Some(scope) = &person.visitor {
-                person.closed = Some(closed::keys(session, scope));
+                person.closed = closed::keys(session, scope);
             }
         }
     }
@@ -416,7 +413,7 @@ impl Inside {
             person.seen = session
                 .into_iter()
                 .flat_map(|session| &session.windows)
-                .filter(|window| !person.is_shut(&window.key))
+                .filter(|window| !person.closed.contains(&window.key))
                 .map(|window| window.key.clone())
                 .collect();
         }
@@ -442,7 +439,7 @@ impl Inside {
                 }
                 continue;
             };
-            let closed = person.closed.get_or_insert_with(HashSet::new);
+            let closed = &person.closed;
             let sees: HashSet<String> = session
                 .windows
                 .iter()
@@ -586,7 +583,7 @@ impl Room {
             session: arrival.session,
             out: out.clone(),
             visitor: arrival.visitor,
-            closed: None,
+            closed: HashSet::new(),
             seen: HashSet::new(),
         });
         Some((who.p, out))
@@ -1235,11 +1232,14 @@ impl Seat {
             }
             hello["people"] = json!(people);
         }
-        let held: Vec<(String, u32)> = lock(&self.room.inside)
-            .held
-            .iter()
-            .map(|(w, p)| (w.clone(), *p))
-            .collect();
+        let held: Vec<(String, u32)> = {
+            let inside = lock(&self.room.inside);
+            let me = inside.people.iter().find(|person| person.who.p == self.p);
+            let held = inside.held.iter();
+            held.filter(|(w, _)| me.is_none_or(|me| !me.is_shut(w)))
+                .map(|(w, p)| (w.clone(), *p))
+                .collect()
+        };
         hello["held"] = json!(held);
         // Said while the session is held: every change after it comes after.
         self.out.say(&hello);

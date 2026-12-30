@@ -663,7 +663,7 @@ pub(crate) async fn revalidate_actor(pool: &SqlitePool, actor: &AuthUser) -> App
         session_id: actor.session_id.clone(),
         quota_bytes: row.get("quota_bytes"),
         must_change_password: row.get("must_change_password"),
-        visit: None,
+        visit: actor.visit.clone(),
     })
 }
 
