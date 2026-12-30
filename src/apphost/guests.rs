@@ -9,7 +9,9 @@
 //! - the files in the folder of `app.guests.entry` (they are public),
 //! - one WebSocket, `/guest/<app id>/live`, which RAST passes on to
 //!   `app.guests.webSocket` with `X-Rast-Guest: 1` and the visitor's address
-//!   (`super::ws`), on limits of its own, apart from the accounts'.
+//!   (`super::ws`), on limits of its own, apart from the accounts'. Until the
+//!   app says its first word the visitor is a stranger: they have seconds, and
+//!   places apart from those of the guests the app knows.
 //!
 //! Who may do what is the app's to decide: an invitation is a secret that
 //! the app made, which the page takes from its address's `#…` (that part
@@ -54,15 +56,28 @@ fn key(app_id: &str) -> String {
     format!("apps.guests.{app_id}")
 }
 
-/// Whether an administrator opened the app's page, and the app is installed
-/// and has one.
-pub async fn allowed(state: &AppState, app: &App) -> bool {
-    app.spec.guests.is_some()
-        && access::app_installed(&state.db, &app.app_id).await
-        && db::get_setting(&state.db, &key(&app.app_id))
-            .await
-            .as_deref()
-            == Some("1")
+/// Since when (unix milliseconds) the app's page is open: an administrator
+/// allowed it then, and the app is installed and has one. `None`: closed.
+/// The app hears the time, so that an invitation from before it was closed
+/// stays dead when it is allowed again.
+pub async fn allowed_since(state: &AppState, app: &App) -> Option<i64> {
+    app.spec.guests.as_ref()?;
+    if !access::app_installed(&state.db, &app.app_id).await {
+        return None;
+    }
+    let since = db::get_setting(&state.db, &key(&app.app_id)).await?;
+    since.parse().ok().filter(|since| *since > 0)
+}
+
+/// The app was removed: installed again, its page starts closed.
+pub async fn forget(pool: &sqlx::SqlitePool, app_id: &str) {
+    if let Err(error) = sqlx::query("DELETE FROM settings WHERE key = ?")
+        .bind(key(app_id))
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(app = %app_id, %error, "cannot forget who may open the app's page");
+    }
 }
 
 /// A visitor's address as limits count it: one household's IPv6 addresses
@@ -95,7 +110,7 @@ fn too_often(ip: IpAddr) -> Option<Response> {
 
 async fn open_app(state: &AppState, app_id: &str) -> Option<Arc<App>> {
     let app = state.apps.get(app_id)?;
-    allowed(state, &app).await.then_some(app)
+    allowed_since(state, &app).await.map(|_| app)
 }
 
 /// Headers of everything a visitor gets.
@@ -214,9 +229,13 @@ pub async fn live(
     if let Some(refusal) = too_often(ip) {
         return refusal;
     }
-    match open_app(&state, &app_id).await {
-        Some(app) => ws::open_guest(&state, &app, ip, request).await,
-        None => AppError::NotFound("app not found").into_response(),
+    let missing = || AppError::NotFound("app not found").into_response();
+    let Some(app) = state.apps.get(&app_id) else {
+        return missing();
+    };
+    match allowed_since(&state, &app).await {
+        Some(since) => ws::open_guest(&state, &app, ip, since, request).await,
+        None => missing(),
     }
 }
 
@@ -237,7 +256,7 @@ async fn the_app(state: &AppState, user: &AuthUser, app_id: &str) -> AppResult<A
 
 async fn view(state: &AppState, app: &App) -> Value {
     json!({
-        "allowed": allowed(state, app).await,
+        "allowed": allowed_since(state, app).await.is_some(),
         "path": format!("/guest/{}", app.app_id),
         "origin": state.config.public_url.as_deref().map(|url| url.trim_end_matches('/')),
     })
@@ -270,8 +289,13 @@ pub async fn put(
     Json(change): Json<Change>,
 ) -> AppResult<Json<Value>> {
     let app = the_app(&state, &admin.0, &app_id).await?;
-    let value = if change.allowed { "1" } else { "0" };
-    db::set_setting(&state.db, &key(&app.app_id), value).await?;
+    let value = match (change.allowed, allowed_since(&state, &app).await) {
+        (false, _) => 0,
+        // Said twice, it changes nothing for those who were invited since.
+        (true, Some(since)) => since,
+        (true, None) => db::now_ms(),
+    };
+    db::set_setting(&state.db, &key(&app.app_id), &value.to_string()).await?;
     audit::record_with_events(
         &state.db,
         &state.events,

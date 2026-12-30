@@ -308,13 +308,21 @@ looks at no cookie, and has no API for it but one WebSocket,
   and gets `{"type":"rast.ready"}`. From then on messages pass unchanged, up to
   512 KiB from the page and 1 MiB to it.
 - The app's server gets the upgrade at `webSocket` with `X-Rast-Token`,
-  `X-Rast-Guest: 1` and `X-Rast-Client-Ip`, and without `X-Rast-User`. An
-  account's request to the same path has `X-Rast-User` and never
-  `X-Rast-Guest`: the server checks for it.
-- 6 connections for one address (one /64 of IPv6), 16 for one app and for the
-  server, apart from the accounts'; 60 pages and connections in 5 minutes for
-  one address, then 429.
+  `X-Rast-Guest: 1`, `X-Rast-Client-Ip` and `X-Rast-Guests-Since`, and without
+  `X-Rast-User`. An account's request to the same path has `X-Rast-User` and
+  never `X-Rast-Guest`: the server checks for it.
+- **The server's first message says that it knows the guest.** Until then the
+  visitor is a stranger with 8 seconds in all, so the server says nothing to
+  somebody whose secret is wrong but that, and closes. 48 strangers and 16 known
+  guests fit in the server, apart from the accounts' connections and from each
+  other; 8 connections for one address (one /64 of IPv6), and 60 pages and
+  connections in 5 minutes, then 429. When 16 are inside, the next one is closed
+  with 1013.
 - Closing the page for guests ends open connections with 4403.
+  `X-Rast-Guests-Since` is when an administrator allowed it (unix
+  milliseconds): the server refuses secrets made before that, so that a link
+  from before it was closed stays dead when it is allowed again. Removing the
+  app closes its page.
 
 **The app decides who may do what.** Anybody may open the address, so the server
 gives nothing away until the page names a secret that the app made: at least 128

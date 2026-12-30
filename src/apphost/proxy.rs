@@ -242,10 +242,12 @@ pub(super) fn insert_identity(headers: &mut HeaderMap, app: &App, user: &AuthUse
 }
 
 /// The same for somebody without an account (`super::guests`): the app hears
-/// that it is a guest, and no account's name.
-pub(super) fn insert_guest(headers: &mut HeaderMap, app: &App, ip: &str) {
+/// that it is a guest, and no account's name. `since`: when an administrator
+/// allowed guests.
+pub(super) fn insert_guest(headers: &mut HeaderMap, app: &App, ip: &str, since: i64) {
     insert(headers, "x-rast-token", &app.token);
     insert(headers, "x-rast-guest", "1");
+    insert(headers, "x-rast-guests-since", &since.to_string());
     insert(headers, "x-rast-client-ip", ip);
 }
 
