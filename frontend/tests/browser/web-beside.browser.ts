@@ -305,6 +305,61 @@ async function run(): Promise<void> {
     await done();
   }
 
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, done } = await pair(engine);
+    const texts = async (): Promise<string[]> => (await one.app()).documents.map((doc) => doc.text.slice(0, 16));
+    files.put("/note.txt", "a note");
+    // A file for the document that is open is no document.
+    one.picks(true);
+    await one.answers("/note.txt");
+    check(`${name}: a file put into the document is saved in it`, await until(() => files.all.get("/letter.txt")!.text.startsWith("a note, line 1")), files.all.get("/letter.txt")!.text.slice(0, 20));
+    await wait(3_000);
+    check(`${name}: and the window stays about that one`, one.title === "letter.txt — WordCraft" && one.states.at(-1)?.path === "/letter.txt" && (await one.app()).documents.length === 1, [one.title, one.states]);
+    // Opened by the app's own Open.
+    one.picks();
+    await one.answers("/note.txt");
+    check(`${name}: one that the app opens is`, (await until(() => one.title === "note.txt — WordCraft")) && (await one.app()).front.text === "a note", one.title);
+    // Again, and it changed meanwhile: there is one of it, as the file is now.
+    await wait(1_500);
+    files.put("/note.txt", "a newer note");
+    one.picks();
+    await one.answers("/note.txt");
+    await wait(2_500);
+    check(`${name}: opened again there is one of it`, (await texts()).join("|") === "a note, line 1\nl|a newer note" && one.title === "note.txt — WordCraft", await texts());
+    // Saved by somebody else while it is on its way.
+    files.slow = 1_500;
+    one.picks();
+    const choosing = one.answers("/note.txt");
+    await wait(1_200);
+    files.put("/note.txt", "the newest note");
+    await choosing;
+    files.slow = 0;
+    check(`${name}: and it is as the others saved it`, (await one.shows("the newest note")) && (await until(() => one.title === "note.txt — WordCraft")), await texts());
+    await wait(2_500);
+    // One that keeps the app busy for a while.
+    files.put("/large.txt", "a large one");
+    one.opensIn(12_000, true);
+    one.picks();
+    await one.answers("/large.txt");
+    one.opensIn(0);
+    one.type("in the large one, ");
+    check(`${name}: one that takes its time is known when it comes`, (await until(() => one.title.endsWith("large.txt — WordCraft"), 20_000)) && (await until(() => files.all.get("/large.txt")!.text === "in the large one, a large one")), [one.title, files.all.get("/large.txt")!.text]);
+    one.open("/note.txt");
+    await until(() => one.title === "note.txt — WordCraft");
+    await wait(2_500);
+    // Again, with words in it that are in no file.
+    one.moved("/note.txt", false);
+    await wait(500);
+    one.type("only here, ");
+    await wait(500);
+    one.picks();
+    await one.answers("/note.txt");
+    await wait(2_500);
+    check(`${name}: what was written in it stays`, (await texts()).filter((text) => !text.startsWith("in the large")).join("|") === "a note, line 1\nl|only here, the n" && (await one.app()).front.dirty && one.title === "• note.txt — WordCraft", [await texts(), one.title]);
+    await done();
+  }
+
   {
     const { files, one, done } = await pair();
     // RAST AI saves the letter, and its person a new document right after.
@@ -366,6 +421,26 @@ async function run(): Promise<void> {
     check("then it is saved", await until(() => files.all.get("/letter.txt")!.text.startsWith("on a line where nothing moves, "), 30_000));
     await wait(1_500);
     check("and nobody is asked any more", leaves() && one.title === "letter.txt — WordCraft", one.title);
+    await done();
+  }
+
+  for (const engine of [true, false]) {
+    const name = engine ? "WordCraft's way" : "PdfCraft's way";
+    const { files, one, done } = await pair(engine);
+    // Opened again as it is now, and they write before it is there.
+    files.put("/other.txt", "another document");
+    one.open("/other.txt");
+    await one.shows("another document");
+    await wait(1_000);
+    files.put("/letter.txt", "the newer letter");
+    one.opensIn(3_000, true);
+    one.open("/letter.txt");
+    await wait(1_000);
+    one.opensIn(0);
+    one.type("early, ");
+    check(`${name}: what is written while it opens is saved`, await until(() => [...files.all.values()].some((file) => file.text.startsWith("early, ")), 12_000), [...files.all].map(([path, file]) => `${path}: ${file.text.slice(0, 20)}`));
+    await wait(2_000);
+    check(`${name}: and nothing else is touched`, files.all.get("/other.txt")!.text.endsWith("another document") && files.all.get("/letter.txt")!.text.endsWith("the newer letter") && !one.title.startsWith("•"), [one.title, ...files.all.keys()]);
     await done();
   }
 

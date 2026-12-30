@@ -130,22 +130,24 @@ test("a save is the document's of that name", () => {
   assert.deepEqual(saved(two, "a.txt", [a, b], { dropped: "a.txt", front: 3 }), [3, undefined, 0]);
   assert.deepEqual(saved(two, "a.txt", [a, b, a2], { front: 3 }), [3, "/2/a.txt", 0]);
   assert.deepEqual(saved(two, "a.txt", [a, b, a2], { front: 1 }), [undefined, undefined, 2]);
-  assert.deepEqual(saved(two, "a.txt", [a, b]), [undefined, undefined, 1]);
+  assert.deepEqual(saved(two, "a.txt", [a, b]), [undefined, undefined, 2]);
   const other = [{ id: 3, name: "a.txt", dirty: false, active: true }];
   assert.deepEqual(saved(other, "a.txt", [a, b, a2], { front: 1 }), [1, "/a.txt", 0]);
   assert.deepEqual(saved(other, "a.txt", [a, b, a2], { front: 2 }), [undefined, undefined, 2]);
 
   // Saved and closed in one go, and never a file of this window.
   assert.deepEqual(saved([{ id: 1, name: "a.txt", dirty: false, active: true }], "a.txt", [a], { dropped: "a.txt", front: 2 }), [2, undefined, 0]);
-  assert.deepEqual(saved([{ id: 1, name: "a.txt", dirty: false, active: true }], "a.txt", [a], { dropped: "a.txt", front: 1 }), [1, "/a.txt", 0]);
+  // (The one in front may have been left for that one and be back.)
+  assert.deepEqual(saved([{ id: 1, name: "a.txt", dirty: false, active: true }], "a.txt", [a], { dropped: "a.txt", front: 1 }), [undefined, undefined, 2]);
 
   // A new one has no name yet: it is not the one that was closed before.
   assert.deepEqual(saved(listed("a.txt", null), "A new letter.docx", [a]), [2, undefined, 0]);
   assert.deepEqual(saved(listed(null, "b.txt"), "A new letter.docx", []), [undefined, undefined, 0]);
   assert.deepEqual(saved([{ id: 5, name: null, dirty: false, active: true }], "a.txt", [a], { front: 1 }), [1, "/a.txt", 0]);
   assert.deepEqual(saved([{ id: 5, name: null, dirty: false, active: true }], "a.txt", [a]), [undefined, undefined, 1]);
-  // One that is saved as another kind of file.
+  // One that is saved as another kind of file. (One of another name is not the one in front.)
   assert.deepEqual(saved(listed("a.txt", "old.doc"), "old.docx", [a, doc("/old.doc")]), [2, "/old.doc", 0]);
+  assert.deepEqual(saved(listed("a.txt", "old.doc"), "new.docx", [a, doc("/old.doc")]), [undefined, undefined, 0]);
 
   // One that was asked to save itself, whatever is in front by then.
   assert.deepEqual(saved(listed("a.txt", "b.txt"), "a.txt", [a, b], { told: 1 }), [1, "/a.txt", 0]);
@@ -163,6 +165,8 @@ test("what the window itself brought forward or closed counts at once", () => {
   docs.moved(2, "a.txt");
   // Their person saves and closes it before the app was asked again.
   assert.equal(docs.savedOne(listed("a.txt"), "a.txt").doc, theirs);
+  // (A second save before the app answered may be the other one's.)
+  assert.equal(docs.savedOne(listed("a.txt"), "a.txt", undefined, docs.now(false)).among?.length, 2);
   docs.moved(1);
   assert.equal(docs.savedOne([1, 2].map((id) => ({ id, name: "a.txt", dirty: false, active: id === 1 })), "a.txt").doc, mine);
   docs.moved(1, null, false);

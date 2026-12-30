@@ -57,8 +57,8 @@ export interface Saved {
   id?: unknown;
   /** What the window knows of it. */
   doc?: Doc | undefined;
-  /** Nobody can tell: of those the app has of that name the window knows these. */
-  among?: Doc[];
+  /** Nobody can tell: it is one of these. */
+  among?: { id: unknown; doc: Doc | undefined }[];
 }
 
 /** What was known at one moment: the app's list, and which files its documents were. */
@@ -116,6 +116,11 @@ export class WebDocuments {
   is(id: unknown, doc: Doc): void {
     if (id === undefined) return this.hand(doc);
     this.known.set(id, doc);
+    this.forget(doc);
+  }
+
+  /** `doc`, which the app was handed, is no longer waited for: it came, or the app made no document of it. */
+  forget(doc: Doc): void {
     const waiting = (this.handed.get(doc.name) ?? []).filter((one) => one.doc !== doc);
     if (waiting.length > 0) this.handed.set(doc.name, waiting);
     else this.handed.delete(doc.name);
@@ -154,9 +159,9 @@ export class WebDocuments {
     this.list = [...rest.map((one) => ({ ...one, active: false })), { ...own, active: true }];
   }
 
-  /** What is known now. */
-  now(): Moment {
-    return { known: new Map(this.known), list: this.list };
+  /** What is known now (`front`: also which one is in front). */
+  now(front = true): Moment {
+    return { known: new Map(this.known), list: front ? this.list : this.list.map((one) => ({ ...one, active: false })) };
   }
 
   /**
@@ -164,7 +169,8 @@ export class WebDocuments {
    * after it (null: the app does not say) and what was known `then`. It is
    * the one it was `told` to save, or the one of that name. Of several it is
    * the one that was in front, as long as it is there still or was closed
-   * with its save: the person may have gone to another one by now.
+   * with its save: the person may have gone to another one by now, or have
+   * been in one that is closed already.
    */
   savedOne(list: readonly AppDocument[] | null, name: string, told: unknown = undefined, then: Moment = this.now()): Saved {
     if (!list) {
@@ -181,18 +187,19 @@ export class WebDocuments {
     const closed = [...new Set(named.filter(([id, called]) => called === name && !isOpen(id)).map(([id]) => id))];
     const maybe = [...open, ...closed];
     if (maybe.length > 0) {
-      const stayed = before === front?.id || closed.includes(before) ? before : undefined;
+      const stayed = closed.includes(before) || (before === front?.id && closed.length === 0) ? before : undefined;
       const sure = [told, stayed].find((id) => id !== undefined && maybe.includes(id));
       if (sure !== undefined) return { id: sure, doc: docOf(sure) };
       // (A new one in front may have that name from now on, and not say so yet.)
       if (maybe.length === 1 && (open.length === 1 || front?.name)) return { id: maybe[0], doc: docOf(maybe[0]) };
-      return { among: maybe.flatMap((id) => docOf(id) ?? []) };
+      return { among: maybe.map((id) => ({ id, doc: docOf(id) })) };
     }
     // A new one has no name yet, and one may be saved as another kind of file.
     if (told !== undefined && isOpen(told)) return { id: told, doc: then.known.get(told) };
     if (before !== undefined && !isOpen(before)) return { id: before, doc: then.known.get(before) };
     const moved = before !== undefined && before !== front?.id;
-    if (!front || moved || (front.name && list.some((one) => !one.name))) return { among: [] };
+    const isOther = front?.name && (stemOf(front.name) !== stemOf(name) || list.some((one) => !one.name));
+    if (!front || moved || isOther) return { among: [] };
     return { id: front.id, doc: this.of(front.id, front.name) };
   }
 
@@ -201,6 +208,8 @@ export class WebDocuments {
     return [...this.known.values(), ...[...this.handed.values()].flat().map(({ doc }) => doc)];
   }
 }
+
+const stemOf = (name: string): string => name.replace(/\.[^.]*$/, "");
 
 /** `name (beside).ext`: a name of its own, no longer than a disk takes. */
 export function numberedName(name: string, beside: number | string): string {

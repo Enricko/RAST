@@ -88,7 +88,9 @@ an `app` section; the `runtime` section is optional:
   the app has another file called `Report.docx`, the one from `/Drafts` is
   handed over as `Report (Drafts).docx`. The app says by its list, asked
   right after a save, which document it was; what stays unclear asks the
-  person where it goes.
+  person where it goes. A file the page's own picker got counts as a
+  document once that list has it, since it may as well be a picture to
+  insert.
   Autosave: a document with a file (opened from the person's files, or
   saved once) saves itself 2 s after the person (or RAST AI) paused, and
   every 30 s while they keep typing. The window finds the document in front

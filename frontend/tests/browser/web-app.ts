@@ -34,7 +34,7 @@ export async function until(so: () => boolean, ms = 8_000): Promise<boolean> {
 const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponent(`<script>
   const engine = ${engine};
   const say = (message, bytes) => parent.postMessage({ rastWeb: 1, ...message }, "*", bytes || []);
-  let documents = [], front = null, next = 1, handed = [], slowly = 0, saving = 0, dialog = false;
+  let documents = [], front = null, next = 1, handed = [], slowly = 0, saving = 0, dialog = false, insert = false;
   const lines = () => front.text.split("\\n");
   const told = () => say({ kind: "dirty", dirty: Boolean(front && front.dirty) });
   const list = () => documents.map((doc) => engine
@@ -112,9 +112,20 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
       say({ kind: "reply", id: data.id, ok: false, error: error.message });
     }
   };
-  onmessage = ({ data }) => {
-    if (data.slowly !== undefined) { slowly = data.slowly; return; }
+  onmessage = ({ data }) => (busy && data.slowly === undefined ? later.push(data) : handle(data));
+  const handle = (data) => {
+    if (data.slowly !== undefined) { slowly = data.slowly; blocks = data.blocks; return; }
     if (data.saving !== undefined && data.go === undefined) { saving = data.saving; return; }
+    if (data.picks !== undefined) { insert = data.picks; say({ kind: "activity" }); return say({ kind: "pick", id: 1, accept: "", multiple: !insert }); }
+    if (data.kind === "picked") {
+      // Files its person chose: into the document, or each as one.
+      for (const { name, bytes } of data.files) {
+        if (!insert) { inTurn(() => { open(name, bytes, true); front = documents.at(-1); told(); }); continue; }
+        front.text = new TextDecoder().decode(bytes) + ", " + front.text;
+        front.dirty = true;
+      }
+      return told();
+    }
     if (data.drop !== undefined) { say({ kind: "activity" }); return fresh(data.drop, data.text); }
     if (data.dialog !== undefined) { dialog = data.dialog; return; }
     if (data.go !== undefined) {
@@ -147,10 +158,16 @@ const appPage = (engine: boolean): string => `data:text/html,${encodeURIComponen
       else answer(data);
     }
   };
-  // What it takes its time to open comes in turn.
-  let line = Promise.resolve(), opening = 0;
+  // What it takes its time to open comes in turn: others go on meanwhile, or wait until it is there, as with the real apps (blocks).
+  let line = Promise.resolve(), opening = 0, blocks = false, busy = false;
+  const later = [];
   const inTurn = (run) => {
     if (!slowly && !opening) return run();
+    if (blocks) {
+      busy = true;
+      setTimeout(() => { busy = false; run(); while (later.length && !busy) handle(later.shift()); }, slowly);
+      return;
+    }
     opening += 1;
     const ms = slowly;
     line = line.then(() => new Promise((done) => setTimeout(() => { opening -= 1; run(); done(); }, ms)));
@@ -315,9 +332,9 @@ export class Screen {
     this.send({ go: to, saving, closing });
   }
 
-  /** The app takes `ms` to open a document from now on. */
-  opensIn(ms: number): void {
-    this.send({ slowly: ms });
+  /** The app takes `ms` to open a document from now on (`blocks`: and does nothing else meanwhile). */
+  opensIn(ms: number, blocks = false): void {
+    this.send({ slowly: ms, blocks });
   }
 
   /** What the app saves comes `ms` after it said that it is saved. */
@@ -328,6 +345,11 @@ export class Screen {
   /** The person drops a file from their computer on the page (null: a new document). */
   drop(name: string | null, text = ""): void {
     this.send({ drop: name, text });
+  }
+
+  /** The person opens a file from the app's own menu, or puts one into their document. */
+  picks(insert = false): void {
+    this.send({ picks: insert });
   }
 
   /** One of the app's dialogs is open, or closed again. */
@@ -386,7 +408,7 @@ export class Screen {
     return dialog();
   }
 
-  /** The person says where it goes (null: they close the dialog). */
+  /** The person says where it goes, or which one they mean (null: they close the dialog). */
   async answers(path: string | null): Promise<void> {
     const dialog = await this.asked();
     const press = (label: RegExp, within: ParentNode = dialog ?? document): void => [...within.querySelectorAll<HTMLButtonElement>("button")].filter((button) => label.test(button.textContent ?? "")).at(-1)?.click();
@@ -395,7 +417,7 @@ export class Screen {
     if (path === null) return press(/^Cancel$/);
     name.value = path;
     name.dispatchEvent(new Event("input", { bubbles: true }));
-    press(/^Save$/);
+    press(/^(Save|Open)$/);
     await wait(400);
     press(/^Replace$/, document);
     await wait(400);

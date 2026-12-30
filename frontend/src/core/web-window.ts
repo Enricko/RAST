@@ -105,6 +105,8 @@ const REST_MS = 800;
 /** How long the app may take to show a document it was handed, a large one longer (this many bytes in a ms). */
 const OPENED_MS = 5_000;
 const OPENED_BYTES = 2_000;
+/** What it got for its file dialog it opens at once, or puts into its document: known after this (and the time a large one takes). */
+const GIVEN_MS = 3_000;
 /** One that took longer is still shown when it comes within this time. */
 const LATE_MS = 60_000;
 /** After a file could not be read again, the next try. */
@@ -267,6 +269,16 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   /** The document being opened: requests wait for it. */
   let opening: Promise<void> = Promise.resolve();
   let onItsWay = 0;
+  /**
+   * What opens, closes or brings forward the app's documents, one after the
+   * other: some of its commands act on the one in front.
+   */
+  let moving: Promise<unknown> = Promise.resolve();
+  function alone<T>(run: () => Promise<T>): Promise<T> {
+    const turn = moving.then(run);
+    moving = turn.catch(() => undefined);
+    return turn;
+  }
   let saving: Promise<void> = Promise.resolve();
   /** Saves on their way to the server. */
   let storing = 0;
@@ -315,6 +327,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   let autoSaving: AutoSave | null = null;
   /** An autosave looks or saves now. */
   let autosaveBusy = false;
+  /** Saves the app is asked about now: which documents they were. */
+  let savesAsked = 0;
   /** When the app last said which documents it has. */
   let listedAt = 0;
   /** A document behind the one in front may have changes of its own. */
@@ -383,6 +397,11 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     ctx.setTitle(next);
   };
   let titled: string | null = null;
+  /** Whether the document in front has changes, by the app's list (undefined: a new one there, or it has none). */
+  function changedBy(front: AppDocument | undefined): void {
+    dirty = front?.dirty === true;
+    dirtySince = dirty ? dirtySince || Date.now() : 0;
+  }
   /** The window is about `doc` now. */
   function showing(doc: Doc): void {
     behindAt = -1;
@@ -546,40 +565,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         elsewhere = next;
         return;
       }
-      // The app may have it open already, behind another one or as it was before.
-      const there = await openAs(next).catch(() => undefined);
+      await alone(() => bring(next, bytes, versionOf(response), by, left, called));
       if (left()) return;
-      const doc: Doc = { name: called ?? there?.doc.name ?? docs.nameFor(cleanFileName(name), next), file: next, was: versionOf(response) };
-      let front = doc;
-      if (there && (keepsWords(there) || (doc.was !== undefined && there.doc.was === doc.was))) {
-        await bringForward(there.id);
-        front = there.doc;
-        dirty = there.dirty;
-      } else if (there) {
-        front = await exchange(there, doc, bytes, true);
-        if (front === there.doc) {
-          // The app takes its time: until it is there they see what the app has of it (see `readAgain`).
-          await bringForward(there.id);
-          if (doc.was) there.doc.newer = there.doc.tried = doc.was;
-          lateUntil = Date.now() + LATE_MS;
-        }
-      } else if (saveWay === undefined && by === "person" && docs.all().length === 0) {
-        // (An app that is starting takes it as soon as it can. Of a second one with the same contents WordCraft would show the first.)
-        docs.hand(doc);
-        bridge.open(doc.name, bytes);
-      } else {
-        const touched = lastActivity;
-        const now = await show(doc, bytes);
-        if (!now) {
-          late = { doc, touched };
-          lateUntil = Date.now() + LATE_MS;
-          return;
-        }
-        front = now;
-      }
-      if (front !== there?.doc) dirty = false;
-      holder = null;
-      showing(front);
       // The app reads it in its next frames.
       await new Promise((resolve) => setTimeout(resolve, 400));
     })()
@@ -592,6 +579,45 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       });
     // Somebody may have saved it while it was on its way.
     void opening.then(() => look());
+  }
+
+  /** Have the app show the file at `next`: these bytes, the version `was`. */
+  async function bring(next: string, bytes: ArrayBuffer, was: number | undefined, by: "person" | "agent" | "screen", left: () => boolean, called?: string): Promise<void> {
+    if (left()) return;
+    // The app may have it open already, behind another one or as it was before.
+    const there = await openAs(next).catch(() => undefined);
+    if (left()) return;
+    const doc: Doc = { name: called ?? there?.doc.name ?? docs.nameFor(cleanFileName(baseName(next)), next), file: next, was };
+    let front = doc;
+    if (there && (keepsWords(there) || (doc.was !== undefined && there.doc.was === doc.was))) {
+      await bringForward(there.id);
+      front = there.doc;
+    } else if (there) {
+      front = await exchange(there, doc, bytes, true);
+      if (front === there.doc) {
+        // The app takes its time: until it is there they see what the app has of it (see `readAgain`).
+        await bringForward(there.id);
+        if (doc.was) there.doc.newer = there.doc.tried = doc.was;
+        lateUntil = Date.now() + LATE_MS;
+      }
+    } else if (saveWay === undefined && by === "person" && docs.all().length === 0) {
+      // (An app that is starting takes it as soon as it can. Of a second one with the same contents WordCraft would show the first.)
+      docs.hand(doc);
+      bridge.open(doc.name, bytes);
+    } else {
+      const touched = lastActivity;
+      const now = await show(doc, bytes);
+      if (!now) {
+        late = { doc, touched };
+        lateUntil = Date.now() + LATE_MS;
+        return;
+      }
+      front = now;
+    }
+    // (They may have written in it already.)
+    changedBy((await documents().catch(() => [])).find((one) => docs.of(one.id) === front));
+    holder = null;
+    showing(front);
   }
 
   /** One of the app's own files, from the browser's cache (filled on the app's first start). */
@@ -649,15 +675,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       multiple: request.multiple,
     });
     if (!entries || entries.length === 0 || lifecycle.signal.aborted) return [];
-    // One that is open here already only comes forward, with what was written in it.
-    const open = await documents().catch(() => []);
-    const fresh = entries.filter((entry) => !open.some((one) => docs.of(one.id)?.file === entry.path));
-    const again = entries.at(-1);
-    if (fresh.length === 0 && again) {
-      openDocument(again.path);
-      return [];
-    }
-    const total = fresh.reduce((sum, entry) => sum + Math.max(0, entry.size), 0);
+    const total = entries.reduce((sum, entry) => sum + Math.max(0, entry.size), 0);
     if (total > MAX_OPEN_BYTES) {
       ctx.toast.error(`${window.name} opens up to 512 MB at a time. Choose fewer or smaller files.`);
       return [];
@@ -665,7 +683,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     const files: WebPickedFile[] = [];
     const chosen: Doc[] = [];
     try {
-      for (const entry of fresh) {
+      for (const entry of entries) {
         const response = await fetch(ctx.api.downloadUrl(entry.path), { credentials: "same-origin", signal: lifecycle.signal });
         if (!response.ok) throw new Error(response.status === 404 ? `${entry.name} is no longer there` : `the server answered ${response.status} for ${entry.name}`);
         const bytes = await response.arrayBuffer();
@@ -684,13 +702,52 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     });
     const first = chosen[0];
     if (first?.file) pickFolder = parentPath(first.file);
+    if (saveWay) void given(chosen, GIVEN_MS + total / OPENED_BYTES);
     // An app that takes documents gets it back after a reload of the desktop.
-    if (chosen.length === 1 && first && bridge.takesDocumentsNow) {
+    else if (chosen.length === 1 && first && bridge.takesDocumentsNow) {
       holder = null;
-      elsewhere = null;
       showing(first);
     }
     return files;
+  }
+
+  /**
+   * The app got `chosen` for its file dialog: to open them, or to put them
+   * into its document (a picture, some pages). Its list tells. One whose
+   * file was open already takes the place of that one, unless words in it
+   * are in no file yet. What its list has not after `ms` is no document,
+   * unless the app asks something about it (its password); while it is busy
+   * with one it does not answer.
+   */
+  async function given(chosen: Doc[], ms: number): Promise<void> {
+    const ticket = opened;
+    const waits = new Set(chosen);
+    const [soon, end] = [Date.now() + ms, Date.now() + LATE_MS];
+    while (waits.size > 0 && !lifecycle.signal.aborted) {
+      const asked = Date.now();
+      const list = await listed(LATE_MS).catch(() => null);
+      if (list) docs.seen(list);
+      for (const one of list ?? []) {
+        const doc = docs.of(one.id);
+        if (!doc?.file || !waits.delete(doc)) continue;
+        // (Somebody may have saved it while it was on its way.)
+        void look((file) => file === doc.file);
+        const { file } = doc;
+        await alone(async () => {
+          const old = (await allOpenAs(file)).find((other) => other.doc !== doc);
+          const now = old ? await takeTurns(old, doc) : doc;
+          const front = await frontDocument();
+          if (ticket !== opened || !front || docs.of(front.id) !== now) return;
+          changedBy(front);
+          holder = null;
+          elsewhere = null;
+          showing(now);
+        }).catch(() => undefined);
+      }
+      if (Date.now() >= end || (list && asked >= soon && !(await inDialog(false)))) break;
+      await new Promise((resolve) => setTimeout(resolve, Date.now() < soon ? 80 : 1_000));
+    }
+    for (const doc of waits) docs.forget(doc);
   }
 
   /** Where a Save As or an export goes: the folder and name the person picks. */
@@ -708,9 +765,9 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
    * Where RAST AI's Save As or export goes: the folder its method named
    * (`file.saveAs {path: "/Docs/Report.docx"}`), else beside the open file
    * (Home for a new one), under a name of its own (`name (2).ext`) beside a
-   * file there that this window did not write.
+   * file there that this window did not write (`fresh`: beside any).
    */
-  async function placeFor(name: string, id: unknown): Promise<string> {
+  async function placeFor(name: string, id: unknown, fresh: boolean): Promise<string> {
     let folder = parentPath(openFile() ?? "/");
     const named = wanted;
     wanted = null;
@@ -725,7 +782,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       const candidate = joinPath(folder, n === 1 ? name : numberedName(name, n));
       const writer = written.get(candidate);
       const theirs = writer !== undefined && id !== undefined && writer !== id;
-      if ((candidate === openFile() || written.has(candidate)) && !theirs) return candidate;
+      if (!fresh && (candidate === openFile() || written.has(candidate)) && !theirs) return candidate;
       const exists = await ctx.api
         .get("/api/files/stat", { path: candidate })
         .then(() => true)
@@ -763,11 +820,11 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     const own = entry.doc ?? (isKnown ? known : undefined);
     const before = docs.of(id);
     let doc = own;
-    const [likely] = save.download || save.saveAs ? [] : (among ?? []);
+    const maybe = save.download || save.saveAs ? [] : (among ?? []).flatMap(({ doc }) => (doc?.file ? [doc] : []));
     // Its window is closed: nobody can say which one of that name it is. It goes beside the file, as a new one.
-    if (!doc && likely?.file && lifecycle.signal.aborted) doc = { ...likely, was: null };
+    if (!doc && maybe[0] && lifecycle.signal.aborted) doc = { ...maybe[0], was: null };
     if (!doc) {
-      const target = auto ? null : byAgent ? await placeFor(name, id) : await chooseTarget(name);
+      const target = auto ? null : byAgent ? await placeFor(name, id, among !== undefined) : await chooseTarget(name);
       if (!target) {
         if (!save.download) inNoFile(await entry.whose, name, auto);
         return;
@@ -781,7 +838,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         return;
       }
       // The place says which one of that name it is.
-      doc = save.saveAs ? undefined : among?.find((one) => one.file === target);
+      doc = maybe.find((one) => one.file === target);
       if (!doc) {
         const same = byAgent ? docs.all().find((other) => other.file === target)?.was : undefined;
         doc = { name, file: target, was: same ?? (await versionNow(target).catch(() => null)) };
@@ -822,8 +879,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   /** What was saved just now is in no file: its document waits for another save, or each one it may have been. */
   function inNoFile({ id, among }: Saved, name: string, asks = false): void {
     if (!among?.length) return leftUnsaved(id, name, asks);
-    for (const one of among) one.unsaved = true;
-    showTitle();
+    for (const one of among) leftUnsaved(one.id, name);
   }
 
   /** The app takes its document as saved, and it is in no file: its person closed the dialog, or it `asks` for one. */
@@ -1015,16 +1071,18 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     openDocument(mine.of, "person", mine.name);
     await opening;
     if (shown === mine || lifecycle.signal.aborted) return;
-    const list = await documents().catch(() => []);
-    const left = list.find((one) => docs.of(one.id) === mine);
-    const theirs = list.find((one) => docs.of(one.id) === shown);
-    // (They closed it again at once: their version stays.)
-    if (left && !theirs) return showing(mine);
-    if (!left || (await closeDocument(left.id))) return;
-    // They wrote on in their version just then.
-    if (theirs) await closeDocument(theirs.id);
-    await stays(left.id);
-    showing(mine);
+    await alone(async () => {
+      const list = await documents().catch(() => []);
+      const left = list.find((one) => docs.of(one.id) === mine);
+      const theirs = list.find((one) => docs.of(one.id) === shown);
+      // (They closed it again at once: their version stays.)
+      if (left && !theirs) return showing(mine);
+      if (!left || (await closeDocument(left.id))) return;
+      // They wrote on in their version just then.
+      if (theirs) await closeDocument(theirs.id);
+      await stays(left.id);
+      showing(mine);
+    });
   }
 
   /** Save now what waits to be saved: whether the window's document is in its file. */
@@ -1065,9 +1123,12 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
    * front, or have closed this one.
    */
   async function savedNow(name: string, told: unknown): Promise<Saved> {
-    // (What the app closes with its save may be forgotten by the time it answers.)
-    const then = docs.now();
+    // (What the app closes with its save may be forgotten by the time it answers. Which one was in front says
+    // nothing about a second save that comes before that.)
+    const then = docs.now(savesAsked === 0);
+    savesAsked += 1;
     const list = await listed(REQUEST_LIMIT_MS).catch(() => null);
+    savesAsked -= 1;
     const saved = docs.savedOne(list, name, told, then);
     if (list) docs.seen(list);
     return saved;
@@ -1104,12 +1165,12 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   /** It has words that are in no file yet. */
   const keepsWords = (one: OpenDocument): boolean => one.dirty || one.doc.unsaved === true || waiting.has(one.doc);
 
-  /** The person is in one of the app's dialogs or menus: the document under it stays. */
-  async function inDialog(): Promise<boolean> {
+  /** The person is in one of the app's dialogs or menus: the document under it stays (`sure`: no other reason fits). */
+  async function inDialog(sure = true): Promise<boolean> {
     if (!saveWay) return false;
     const ui = ((await bridge.request(saveWay.list, {}, INSPECT_LIMIT_MS).catch(() => null)) ?? {}) as Record<string, unknown>;
     // WordCraft says that its document has not the keyboard, while the page has it.
-    if (saveWay === ENGINE_SAVE) return ui.focused === false && document.activeElement === frame;
+    if (saveWay === ENGINE_SAVE) return ui.focused === false && (!sure || document.activeElement === frame);
     const active = (ui.active ?? {}) as Record<string, unknown>;
     return [ui.dialog, ui.close_prompt, ui.password_prompt, ui.palette_open, active.comment_composer_open].some(Boolean);
   }
@@ -1188,10 +1249,11 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     const list = await documents();
     const fresh = list.find((one) => docs.of(one.id) === doc);
     if (!fresh || fresh.id === old.id) return old.doc;
-    if (list.find((one) => one.id === old.id)?.dirty) {
-      // The person began to write in it meanwhile: it stays, and is kept beside with its next save.
+    const now = list.find((one) => one.id === old.id);
+    if (now && keepsWords({ ...now, doc: old.doc })) {
+      // The person wrote in it meanwhile: it stays, and is kept beside with its next save.
       await closeDocument(fresh.id);
-      await stays(old.id);
+      await stays(old.id, now.dirty);
       return old.doc;
     }
     await closeDocument(old.id);
@@ -1213,11 +1275,11 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     }
   }
 
-  /** A document with unsaved changes stays in front, though another one was opened. */
-  async function stays(id: unknown): Promise<void> {
+  /** A document with words that are in no file stays in front, though another one was opened. */
+  async function stays(id: unknown, changed = true): Promise<void> {
     await bringForward(id);
-    dirty = true;
-    dirtySince = dirtySince || Date.now();
+    dirty = changed;
+    dirtySince = changed ? dirtySince || Date.now() : 0;
     showTitle();
   }
 
@@ -1236,7 +1298,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     if (late?.doc !== doc || (!one && Date.now() < lateUntil)) return;
     late = null;
     if (!one || lastActivity !== touched) return;
-    await bringForward(one.id);
+    await alone(() => bringForward(one.id));
     showing(doc);
   }
 
@@ -1287,7 +1349,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     if (!saveWay || onItsWay > 0 || autosaveBusy || autoSaving || working > 0 || copying || !docs.all().some((doc) => doc.newer)) return;
     if (!resting() || lastActivity === behindAt || Date.now() < readAgainAt || document.visibilityState !== "visible" || ctx.window.isMinimized()) return;
     autosaveBusy = true;
-    reading = readAgain()
+    reading = alone(readAgain)
       .catch(() => {
         readAgainAt = Date.now() + READ_AGAIN_MS;
       })
@@ -1308,7 +1370,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     }
     const { file, newer } = doc;
     const old: OpenDocument = { ...front, doc };
-    if (keepsWords(old) || (await inDialog())) return;
+    // (Another copy of it is on its way still: which one comes next nobody could tell.)
+    if (keepsWords(old) || (saveWay !== ENGINE_SAVE && docs.awaits(doc.name)) || (await inDialog())) return;
     const instead = (now: Doc): void => {
       if (doc === shown) showing(now);
     };
@@ -1397,6 +1460,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     working += 1;
     try {
       await opening;
+      // (Its commands are for the document in front, not for one that is there for a moment.)
+      await moving;
       if (!(await bridge.takesCommands(START_LIMIT_MS))) throw new Error(`${window.name} takes no commands`);
       if (ctx.window.isMinimized()) ctx.window.focus();
       const named = wantedFile(method, params);
@@ -1449,12 +1514,25 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     // (One at a time: the last one may still be on its way.)
     if (working > 0 || copying || autoSaving || storing > 0 || !bridge.takesDocumentsNow) return;
     const now = Date.now();
-    const idle = live ? BESIDE_IDLE_MS : AUTOSAVE_IDLE_MS;
     const most = live ? Math.min(AUTOSAVE_MAX_MS, Math.max(BESIDE_MAX_MS, saveTook * SAVING_PART)) : AUTOSAVE_MAX_MS;
-    const rested = now - lastActivity >= idle && now - workEnded >= AUTOSAVE_IDLE_MS;
     const waited = dirtySince > 0 && now - dirtySince >= most;
-    if (!atOnce && ((!rested && !waited) || now < saveAgainAt)) return;
+    if (!atOnce && ((!rested() && !waited) || now < saveAgainAt)) return;
+    const way = saveWay;
     autosaveBusy = true;
+    await alone(() => saveNext(way)).finally(() => {
+      autosaveBusy = false;
+    });
+  }
+
+  /** Neither the person nor RAST AI did something in the app for a moment. */
+  function rested(): boolean {
+    const now = Date.now();
+    return now - lastActivity >= (live ? BESIDE_IDLE_MS : AUTOSAVE_IDLE_MS) && now - workEnded >= AUTOSAVE_IDLE_MS;
+  }
+
+  /** Have the app save the document in front, or else one that waits behind it. */
+  async function saveNext(way: SaveWay): Promise<void> {
+    const now = Date.now();
     let asked: AutoSave | null = null;
     let back: unknown = undefined;
     try {
@@ -1467,42 +1545,38 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       // One the person left with changes comes forward for the moment of its
       // save, while they rest: their next key would go into it.
       const typing = document.activeElement === frame && document.hasFocus() && now - lastActivity < BEHIND_REST_MS;
-      const next = front && waits(front) ? front : rested && !typing ? list.find(waits) : undefined;
-      othersWait = list.some((one) => one !== next && one !== front && waits(one));
-      if (!next) return;
-      // RAST AI began meanwhile: its turn.
-      if (working > 0 || copying) return;
+      const next = front && waits(front) ? front : rested() && !typing ? list.find(waits) : undefined;
+      othersWait = list.some((one) => one !== front && waits(one));
+      // (RAST AI began meanwhile: its turn. Or the person did.)
+      if (!next || working > 0 || copying || (next !== front && lastActivity > now)) return;
       if (next !== front) {
-        othersWait = true;
-        if (lastActivity > now) return;
         back = front?.id;
         await bringForward(next.id);
       }
       asked = { id: next.id, behind: next !== front };
       autoSaving = asked;
       const began = Date.now();
-      await bridge.request(saveWay.method, saveWay.params, REQUEST_LIMIT_MS);
+      await bridge.request(way.method, way.params, REQUEST_LIMIT_MS);
       saveTook = Date.now() - began;
       dirtySince = dirty ? Date.now() : 0;
     } catch {
       // The next look tries again.
     } finally {
+      const token = asked;
       if (back !== undefined) {
         // (The bytes may come after the answer. But the person's keys go to their own document.)
-        const token = asked;
         if (token) await until(async () => autoSaving !== token || lastActivity > now, AUTOSAVE_IDLE_MS, 20);
         await bringForward(back).catch(() => undefined);
       }
-      autosaveBusy = false;
       // A save the app did not make goes with its request.
-      if (asked) {
-        const token = asked;
+      if (token) {
         lifecycle.setTimeout(() => {
           if (autoSaving === token) autoSaving = null;
         }, AUTOSAVE_IDLE_MS);
       }
     }
   }
+
   /** An app that saves through its page command API shows AutoSave in the title bar. */
   async function offerAutosave(): Promise<void> {
     if (saveWay !== undefined || autosaveBusy || !bridge.takesDocumentsNow) return;
@@ -1684,7 +1758,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
           const was = target ? await versionNow(target).catch(() => undefined) : undefined;
           await documents().catch(() => []);
           const doc: Doc = { name: docs.nameFor(called, target), file: target, was, unsaved: params.unsaved === true };
-          const now = (await show(doc, bytes)) ?? doc;
+          const now = (await alone(() => show(doc, bytes))) ?? doc;
           dirty = false;
           holder = holderOf();
           showing(now);
@@ -1726,6 +1800,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         for (let waited = 0; (autosaveBusy || autoSaving) && waited < REQUEST_LIMIT_MS; waited += 50) {
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
+        await moving;
         const front = await frontDocument().catch(() => undefined);
         const waits = front ? front.dirty : dirty;
         copying = take;
