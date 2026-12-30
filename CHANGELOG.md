@@ -14,10 +14,11 @@ this file by `scripts/changelog-section.sh`.
 - **Somebody can work on your real desktop from their own browser.** With RAST
   Remote, a person you give control is signed in to your desktop itself for the
   visit, so everything is as fast and as sharp as on your own second device. You
-  see their pointer and what they do, and one click ends it. Your password, other
-  accounts, security, settings and licenses stay closed to them; Terminal,
-  Docker, backups, RAST AI and server folders are closed unless you open them. A
-  visit ends by itself when your page is gone for 90 seconds, and Activity Logs
+  see their pointer and what they do, and one click ends it. They reach
+  your files, and your other apps (such as Mail, VS Code and RAST Code) when you
+  allow it. Nobody is an administrator while they visit: your password, other
+  accounts, settings, Docker, backups and the server's own files stay closed, on
+  an administrator's desktop also Terminal and RAST AI. A visit ends by itself when your page is gone for 90 seconds, and Activity Logs
   name the visitor.
 - **For makers of apps: a page for people without an account (host API 21).** An
   app may have one page that opens without a sign-in, for people somebody
