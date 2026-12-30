@@ -45,8 +45,10 @@ function page(changed: (saved: SavedDialog[]) => void): Page {
       body.textContent = words;
       return body;
     }
-    body.innerHTML = `<label>Name <input name="name"></label><button class="inner">Details of ${title}</button>`;
-    body.querySelector(".inner")!.addEventListener("click", () => show("Details"));
+    body.innerHTML = '<label>Name <input name="name"></label><button class="inner"></button>';
+    const inner = body.querySelector(".inner")!;
+    inner.textContent = `Details of ${title}`;
+    inner.addEventListener("click", () => show("Details"));
     return body;
   };
   const at = (selector: string): HTMLElement => root.querySelector<HTMLElement>(selector)!;
