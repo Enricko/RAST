@@ -198,6 +198,8 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **A window opened before the desktop had loaded is saved like any other.** On a
+  slow line it stayed on that one screen, and was gone after a reload.
 - **Signing out ends open connections at once.** A shell in Terminal, VS Code and
   RAST Code stayed connected for up to a minute after their session ended.
 - **Restarting RAST is quicker with a graphics card.** The apps stop first when
