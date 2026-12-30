@@ -248,6 +248,8 @@ export interface AppDefinition {
   minSize?: { w: number; h: number };
   /** Set for Package Center apps: the installed version. */
   packageVersion?: string;
+  /** And where its own server listens (`/api/ai`), if it has one. */
+  apiPrefix?: string;
   /**
    * Files the app opens, offered in File Station's "Open with": a kind
    * (`text`, `image`, `pdf`), an extension with its dot (`.py`), or

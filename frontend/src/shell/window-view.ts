@@ -23,9 +23,11 @@
 // choice counts, on every page. A box that does something right away (it
 // sends a request, or asks first) is left alone: the others hear of what it did.
 
+import { byPerson } from "../core/dom";
 import type { LookSource, TextSource } from "../core/app";
 import { changesSent, onChangeSent } from "../core/requests";
-import { SETTING, findSetting, isFormSetting, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
+import type { WindowHold } from "./window-hold";
+import { SETTING, findSetting, isClicked, isFormSetting, isPassing, isToggle, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
 
 export interface ScrollPosition {
   path: string;
@@ -73,6 +75,8 @@ const EMPTIED_MS = 10_000;
 const GLIDE_MS = 300;
 /** What somebody sets is looked at once its app has dealt with it. */
 const SET_MS = 60;
+/** A button that stays pressed may still send something this long after its click. */
+const SETTLE_MS = 250;
 /** An app saves what was set within this time: from then on its own word counts. (What is sent later is likely somebody else's.) */
 const SAVES_WITHIN_MS = 1500;
 
@@ -250,6 +254,12 @@ export class ViewTracker {
   private readonly edited = new Set<TextField>();
   /** What was set here or by another page: boxes, lists, parts that fold. */
   private readonly settings = new Map<string, Element>();
+  /** What the others know each of them is set to. */
+  private readonly said = new Map<string, string>();
+  /** Panels another page opened: a click beside one here closes it here only. */
+  private readonly lent = new Set<string>();
+  /** What another page set and the app here has not shown (yet): theirs counts. */
+  private readonly given = new Map<string, string>();
   /** When a person last set something, or pressed a button, here. */
   private setAt = 0;
   /** What a control was set to before the key that is held down. */
@@ -292,6 +302,7 @@ export class ViewTracker {
     private readonly root: HTMLElement,
     private readonly onChange: (what: "scroll" | "text" | "look") => void,
     private readonly texts?: FieldTexts,
+    private readonly hold?: WindowHold,
   ) {
     const listen = (type: string, handler: (event: Event) => void, options: AddEventListenerOptions = { capture: true, passive: true }): void => {
       root.addEventListener(type, handler, options);
@@ -327,10 +338,10 @@ export class ViewTracker {
       else gesture(event);
     });
     listen("beforeinput", (event) => {
-      if (event.isTrusted && syncableField(event.target)) this.before.set(event.target, event.target.value);
+      if (byPerson(event) && syncableField(event.target)) this.before.set(event.target, event.target.value);
     });
     listen("input", (event) => {
-      if (!event.isTrusted) return;
+      if (!byPerson(event)) return;
       const own = this.ownName(event.target);
       if (own !== null && this.texts?.live()) this.texts.typed(own, "");
       if (!syncableField(event.target)) return;
@@ -351,14 +362,24 @@ export class ViewTracker {
     });
     // What is set without typing. A click on a part that folds, a tab or a
     // choice is looked at once its app has dealt with it.
-    listen("change", (event) => event.isTrusted && this.sets(event.target));
+    listen("change", (event) => byPerson(event) && this.sets(event.target));
     this.cleanup.push(onChangeSent(() => this.wasSaved()));
     listen("click", (event) => {
-      if (!event.isTrusted) return;
+      if (!byPerson(event)) return;
       this.setNow();
+      this.turns(event.target);
       if (!(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) this.sets(event.target);
     });
-    const arrows = (event: Event): boolean => event.isTrusted && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
+    // A panel closes by a click beside it, too, or by Escape.
+    const besides = (event: Event): void => {
+      if (byPerson(event)) window.setTimeout(() => this.drifted(), SET_MS);
+    };
+    const around = root.ownerDocument;
+    for (const type of ["click", "keyup"]) around?.addEventListener(type, besides, true);
+    this.cleanup.push(() => {
+      for (const type of ["click", "keyup"]) around?.removeEventListener(type, besides, true);
+    });
+    const arrows = (event: Event): boolean => byPerson(event) && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
     listen("keydown", (event) => {
       const el = arrows(event) ? settingAt(event.target, root) : null;
       if (el && this.beforeKey?.el !== el) this.beforeKey = { el, value: readSetting(el) };
@@ -458,7 +479,15 @@ export class ViewTracker {
     }
   }
 
-  /** Somebody set something here, by what they clicked or chose. */
+  /** Something that was set is no longer as the others know it. */
+  private drifted(): void {
+    if (this.disposed) return;
+    for (const [name, el] of this.settings) {
+      const was = this.said.get(name);
+      if (was !== undefined && el.isConnected && !this.lent.has(name) && !this.given.has(name) && !this.pendingFields.has(name) && readSetting(el) !== was) return this.onChange("look");
+    }
+  }
+
   /** A person set something here just now. */
   setNow(): void {
     this.setAt = Date.now();
@@ -480,13 +509,18 @@ export class ViewTracker {
     if (forgot) this.onChange("look");
   }
 
+  /** Somebody set something here, by what they clicked or chose. */
   private sets(target: EventTarget | null, held: { el: Element; value: string | null } | null = null): void {
     const el = settingAt(target, this.root);
     const name = el && settingName(el, this.root);
     if (!el || !name) return;
     const before = held && held.el === el ? held.value : readSetting(el);
+    this.lent.delete(name);
+    this.given.delete(name);
     this.setNow();
     const [sent, asked] = [changesSent(), dialogsOpen()];
+    // (A star or a mute button may ask the server something before it says so.)
+    const settles = isToggle(name);
     window.setTimeout(() => {
       // It did something at once, or asks before it does: the others hear of that.
       if (changesSent() !== sent || dialogsOpen() !== asked) return;
@@ -494,15 +528,42 @@ export class ViewTracker {
         // (Its app may have drawn it anew: it is the one of that name then.)
         const now = this.disposed ? null : el.isConnected ? el : findSetting(this.root, name);
         const value = now && readSetting(now);
-        if (!now || value === null) return;
+        if (!now || value === null || (settles && changesSent() !== sent)) return;
         const box = now instanceof HTMLInputElement || now instanceof HTMLSelectElement;
         if (value === before && !box && !this.settings.has(name)) return;
         this.pendingFields.delete(name);
         this.elsewhereFields.delete(name);
         this.settings.set(name, now);
         this.onChange("look");
-      }, SET_MS);
+      }, settles ? SETTLE_MS : SET_MS);
     }, 0);
+  }
+
+  /** A button may bring another tab to the front ("Unlock" its page of licenses): the others follow that. */
+  private turns(target: EventTarget | null): void {
+    if (settingAt(target, this.root)) return;
+    const tabs = (): Map<string, { el: Element; value: string | null; of: string }> => {
+      const all = new Map<string, { el: Element; value: string | null; of: string }>();
+      for (const el of this.root.querySelectorAll('[role="tablist"]')) {
+        const name = el.closest('[data-sync="off"], [data-looks="own"]') ? null : settingName(el, this.root);
+        if (name) all.set(name, { el, value: readSetting(el), of: [...el.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent).join("|") });
+      }
+      return all;
+    };
+    const before = tabs();
+    if (!before.size) return;
+    const [sent, asked] = [changesSent(), dialogsOpen()];
+    window.setTimeout(() => {
+      if (this.disposed || changesSent() !== sent || dialogsOpen() !== asked) return;
+      for (const [name, { el, value, of }] of tabs()) {
+        const was = before.get(name);
+        if (!was || was.of !== of || was.value === value || value === null) continue;
+        this.pendingFields.delete(name);
+        this.elsewhereFields.delete(name);
+        this.settings.set(name, el);
+        this.onChange("look");
+      }
+    }, SET_MS);
   }
 
   /** What the window has for a look (null: nothing, or no longer). */
@@ -624,14 +685,29 @@ export class ViewTracker {
     }
     for (const [name, was] of [...this.settings]) {
       // Its app may have drawn it anew: it is the one of that name now.
-      const here = was.isConnected && this.root.contains(was) && settingName(was, this.root) === name;
-      const el = here ? was : findSetting(this.root, name);
+      // One that calls itself something else since ("Show the code here") is still the same.
+      const there = was.isConnected && this.root.contains(was);
+      const el = there && settingName(was, this.root) === name ? was : (findSetting(this.root, name) ?? (there ? was : null));
       const value = el && readSetting(el);
       if (!el || value === null || value === undefined) {
         this.settings.delete(name);
         continue;
       }
+      const given = this.given.get(name);
+      if (given !== undefined && given !== value) {
+        if (name.length <= MAX_NAME) fields.set(name, given);
+        continue;
+      }
+      this.given.delete(name);
+      if (this.lent.has(name) && value !== this.said.get(name)) {
+        // Still open where it was opened.
+        this.lent.delete(name);
+        this.settings.delete(name);
+        this.elsewhereFields.set(name, "1");
+        continue;
+      }
       this.settings.set(name, el);
+      this.said.set(name, value);
       if (name.length <= MAX_NAME) fields.set(name, value);
     }
     for (const waiting of [this.pendingFields, this.elsewhereFields]) {
@@ -666,7 +742,7 @@ export class ViewTracker {
         if (el.scrollTop || el.scrollLeft) el.scrollTo({ top: 0, left: 0 });
       }
     }
-    this.pendingFields = new Map(view.fields.filter(({ field }) => !isLook(field)).map((field) => [field.field, field.value]));
+    this.pendingFields = new Map(view.fields.filter(({ field }) => !isLook(field) && (live || !isPassing(field))).map((field) => [field.field, field.value]));
     this.show(live);
     for (const { field, value: chosen } of view.fields) if (isLook(field)) this.takeLook(field, chosen);
   }
@@ -782,8 +858,14 @@ export class ViewTracker {
     for (const [name, value] of Array.from(this.pendingFields)) {
       if (isSetting(name)) {
         const el = findSetting(this.root, name);
-        if (!el || !writeSetting(el, value)) continue;
+        // (Not while somebody works here: the click would hold up what they do.)
+        if (!el || (this.hold?.busy && isClicked(name) && readSetting(el) !== value) || !writeSetting(el, value, this.hold)) continue;
         this.pendingFields.delete(name);
+        if (isClicked(name) && readSetting(el) !== value) this.given.set(name, value);
+        else this.given.delete(name);
+        this.said.set(name, value);
+        if (isPassing(name) && value === "1") this.lent.add(name);
+        else this.lent.delete(name);
         // (Drawn anew by its app, it is the one of that name now.)
         this.settings.set(name, el);
         continue;

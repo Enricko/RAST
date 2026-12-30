@@ -11,6 +11,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **For makers of apps: host API 20 and events for a visitor.** An app of RAST Pro
+  asks `GET /v1/pro/license` whether a license opens it, and `dom.carryOut` in the
+  window SDK carries out what a person at another screen does, so that the
+  account's other devices follow. RAST Remote, a RAST Pro app that lets a
+  colleague onto your desktop, is built on both.
 - **Several people on one desktop, live.** Open your desktop on a second device,
   or let a colleague open it on theirs, and both work on the same screen at the
   same time, as in Figma. You see each other's pointers with their names,
@@ -30,6 +35,12 @@ this file by `scripts/changelog-section.sh`.
   pinned folders, Notepad's letters, Terminal's look, places of icons on the
   desktop, keyboard shortcuts and Do not disturb. Passwords, and the secret shown
   while you set up two-factor sign-in, stay on the screen they are on.
+- **Dialogs of every app open on all your screens.** Apps from App Center need
+  nothing for it: the click that opened a dialog on one device opens it on the
+  others, as long as it sent nothing to the server, and closing it closes it
+  everywhere. File dialogs show the same folder, view and choice, too. Tabs a
+  button brings to the front follow as well, and so do buttons that stay
+  pressed and panels a button opens.
 - **Devices have their names.** The others see "Infinix X6833B", "Mac (M2)" or
   "Windows 11" instead of "Android phone" or "Mac". Browsers keep the name you
   gave your computer to themselves: type it once in the panel behind the circles

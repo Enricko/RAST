@@ -6,6 +6,7 @@
 // it is restored like a window's (see window-view.ts).
 
 import type { DialogSession } from "../core/ui";
+import type { WindowHold } from "./window-hold";
 import { ViewTracker, type WindowView } from "./window-view";
 
 export interface SavedDialog {
@@ -39,7 +40,10 @@ function plainParams(params: unknown): unknown {
 }
 
 function dialogKey(name: string, params: unknown): string {
-  return `${name}\u0000${JSON.stringify(params ?? null)}`;
+  // (The server hands the names of a value back in an order of its own.)
+  const sorted = (_: string, value: unknown): unknown =>
+    value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))) : value;
+  return `${name}\u0000${JSON.stringify(params ?? null, sorted)}`;
 }
 
 /** The dialogs of a saved window that this version can use. */
@@ -85,6 +89,7 @@ export class WindowDialogs {
   constructor(
     private readonly onChange: () => void,
     private readonly host?: HTMLElement,
+    private readonly hold?: WindowHold,
   ) {}
 
   /** The `session` for a dialog `name` about `params` (AppContext.dialog). */
@@ -92,7 +97,9 @@ export class WindowDialogs {
     let stored = plainParams(params);
     let key = dialogKey(name, stored);
     let entry: OpenDialog | null = null;
-    return {
+    const elsewhere = this.pending.some((p) => p.key === key && p.expires === Number.POSITIVE_INFINITY);
+    const session: DialogSession = {
+      ...(elsewhere ? { elsewhere } : {}),
       ...(this.host ? { host: this.host } : {}),
       update: (next) => {
         stored = plainParams(next);
@@ -102,14 +109,16 @@ export class WindowDialogs {
         entry.key = key;
         if (!this.disposed) this.onChange();
       },
+      look: (lookName, source) => entry?.view.look(lookName, source) ?? (() => undefined),
       opened: (el, close) => {
         if (this.disposed || entry) return;
-        const view = new ViewTracker(el, this.onChange);
+        const view = new ViewTracker(el, this.onChange, undefined, this.hold);
         // Opened again for a saved dialog: what was typed in it comes back.
         const index = this.pending.findIndex((p) => p.key === key);
         if (index >= 0) {
           const [restored] = this.pending.splice(index, 1);
           if (restored?.view) view.apply(restored.view, false);
+          if (restored?.expires === Number.POSITIVE_INFINITY) session.elsewhere = true;
         }
         entry = { key, name, params: stored, close, view };
         this.open.push(entry);
@@ -124,6 +133,7 @@ export class WindowDialogs {
         if (!this.disposed) this.onChange();
       },
     };
+    return session;
   }
 
   /** How to open the dialog `name` again (AppContext.onDialog). */

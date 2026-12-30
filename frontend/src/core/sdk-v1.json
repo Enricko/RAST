@@ -26,6 +26,8 @@
     "appendChildren",
     "applyAttrs",
     "button",
+    "byPerson",
+    "carryOut",
     "clear",
     "debounce",
     "emptyState",

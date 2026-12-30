@@ -6,6 +6,8 @@
 const OWN = /^\/api\/(desktop|prefs|events)\b/;
 
 let sent = 0;
+/** Whether a changing request to a path is refused right now. */
+const holds = new Set<(path: string) => boolean>();
 const listeners = new Set<() => void>();
 
 /** Requests that change something, sent by this page so far. */
@@ -17,15 +19,31 @@ export function onChangeSent(heard: () => void): () => void {
   return () => void listeners.delete(heard);
 }
 
+/** A request is refused while `refuses` says so for its path; returns what ends that. */
+export function holdChanges(refuses: (path: string) => boolean): () => void {
+  holds.add(refuses);
+  return () => void holds.delete(refuses);
+}
+
+export const refusal = (): Error => new TypeError("This screen shows what another one opened.");
+
+const pathOf = (address: string): string => {
+  try {
+    return new URL(address, "http://here").pathname;
+  } catch {
+    return address;
+  }
+};
+
+/** Something is sent that changes something, by another way than `fetch`. */
+export function changeSent(): void {
+  sent += 1;
+  for (const heard of [...listeners]) heard();
+}
+
 export function isChange(method: string | undefined, address: string): boolean {
   if (/^(GET|HEAD|OPTIONS)?$/i.test(method ?? "")) return false;
-  let path = address;
-  try {
-    path = new URL(address, "http://here").pathname;
-  } catch {
-    /* it is counted as it is */
-  }
-  return !OWN.test(path);
+  return !OWN.test(pathOf(address));
 }
 
 /** Count from now on, whoever sends them (an app package has requests of its own). */
@@ -34,8 +52,9 @@ export function countChanges(target: Window & typeof globalThis = window): void 
   target.fetch = function counted(this: unknown, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const request = typeof Request !== "undefined" && input instanceof Request ? input : null;
     if (isChange(init?.method ?? request?.method, request?.url ?? String(input))) {
-      sent += 1;
-      for (const heard of [...listeners]) heard();
+      const path = pathOf(request?.url ?? String(input));
+      if ([...holds].some((refuses) => refuses(path))) return Promise.reject(refusal());
+      changeSent();
     }
     return send.call(target, input, init);
   };

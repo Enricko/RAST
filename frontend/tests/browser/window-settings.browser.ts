@@ -1,6 +1,7 @@
 // What somebody sets without typing (a box, an entry of a list, a tab, a part
 // that folds) and what an app shows by choice, in a real browser: another
 // page gets it by the same names, and an app hears of it as from a person.
+import { carryOut } from "../../src/core/dom";
 import { changesSent, countChanges } from "../../src/core/requests";
 import { findSetting, isFormSetting, readSetting, settingAt, settingName, writeSetting } from "../../src/shell/window-settings";
 import { ViewTracker, type WindowView } from "../../src/shell/window-view";
@@ -15,6 +16,9 @@ const FORM = `
   <div role="tablist" class="tabs"><button role="tab" aria-selected="true">One</button><button role="tab" aria-selected="false">Two</button></div>
   <button class="fold" aria-expanded="false" title="Folder a"></button>
   <button class="menu" aria-expanded="false" aria-haspopup="menu">Menu</button>
+  <button class="press" aria-pressed="false">Hide the code</button>
+  <button class="pop" aria-haspopup="dialog">Add part</button>
+  <button class="secret" aria-pressed="false">Show values</button>
   <div data-looks="own"><input type="checkbox" class="own" aria-label="Own"></div>`;
 
 /** An app that draws what was chosen. */
@@ -29,6 +33,25 @@ function app(): { root: HTMLElement; heard: string[] } {
   for (const tab of tabs) tab.addEventListener("click", () => tabs.forEach((one) => one.setAttribute("aria-selected", String(one === tab))));
   const fold = root.querySelector(".fold")!;
   fold.addEventListener("click", () => fold.setAttribute("aria-expanded", String(fold.getAttribute("aria-expanded") !== "true")));
+  const press = root.querySelector(".press")!;
+  press.addEventListener("click", () => {
+    const pressed = press.getAttribute("aria-pressed") !== "true";
+    press.setAttribute("aria-pressed", String(pressed));
+    press.textContent = pressed ? "Show the code here" : "Hide the code";
+  });
+  const pop = root.querySelector(".pop")!;
+  pop.addEventListener("click", () => {
+    const open = pop.getAttribute("aria-expanded") !== "true";
+    pop.setAttribute("aria-expanded", String(open));
+    root.querySelector(".panel")?.remove();
+    if (!open) return;
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    panel.innerHTML = '<input name="part">';
+    root.append(panel);
+    panel.querySelector("input")!.focus();
+  });
+  document.addEventListener("keyup", (event) => (event as KeyboardEvent).key === "Escape" && pop.getAttribute("aria-expanded") === "true" && event.target === root && (pop as HTMLElement).click());
   return { root, heard };
 }
 
@@ -37,6 +60,7 @@ async function run(): Promise<void> {
   const at = (which: { root: HTMLElement }, selector: string): HTMLElement => which.root.querySelector(selector) as HTMLElement;
   const name = (selector: string): string => settingName(settingAt(at(here, selector), here.root)!, here.root)!;
 
+  check("what shows a secret stays on its screen", settingAt(at(here, ".secret"), here.root) === null);
   check("a menu and an app's own part are left out", settingAt(at(here, ".menu"), here.root) === null && settingAt(at(here, ".own"), here.root) === null);
   check("a form is told from what only shows", isFormSetting(name(".box")) && isFormSetting(name(".list")) && !isFormSetting(name(".fold")) && !isFormSetting(name("summary")));
 
@@ -94,6 +118,69 @@ async function run(): Promise<void> {
   view.setNow();
   await fetch("data:text/plain,", { method: "POST" }).catch(() => undefined);
   check("a change that is sent counts", changesSent() === before + 1);
+  // A button that stays pressed, and a panel one opens: on the other page too, which keeps its keyboard.
+  const pages = [app(), app()] as const;
+  const views = pages.map((one, index) => new ViewTracker(one.root, () => window.setTimeout(() => views[1 - index]!.apply(views[index]!.capture(), true)))) as [ViewTracker, ViewTracker];
+  const press = (which: { root: HTMLElement }, selector: string): void => void carryOut(at(which, selector), new MouseEvent("click", { bubbles: true, cancelable: true }));
+  const writes = document.createElement("textarea");
+  document.body.append(writes);
+  press(pages[0], ".press");
+  await wait(500);
+  check("a button that stays pressed, whatever it is called then", at(pages[1], ".press").getAttribute("aria-pressed") === "true");
+  press(pages[1], ".press");
+  await wait(500);
+  const back = pages.map((one) => at(one, ".press").getAttribute("aria-pressed")).join();
+  press(pages[0], ".press");
+  await wait(500);
+  check("back from the other page, and again", back === "false,false" && at(pages[1], ".press").getAttribute("aria-pressed") === "true", back);
+  writes.focus();
+  press(pages[0], ".pop");
+  writes.focus();
+  await wait(300);
+  check("a panel opens on the other page, the keyboard stays", pages[1].root.querySelector(".panel") !== null && document.activeElement === writes);
+  void carryOut(pages[0].root, new KeyboardEvent("keyup", { key: "Escape", bubbles: true }));
+  await wait(300);
+  check("closed by Escape, it closes there", pages[0].root.querySelector(".panel") === null && pages[1].root.querySelector(".panel") === null);
+  press(pages[0], ".pop");
+  await wait(250);
+  press(pages[1], ".menu");
+  (pages[1].root.querySelector(".pop") as HTMLElement).click();
+  await wait(250);
+  check("closed beside it on the other page, it stays open here", pages[1].root.querySelector(".panel") === null && pages[0].root.querySelector(".panel") !== null);
+  press(pages[0], ".pop");
+  await wait(250);
+  press(pages[0], ".pop");
+  await wait(250);
+  check("and opens there with the next time", pages[1].root.querySelector(".panel") !== null);
+  const again = app();
+  const later = new ViewTracker(again.root, () => undefined);
+  later.apply(views[0].capture(), false);
+  await wait(100);
+  check("opened again later, the window has no panel over it", again.root.querySelector(".panel") === null && at(again, ".press").getAttribute("aria-pressed") === "true");
+  for (const one of [...views, later]) one.dispose();
+
+  // An app that shows it in its own time, and one that never does: the other page keeps what was pressed there.
+  const slow = [app(), app()] as const;
+  const seen = slow.map((one, index) => new ViewTracker(one.root, () => window.setTimeout(() => seen[1 - index]!.apply(seen[index]!.capture(), true)))) as [ViewTracker, ViewTracker];
+  const never = at(slow[1], ".press").cloneNode(true) as HTMLElement;
+  at(slow[1], ".press").replaceWith(never);
+  press(slow[0], ".press");
+  await wait(500);
+  press(slow[1], ".fold");
+  await wait(400);
+  check("what an app does not show yet is not taken back", at(slow[0], ".press").getAttribute("aria-pressed") === "true" && at(slow[0], ".fold").getAttribute("aria-expanded") === "true");
+  for (const one of seen) one.dispose();
+
+  // A button of the app's that brings another tab to the front.
+  const go = document.createElement("button");
+  go.textContent = "Unlock";
+  go.addEventListener("click", () => at(late, '[role="tab"]').click());
+  late.root.append(go);
+  at(late, '[role="tab"]:last-child').click();
+  await wait(300);
+  carryOut(go, new MouseEvent("click", { bubbles: true, cancelable: true }));
+  await wait(400);
+  check("a tab a button brings to the front", words().includes("One"), words());
   check("a box that was saved is kept no longer, a fold is", !words().includes("#box|") && words().includes("#open|"), words());
   view.dispose();
 }

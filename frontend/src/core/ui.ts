@@ -1,6 +1,6 @@
 // Modal dialogs, confirmations and small UI utilities.
 
-import type { AppContext } from "./app";
+import type { AppContext, LookSource } from "./app";
 import { clientToStage, displayFactor, stageSize } from "./display";
 import { h } from "./dom";
 import { appIconSvg, iconSvg } from "./icons";
@@ -23,6 +23,10 @@ export interface DialogSession extends ModalSession {
    * has), so that opening it again builds the same dialog.
    */
   update(params: unknown): void;
+  /** Another page opened it: whoever writes on this one keeps the keyboard. */
+  elsewhere?: boolean;
+  /** What the person chose to see in it, the same everywhere (as `AppContext.look`); once it is open. */
+  look?(name: string, source: LookSource): () => void;
 }
 
 export interface ModalOptions {
@@ -57,6 +61,9 @@ function ownerWindow(el: HTMLElement | undefined): HTMLElement | null {
   return el?.closest<HTMLElement>(".window") ?? null;
 }
 
+/** Somebody writes on this page right now. */
+export const writes = (): boolean => document.activeElement?.matches('input, textarea, iframe, [contenteditable]:not([contenteditable="false"])') ?? false;
+
 /** Dialogs that cover the whole desktop (not one window). */
 function desktopDialogs(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>("body > .modal-backdrop:not(.modal-leaving)"));
@@ -85,10 +92,10 @@ function focusables(root: HTMLElement): HTMLElement[] {
 }
 
 /** The session of the dialog that is being opened (`withSession`). */
-let sessionToCome: ModalSession | null = null;
+let sessionToCome: DialogSession | null = null;
 
 /** Run `open`: the dialog it opens right away (without one of its own) gets this session. */
-export function withSession(session: ModalSession, open: () => void): void {
+export function withSession(session: DialogSession, open: () => void): void {
   sessionToCome = session;
   try {
     open();
@@ -97,9 +104,24 @@ export function withSession(session: ModalSession, open: () => void): void {
   }
 }
 
-export function modal(given: ModalOptions): () => void {
-  const options = given.session || !sessionToCome ? given : { ...given, session: sessionToCome };
+/** A session for the dialog of a window's app that gave it none (null: it stays on this page). */
+let sessionFor: ((owner: HTMLElement) => DialogSession | null) | null = null;
+export function sessionsFor(find: (owner: HTMLElement) => DialogSession | null): void {
+  sessionFor = find;
+}
+/** The session of the dialog that opens now over the window `within` is in. */
+export function takeSession(within: HTMLElement | undefined): DialogSession | null {
+  const session = sessionToCome;
   sessionToCome = null;
+  if (session) return session;
+  const window = ownerWindow(within);
+  return window ? (sessionFor?.(window) ?? null) : null;
+}
+
+export function modal(given: ModalOptions): () => void {
+  if (given.session) sessionToCome = null;
+  const session = given.session ?? takeSession(given.within);
+  const options = session && !given.session ? { ...given, session } : given;
   const dismissible = options.dismissible !== false;
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const owner = ownerWindow(options.within ?? options.session?.host);
@@ -260,7 +282,10 @@ export function modal(given: ModalOptions): () => void {
   options.session?.opened(modalEl, close);
 
   // Move focus inside the dialog once it is attached.
-  window.setTimeout(focusInitial, 20);
+  window.setTimeout(() => {
+    if (closed) return;
+    if (!((session ?? given.session) as DialogSession | undefined)?.elsewhere || !writes()) focusInitial();
+  }, 20);
   return close;
 }
 

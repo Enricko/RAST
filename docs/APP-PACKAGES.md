@@ -134,6 +134,14 @@ an `app` section; the `runtime` section is optional:
   promise). While a request waits, the bridge fires `popstate` on the page
   every quarter second: an app that reads its requests only while it draws
   (eframe draws on `popstate`, PdfCraft 0.23 waits for a frame) answers.
+- A helper from RAST's own page (`hostApi` 20): the window around the page
+  may send `{rastWeb: 1, kind: "run", code}` with a `MessagePort`; the
+  bridge loads `code` as a module inside the page's sandbox and calls its
+  default export with that port. An app that shows a desktop to somebody
+  else needs it for pages RAST's page may not look into. Only the page's
+  own window is heard, which can do as much in RAST already; the helper has
+  the page's rights and no others. What comes back over the port is the
+  page's word: check it like anything from a web page.
 - Files for every web page (RAST 0.12.0 and later): the bridge
   answers the page's file pickers and downloads with the person's RAST
   files. A click on, or `click()`/`showPicker()` of, an
@@ -995,6 +1003,13 @@ persistence, RAST domains/HTTPS, and optional RAST-managed MySQL over
   secretKeys, database, healthPath, memoryMb, openPath, notes}` ready for the
   regular `image` → `run` → `live` engine steps.
 
+`hostApi` 20 tells an app of RAST Pro whether a license opens it:
+`GET /v1/pro/license` → `{open}`. RAST asks the installed RAST Pro for the app
+that asks, and never for another one. Without RAST Pro the answer is
+`{"open": false}`; while RAST Pro does not answer (it is starting, or knows no
+such app) it is 503 `unavailable`. The app's own server program enforces the
+answer: it asks before it serves something, and again from time to time.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets
@@ -1046,6 +1061,15 @@ it). A key pressed there goes to the app first. Calling `preventDefault()` or
 Alt+Tab still switches windows. With nothing focused the key belongs to the
 window in front: listen on `document` for keys whose target is the page's body.
 A terminal (`.xterm`) keeps the rules every terminal in RAST has.
+
+### Acting for somebody else
+
+An app that carries out what a person at another screen does (a visitor on the
+desktop, say) sends the events with `dom.carryOut(target, event)` instead of
+`target.dispatchEvent(event)` (RAST newer than 0.15.2). A page can tell an event
+of a program from one of a person, and the desktop passes on only what persons
+do: with `carryOut` the account's other devices follow such a click or text as
+well. `dom.byPerson(event)` says whether an event is a person's.
 
 ### Links
 
