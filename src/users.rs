@@ -457,6 +457,13 @@ pub async fn set_password(
     revoke_sessions_except: Option<&str>,
 ) -> AppResult<()> {
     let hash = hash_password_async(new_password.to_string()).await?;
+    // Nobody comes onto the desktop by what was allowed with the old one.
+    // (First: whatever fails after this, that is over.)
+    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND app_id = ?")
+        .bind(id)
+        .bind(crate::auth::window::VISITS)
+        .execute(pool)
+        .await?;
     let now = db::now_ms();
     let res = sqlx::query(
         "UPDATE users SET password_hash = ?, must_change_password = ?, failed_attempts = 0,
@@ -474,12 +481,6 @@ pub async fn set_password(
     // A new password ends the account's sign-in lockouts, as it always has.
     crate::auth::lockout::clear_account(pool, id).await?;
     crate::auth::session::revoke_all_for_user(pool, id, revoke_sessions_except).await?;
-    // Nobody comes onto the desktop by what was allowed with the old one.
-    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND app_id = ?")
-        .bind(id)
-        .bind(crate::auth::window::VISITS)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 

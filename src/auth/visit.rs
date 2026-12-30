@@ -563,10 +563,49 @@ mod tests {
         }
     }
 
+    fn make(user: &AuthUser, device: &str) -> Option<(String, String)> {
+        let by = Maker::Session(user.session_id.clone());
+        open(user, by, "Budi", device, false, false)
+    }
+
+    /// A visitor whose browser is gone keeps nothing open, however long the
+    /// app that let them in says so.
+    #[test]
+    fn a_visitor_who_is_gone_for_long_is_out() {
+        let ani = user(9004);
+        let by = Maker::App("some-app".into());
+        let (id, ticket) = open(&ani, by, "Budi", "", false, true).unwrap();
+        assert!(take(&ticket).is_some() && entered(&id, "s-9004"));
+        let ids = [id.clone()];
+        let ago = |past: Duration| {
+            all().get_mut(&id).unwrap().seen = Instant::now().checked_sub(past).unwrap();
+        };
+        ago(ABSENT / 2);
+        assert_eq!(keep_of_app("some-app", &ids).0.len(), 1);
+        assert_eq!(keep_of_app("another-app", &ids).0.len(), 0);
+        assert!(of("s-9004").is_some(), "a request of theirs");
+        ago(ABSENT);
+        assert!(of("s-9004").is_none());
+        assert_eq!(keep_of_app("some-app", &ids).0.len(), 0);
+        assert!(lapsed().iter().any(|visit| visit.id == id));
+        // Those by a link end together, and nobody else's.
+        let by = |app: &str| Maker::App(app.into());
+        open(&ani, by("some-app"), "Dewi", "", false, true).unwrap();
+        open(&ani, by("some-app"), "Budi", "", false, false).unwrap();
+        open(&ani, by("another-app"), "Eko", "", false, true).unwrap();
+        let names: Vec<String> = end_guests_of("some-app")
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(names, ["Dewi"]);
+        assert_eq!(end_of_app("some-app", None, Some(9004)).len(), 1);
+        assert_eq!(end_by(9004, &by("another-app")).len(), 1);
+    }
+
     #[test]
     fn a_ticket_works_once_and_a_visit_as_long_as_it_is_kept() {
         let ani = user(9001);
-        let (id, ticket) = open(&ani, "Budi", "Mac (M2)", false).unwrap();
+        let (id, ticket) = make(&ani, "Mac (M2)").unwrap();
         assert!(take("another").is_none());
         let (taken, user_id, agent) = take(&ticket).unwrap();
         assert_eq!((taken.as_str(), user_id), (id.as_str(), 9001));
@@ -577,7 +616,7 @@ mod tests {
         assert!(entered(&id, "s-9001"));
         assert!(!entered(&id, "s-other"), "one browser");
         assert_eq!(of("s-9001").unwrap().0.name, "Budi");
-        assert_eq!(of("s-9001").unwrap().1, "own-9001");
+        assert_eq!(of("s-9001").unwrap().1, Maker::Session("own-9001".into()));
         assert!(of("s-9001").unwrap().0.admin);
         assert!(keep(9002, &id).is_none(), "another account");
         assert_eq!(keep(9001, &id), Some(Some("s-9001".into())));
@@ -593,18 +632,18 @@ mod tests {
     #[test]
     fn a_late_ticket_and_a_seventh_visit_get_nowhere() {
         let ani = user(9003);
-        let (id, ticket) = open(&ani, "Budi", "", false).unwrap();
+        let (id, ticket) = make(&ani, "").unwrap();
         let late = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         all().get_mut(&id).unwrap().ticket.as_mut().unwrap().1 = late;
         assert!(take(&ticket).is_none());
         for _ in 1..MOST {
-            assert!(open(&ani, "Budi", "", false).is_some());
+            assert!(make(&ani, "").is_some());
         }
-        assert!(open(&ani, "Budi", "", false).is_none());
+        assert!(make(&ani, "").is_none());
         assert_eq!(list(9003).len(), MOST);
         // Signed out, the account's visits are over.
         assert_eq!(end_with("own-9003").len(), MOST);
-        assert!(open(&ani, "Budi", "", false).is_some());
+        assert!(make(&ani, "").is_some());
         end_with("own-9003");
     }
 
