@@ -23,6 +23,19 @@ export interface QuickLook {
   openFolder(entry: FileEntry): void;
 }
 
+/** An open preview. */
+export interface OpenPreview {
+  /** Show another one of the files around it. */
+  show(path: string): void;
+  close(): void;
+}
+
+/** What happens to a preview, for whoever opened it. */
+export interface PreviewHooks {
+  shown(entry: FileEntry): void;
+  closed(): void;
+}
+
 /**
  * Show a file. With `among` (the files around it that have a preview, in the
  * order they are shown), the ones before and after it are a key away.
@@ -30,7 +43,7 @@ export interface QuickLook {
  * With `quick` it is the Finder's Quick Look: any item, folders too, the
  * arrows go through all of them, and Space closes it again.
  */
-export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: FileEntry, among: FileEntry[] = [], quick: QuickLook | null = null): void {
+export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: FileEntry, among: FileEntry[] = [], quick: QuickLook | null = null, hooks?: PreviewHooks): OpenPreview {
   let at = among.findIndex((item) => item.path === entry.path);
   let leave = (): void => undefined;
   const body = h("div", { class: "preview-body" });
@@ -50,6 +63,7 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     const shown = drawPreview(ctx, lifecycle, item, () => closeModal(), quick);
     leave = shown.leave;
     quick?.shown(item);
+    hooks?.shown(item);
     place.textContent = `${at + 1} of ${among.length}`;
     back.disabled = at <= 0;
     forward.disabled = at >= among.length - 1;
@@ -81,10 +95,20 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     title: quick ? entry.name : `Preview — ${entry.name}`,
     body,
     wide: true,
-    onClose: () => leave(),
+    onClose: () => {
+      leave();
+      hooks?.closed();
+    },
   });
   if (steps || quick) body.closest<HTMLElement>(".modal")?.addEventListener("keydown", onKey);
   show(entry);
+  return {
+    show: (path) => {
+      const index = among.findIndex((item) => item.path === path);
+      if (index >= 0 && index !== at) step(index - at);
+    },
+    close: closeModal,
+  };
 }
 
 /** A big icon with what there is to say about an item that has no preview. */

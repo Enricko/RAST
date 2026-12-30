@@ -7,6 +7,7 @@
 // Everything is live: pages look again every 15 seconds while visible and at
 // once on `security.changed`, and open dialogs redraw with them.
 
+import { sharedDialog } from "../../core/shared-dialog";
 import { apiErrorMessage } from "../../core/api";
 import { badge, banner, codeValue, type Tone } from "../../core/components";
 import { h } from "../../core/dom";
@@ -593,7 +594,7 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
         { class: "sec-big" },
         h("strong", {}, formatCount(b.total)),
         h("span", { class: "muted" }, b.total === 1 ? " packet turned away" : " packets turned away"),
-        b.recent.length ? h("button", { class: "btn btn-sm sec-big-action", type: "button", onClick: () => recentDialog() }, "Recent") : null,
+        b.recent.length ? h("button", { class: "btn btn-sm sec-big-action", type: "button", onClick: () => openRecent() }, "Recent") : null,
       ),
       hourChart(b),
       h(
@@ -608,6 +609,8 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
 
   /** Open dialogs that redraw with each new report. */
   const liveDialogs = new Set<(v: FirewallReport) => void>();
+
+  const openRecent = sharedDialog(ctx, "firewall-recent", recentDialog);
 
   function recentDialog(): void {
     const body = h("div", { class: "syn-table-wrap" });
@@ -691,7 +694,7 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
   const within = numberField({ label: "Within", value: policy.policy.blockWindowMinutes, min: 1, max: 1440, unit: "minutes" });
   const expire = checkOption({ label: "Enable block expiration" });
   const days = numberField({ label: "Unblock after", value: policy.policy.blockDays || 1, min: 1, max: 365, unit: "days" });
-  const listsButton = toolButton("Allow/Block List", () => listsDialog());
+  const listsButton = toolButton("Allow/Block List", () => openLists());
   const proxyNote = h("div", {});
   const blockedNow = h("span", { class: "small muted" });
 
@@ -764,6 +767,9 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
 
   // ---- Allow / block lists dialog -------------------------------------------------
   const liveLists = new Set<() => void>();
+  const openLists = sharedDialog(ctx, "address-lists", listsDialog);
+  const openEntry = sharedDialog(ctx, "address-add", addEntryDialog, (list) => ({ list }), ({ list }) => (list === "block" || list === "allow" ? list : undefined));
+
   function listsDialog(): void {
     let which: "block" | "allow" = "block";
     let picked: string | null = null;
@@ -793,7 +799,7 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
       const remove = toolButton(which === "block" ? "Unblock" : "Delete", () => void removeEntry(which, picked), { disabled: !picked });
       body.replaceChildren(
         switcher,
-        toolbar(toolButton("Create", () => addEntryDialog(which), { primary: true }), remove),
+        toolbar(toolButton("Create", () => openEntry(which), { primary: true }), remove),
         entries.length
           ? h(
               "div",

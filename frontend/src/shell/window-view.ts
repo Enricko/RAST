@@ -1,5 +1,6 @@
-// What is inside a window: where its scrollable areas are scrolled to and
-// what was typed into its text fields. Saved with the window in the desktop
+// What is inside a window: where its scrollable areas are scrolled to, what
+// was typed into its text fields, and what the person chose to see (an icon
+// size, a filter, opened folders). Saved with the window in the desktop
 // session, so a reload, another tab or another device shows the same, and
 // followed live from the account's other pages.
 //
@@ -15,8 +16,16 @@
 // by another page's; pages that are connected with each other share the text
 // while it is typed (`FieldTexts`, shell/together). A document's text, which
 // its app keeps, is shared that way too when the app says so (`share`).
+//
+// What the person chose goes along as further fields: under names an app gives
+// (`look`), and by itself for whatever is set without typing, such as a box
+// that is ticked or a part that is folded (window-settings.ts). The last
+// choice counts, on every page. A box that does something right away (it
+// sends a request, or asks first) is left alone: the others hear of what it did.
 
-import type { TextSource } from "../core/app";
+import type { LookSource, TextSource } from "../core/app";
+import { changesSent, onChangeSent } from "../core/requests";
+import { SETTING, findSetting, isFormSetting, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
 
 export interface ScrollPosition {
   path: string;
@@ -47,6 +56,8 @@ export const MAX_VIEW_CHARS = 48_000;
 const MAX_NAME = 512;
 /** Begins the name of a text its app keeps. */
 const OWN = "+";
+/** Begins the name of something the person chose to see. */
+const LOOK = "=";
 /** How long to wait for an app to show the area or field to restore. */
 const PENDING_MS = 10_000;
 const PENDING_POLL_MS = 200;
@@ -60,6 +71,10 @@ const GESTURE_MS = 1_200;
 const EMPTIED_MS = 10_000;
 /** And so is one that goes on from the user's (a page that glides on). */
 const GLIDE_MS = 300;
+/** What somebody sets is looked at once its app has dealt with it. */
+const SET_MS = 60;
+/** An app saves what was set within this time: from then on its own word counts. (What is sent later is likely somebody else's.) */
+const SAVES_WITHIN_MS = 1500;
 
 const TEXT_TYPES = new Set(["text", "search", "email", "url", "tel", "number"]);
 /** Classes that tell state, not what an element is (ignored in names). */
@@ -83,11 +98,18 @@ export interface FieldTexts {
   live(): boolean;
 }
 
+/** Whether a field of a view is a text that somebody typed. */
+export const isTyped = (field: string): boolean => !field.startsWith(LOOK) && !field.startsWith(SETTING);
+const isLook = (field: string): boolean => field.startsWith(LOOK);
+const isSetting = (field: string): boolean => field.startsWith(SETTING);
+
 /** Pieces of a view that changed on another page (see shell/together/changes.ts). */
 export interface ViewChanges {
   scroll?: ScrollPosition[] | undefined;
   fields?: Array<{ field: string; value: string | null }> | undefined;
 }
+
+const dialogsOpen = (): number => document.querySelectorAll(".modal-backdrop:not(.modal-leaving)").length;
 
 function signature(el: Element): string {
   const stable = Array.from(el.classList).find((name) => !STATE_CLASS.test(name) && !/[>~\s]/.test(name));
@@ -226,6 +248,12 @@ export function readableView(value: unknown): { scroll: ScrollPosition[]; fields
 export class ViewTracker {
   private readonly scrolled = new Set<Element>();
   private readonly edited = new Set<TextField>();
+  /** What was set here or by another page: boxes, lists, parts that fold. */
+  private readonly settings = new Map<string, Element>();
+  /** When a person last set something, or pressed a button, here. */
+  private setAt = 0;
+  /** What a control was set to before the key that is held down. */
+  private beforeKey: { el: Element; value: string | null } | null = null;
   private readonly typedAt = new WeakMap<Element, number>();
   /** Saved positions shown here, kept while the area stays where it was put. */
   private readonly kept = new Map<string, { el: Element; x: number; y: number; saved: ScrollPosition }>();
@@ -255,10 +283,14 @@ export class ViewTracker {
   private composed: EventTarget | null = null;
   /** Texts the app keeps itself, by their names. */
   private readonly own = new Map<string, { field: TextField; source: TextSource }>();
+  /** What the person chose to see, by its name: as it was told last, and the app that shows it (none: it does not yet, or not here). */
+  private readonly looks = new Map<string, { value: string | null; source: LookSource | null }>();
+  /** What another page has is being shown: that is no choice made here. */
+  private showing = false;
 
   constructor(
     private readonly root: HTMLElement,
-    private readonly onChange: (what: "scroll" | "text") => void,
+    private readonly onChange: (what: "scroll" | "text" | "look") => void,
     private readonly texts?: FieldTexts,
   ) {
     const listen = (type: string, handler: (event: Event) => void, options: AddEventListenerOptions = { capture: true, passive: true }): void => {
@@ -317,6 +349,26 @@ export class ViewTracker {
       }
       this.onChange("text");
     });
+    // What is set without typing. A click on a part that folds, a tab or a
+    // choice is looked at once its app has dealt with it.
+    listen("change", (event) => event.isTrusted && this.sets(event.target));
+    this.cleanup.push(onChangeSent(() => this.wasSaved()));
+    listen("click", (event) => {
+      if (!event.isTrusted) return;
+      this.setNow();
+      if (!(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) this.sets(event.target);
+    });
+    const arrows = (event: Event): boolean => event.isTrusted && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
+    listen("keydown", (event) => {
+      const el = arrows(event) ? settingAt(event.target, root) : null;
+      if (el && this.beforeKey?.el !== el) this.beforeKey = { el, value: readSetting(el) };
+    });
+    listen("keyup", (event) => {
+      if (!arrows(event)) return;
+      const held = this.beforeKey;
+      this.beforeKey = null;
+      this.sets(event.target, held);
+    });
     if (texts) {
       const nameOf = (target: EventTarget | null): string | null =>
         this.ownName(target) ?? (syncableField(target) ? fieldName(target, root) : null);
@@ -365,6 +417,101 @@ export class ViewTracker {
 
   private find(name: string): TextField | null {
     return name.startsWith(OWN) ? (this.own.get(name)?.field ?? null) : findField(this.root, name);
+  }
+
+  /**
+   * The app shows something the person chose, under `name`. What the window
+   * has for it is shown at once; without that, what the app shows now counts
+   * for all pages, unless the window was opened on another one just now
+   * (`elsewhere`), which tells it. Returns what to call when the person chose
+   * something else here.
+   */
+  look(name: string, source: LookSource, elsewhere = false): () => void {
+    const key = LOOK + name;
+    const now = this.looks.get(key) ?? { value: null, source: null };
+    now.source = source;
+    this.looks.set(key, now);
+    if (now.value !== null) this.showLook(now.value, source);
+    else if (!elsewhere) this.chose(key);
+    return () => this.chose(key);
+  }
+
+  private chose(key: string): void {
+    const look = this.looks.get(key);
+    if (this.disposed || this.showing || !look?.source) return;
+    const value = look.source.read();
+    const text = value === undefined ? null : JSON.stringify(value);
+    if (text === look.value || (text !== null && text.length > MAX_FIELD_CHARS)) return;
+    look.value = text;
+    this.onChange("look");
+  }
+
+  private showLook(text: string, source: LookSource): void {
+    const before = this.showing;
+    this.showing = true;
+    try {
+      source.show(JSON.parse(text));
+    } catch (error) {
+      console.error("an app could not show what another page shows", error);
+    } finally {
+      this.showing = before;
+    }
+  }
+
+  /** Somebody set something here, by what they clicked or chose. */
+  /** A person set something here just now. */
+  setNow(): void {
+    this.setAt = Date.now();
+  }
+
+  /**
+   * Something was saved, soon after this window was used: what is set in its
+   * forms is the app's now. Kept any longer, it would come back over a newer
+   * choice when the window opens again.
+   */
+  private wasSaved(): void {
+    if (this.disposed || Date.now() - this.setAt > SAVES_WITHIN_MS) return;
+    let forgot = false;
+    for (const name of [...this.settings.keys()]) {
+      if (!isFormSetting(name)) continue;
+      this.settings.delete(name);
+      forgot = true;
+    }
+    if (forgot) this.onChange("look");
+  }
+
+  private sets(target: EventTarget | null, held: { el: Element; value: string | null } | null = null): void {
+    const el = settingAt(target, this.root);
+    const name = el && settingName(el, this.root);
+    if (!el || !name) return;
+    const before = held && held.el === el ? held.value : readSetting(el);
+    this.setNow();
+    const [sent, asked] = [changesSent(), dialogsOpen()];
+    window.setTimeout(() => {
+      // It did something at once, or asks before it does: the others hear of that.
+      if (changesSent() !== sent || dialogsOpen() !== asked) return;
+      window.setTimeout(() => {
+        // (Its app may have drawn it anew: it is the one of that name then.)
+        const now = this.disposed ? null : el.isConnected ? el : findSetting(this.root, name);
+        const value = now && readSetting(now);
+        if (!now || value === null) return;
+        const box = now instanceof HTMLInputElement || now instanceof HTMLSelectElement;
+        if (value === before && !box && !this.settings.has(name)) return;
+        this.pendingFields.delete(name);
+        this.elsewhereFields.delete(name);
+        this.settings.set(name, now);
+        this.onChange("look");
+      }, SET_MS);
+    }, 0);
+  }
+
+  /** What the window has for a look (null: nothing, or no longer). */
+  private takeLook(key: string, value: string | null): void {
+    const look = this.looks.get(key);
+    if (look?.value === value) return;
+    if (look) look.value = value;
+    else this.looks.set(key, { value, source: null });
+    if (value !== null && look?.source) this.showLook(value, look.source);
   }
 
   /** Somebody uses the window here right now, or did within `ms`. */
@@ -475,9 +622,22 @@ export class ViewTracker {
       const name = fieldName(field, this.root);
       if (name && name.length <= MAX_NAME) fields.set(name, field.value);
     }
+    for (const [name, was] of [...this.settings]) {
+      // Its app may have drawn it anew: it is the one of that name now.
+      const here = was.isConnected && this.root.contains(was) && settingName(was, this.root) === name;
+      const el = here ? was : findSetting(this.root, name);
+      const value = el && readSetting(el);
+      if (!el || value === null || value === undefined) {
+        this.settings.delete(name);
+        continue;
+      }
+      this.settings.set(name, el);
+      if (name.length <= MAX_NAME) fields.set(name, value);
+    }
     for (const waiting of [this.pendingFields, this.elsewhereFields]) {
       for (const [name, value] of waiting) if (!fields.has(name)) fields.set(name, value);
     }
+    for (const [name, { value }] of this.looks) if (value !== null) fields.set(name, value);
 
     const byName = <T>(entries: Array<[string, T]>): Array<[string, T]> =>
       entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -506,8 +666,9 @@ export class ViewTracker {
         if (el.scrollTop || el.scrollLeft) el.scrollTo({ top: 0, left: 0 });
       }
     }
-    this.pendingFields = new Map(view.fields.map((field) => [field.field, field.value]));
+    this.pendingFields = new Map(view.fields.filter(({ field }) => !isLook(field)).map((field) => [field.field, field.value]));
     this.show(live);
+    for (const { field, value: chosen } of view.fields) if (isLook(field)) this.takeLook(field, chosen);
   }
 
   /**
@@ -534,8 +695,17 @@ export class ViewTracker {
       }
     }
     for (const { field: name, value } of changes.fields ?? []) {
+      if (isLook(name)) {
+        this.takeLook(name, value);
+        continue;
+      }
       this.elsewhereFields.delete(name);
       this.pendingFields.delete(name);
+      if (isSetting(name)) {
+        if (value !== null) this.pendingFields.set(name, value);
+        else this.settings.delete(name);
+        continue;
+      }
       if (this.texts?.shares(name)) continue;
       const field = findField(this.root, name);
       if (field && this.typing(field)) kept.push({ field: name, value });
@@ -569,8 +739,10 @@ export class ViewTracker {
     for (const undo of this.cleanup.splice(0)) undo();
     this.scrolled.clear();
     this.edited.clear();
+    this.settings.clear();
     this.kept.clear();
     this.own.clear();
+    this.looks.clear();
   }
 
   private hasPending(): boolean {
@@ -608,6 +780,14 @@ export class ViewTracker {
       this.pendingScroll.delete(path);
     }
     for (const [name, value] of Array.from(this.pendingFields)) {
+      if (isSetting(name)) {
+        const el = findSetting(this.root, name);
+        if (!el || !writeSetting(el, value)) continue;
+        this.pendingFields.delete(name);
+        // (Drawn anew by its app, it is the one of that name now.)
+        this.settings.set(name, el);
+        continue;
+      }
       const field = findField(this.root, name);
       if (!field) continue;
       this.pendingFields.delete(name);

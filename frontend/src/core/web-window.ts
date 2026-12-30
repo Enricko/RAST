@@ -29,6 +29,7 @@
 // in a file of its own beside the document.
 
 import { baseName, joinPath, parentPath } from "../apps/files/types";
+import { accountPrefs } from "./prefs";
 import { pickFiles, pickSaveTarget } from "../apps/files/picker";
 import { AppLifecycle } from "../components/lifecycle";
 import { ApiError } from "./api";
@@ -190,14 +191,8 @@ export function autosaveOf(params: unknown): boolean | null {
   return typeof autosave === "boolean" ? autosave : null;
 }
 
-/** The AutoSave a new window of the app starts with: the account's last choice in this browser, else on. */
-function autosaveDefault(key: string): boolean {
-  try {
-    return globalThis.localStorage?.getItem(key) !== "off";
-  } catch {
-    return true;
-  }
-}
+/** The AutoSave a new window of the app starts with: the account's last choice, else on. */
+const autosaveDefault = (key: string): boolean => accountPrefs.getItem(key) !== "off";
 
 /**
  * A response's bytes, saying how many came so far. `size` is how many there
@@ -352,11 +347,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   function setAutosave(on: boolean): void {
     autosaveOn = on;
     autosaveSwitch.setChecked(on);
-    try {
-      globalThis.localStorage?.setItem(autosaveKey, on ? "on" : "off");
-    } catch {
-      // A browser without storage: this window keeps it.
-    }
+    accountPrefs.setItem(autosaveKey, on ? "on" : "off");
     saveWindowState();
     if (saveWay) bridge.autosave(true, on);
     if (on) void autosave();

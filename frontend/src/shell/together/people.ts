@@ -5,29 +5,11 @@
 import { switchControl } from "../../core/components";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
+import { isHandheld } from "./device";
 import type { Who } from "./line";
 
 /** Circles in the taskbar before the rest become a number. */
 const CIRCLES = 3;
-
-interface NavigatorLike {
-  userAgent?: string;
-  maxTouchPoints?: number;
-}
-
-/** What a person calls the device in their hand. */
-export function deviceName(nav: NavigatorLike = navigator): string {
-  const agent = nav.userAgent ?? "";
-  if (/iPhone/.test(agent)) return "iPhone";
-  // An iPad says it is a Mac; a Mac has no touch screen.
-  if (/iPad/.test(agent) || (/Macintosh/.test(agent) && (nav.maxTouchPoints ?? 0) > 1)) return "iPad";
-  if (/Android/.test(agent)) return /Mobile/.test(agent) ? "Android phone" : "Android tablet";
-  if (/Windows/.test(agent)) return "Windows";
-  if (/CrOS/.test(agent)) return "Chromebook";
-  if (/Mac/.test(agent)) return "Mac";
-  if (/Linux/.test(agent)) return "Linux";
-  return "Other device";
-}
 
 /** What each one is called on this screen: two of the same get a number. */
 export function labelsOf(people: Who[]): Map<number, string> {
@@ -49,8 +31,7 @@ function initials(name: string): string {
 
 /** A person's circle: their initials, or their device. */
 export function circle(who: Who): HTMLElement {
-  const handheld = /phone|iPad|tablet/i.test(who.device);
-  const el = h("span", { class: "together-circle", ariaHidden: true }, who.name ? initials(who.name) : iconSvg(handheld ? "smartphone" : "monitor", 13));
+  const el = h("span", { class: "together-circle", ariaHidden: true }, who.name ? initials(who.name) : iconSvg(isHandheld(who.device) ? "smartphone" : "monitor", 13));
   el.dataset.color = String(who.color);
   if (!who.visible) el.classList.add("is-away");
   return el;
@@ -92,7 +73,8 @@ export function buildPeoplePanel(host: PeopleHost): PeoplePanel {
     type: "text",
     value: me?.name ?? "",
     placeholder: me?.device ?? "",
-    ariaLabel: "Your name on this desktop",
+    ariaLabel: "What this device is called",
+    title: "What this device is called on the others",
   });
   name.maxLength = 40;
   name.autocomplete = "off";

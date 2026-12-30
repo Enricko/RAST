@@ -5,6 +5,7 @@
 // jail with its banned addresses (Ban / Unban), and failed SSH sign-ins.
 // Live: it follows the firewall report (liveReport) and install jobs.
 
+import { sharedDialog } from "../../core/shared-dialog";
 import { apiErrorMessage } from "../../core/api";
 import { h } from "../../core/dom";
 import { formatCount } from "../../core/format";
@@ -201,7 +202,7 @@ export async function renderFail2banPanel(p: PanelContext): Promise<() => void> 
         h(
           "div",
           { class: "net-detail" },
-          toolbar(toolButton("Ban an address", () => banDialog(jail.name), { icon: "plus" })),
+          toolbar(toolButton("Ban an address", () => openBan(jail.name), { icon: "plus" })),
           jail.banned.length
             ? h(
                 "div",
@@ -274,6 +275,8 @@ export async function renderFail2banPanel(p: PanelContext): Promise<() => void> 
       ctx.toast.error(apiErrorMessage(error));
     }
   }
+
+  const openBan = sharedDialog(ctx, "jail-ban", banDialog, (jail) => ({ jail }), ({ jail }) => (typeof jail === "string" ? jail : undefined));
 
   function banDialog(jail: string): void {
     const value = h("input", { class: "input", type: "text", placeholder: "203.0.113.7", autocomplete: "off" }) as HTMLInputElement;

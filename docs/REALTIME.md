@@ -71,6 +71,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `job.queued/start/progress/done/failed/cancelled` | UserAndAdmin(owner) | `{id, kind, progress, total, message, userId, result?, error?}` |
 | `file.changed` | `User(owner)` for homes; `Share(shareId)` for shared folders; recycle-bin purges `User(actor)` | `{op, path, paths:[parent dirs to refetch], userId (actor, `null` for external), shareId? , entry? (without the actor's `readable`/`writable`), source:"api"|"external"}` — copy/move/delete jobs publish the source and destination entries that changed, also when the job fails or is cancelled part-way |
 | `desktop.session` | User | `{session, updatedAt, origin}` after the account's windows changed on one of its pages |
+| `prefs.changed` | User | `{set, remove, origin}`: small choices of the account that one of its pages changed (`GET /api/prefs`) |
 | `desktop.pages` | User | `{open}` when several of the account's desktops are open and some are not connected with each other yet (see *The live desktop*) |
 | `file.quota` | owner | `{usedBytes, quotaBytes, trashBytes, userId}` |
 | `file.marks` | owner | `{what:"tags"\|"recents"}`: color tags or recently opened files changed; they also go along with `rename`, `move`, `delete` and `restore` |
@@ -201,6 +202,22 @@ For an app this comes by itself, as long as it keeps to the rules above:
   into a field by itself, it writes on every page.
 * **Where the app is** (`ctx.saveState`, `ctx.onPlace`) is the same everywhere:
   save what somebody chose, not what the app did by itself.
+* **What somebody sets without typing** (a box, an entry of a list, a date, a
+  tab of a `tablist`, a choice of a `radiogroup`, a `details`, a button with
+  `aria-expanded`) is set on the others too, as a person would, so the app gets
+  its events. Left out is what sends a changing request at once or opens a
+  dialog: the others hear of what it did. A form's boxes are kept with the window
+  until the app saves something. `data-looks="own"` or `data-sync="off"` around
+  a part keeps it to its page.
+* **Another way to show something** (an icon size, opened folders, a selection)
+  is a look: `const chose = ctx.look(name, { read, show })`. `read()` says what
+  it is now, as JSON; `show(value)` shows what another page has, or what the
+  window had before a reload; call `chose()` when the person chose something.
+  A choice for the whole account, such as the size of the letters, goes in
+  `accountPrefs` (`core/prefs.ts`, event `prefs.changed`) instead of
+  `localStorage`.
+* **Dialogs** follow with `sharedDialog()` (`core/shared-dialog.ts`), or
+  `ctx.dialog` and `ctx.onDialog`.
 * **A text the app keeps itself**, such as a document, is shared with
   `ctx.shareText(name, field, source)`. `saving()` goes before a save, and what
   it returns after it; `settled()` makes it a save for all; `fresh()` goes with

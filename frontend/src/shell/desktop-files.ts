@@ -21,6 +21,7 @@
 // per account (shell/desktop-file-layout.ts).
 
 import { ApiError, type ApiClient } from "../core/api";
+import { accountPrefs } from "../core/prefs";
 import { APP_DRAG_TYPE, type AppContext, type AppDefinition } from "../core/app";
 import { displayFactor } from "../core/display";
 import { h } from "../core/dom";
@@ -213,20 +214,12 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
   function readCells(): FileCells {
     const key = userKey();
     if (!key) return {};
-    try {
-      return parseCells(window.localStorage.getItem(key));
-    } catch {
-      return {};
-    }
+    return parseCells(accountPrefs.getItem(key));
   }
   function writeCells(cells: FileCells): void {
     const key = userKey();
     if (!key) return;
-    try {
-      window.localStorage.setItem(key, serializeCells(cells));
-    } catch {
-      /* storage full or blocked: positions stay for this page only */
-    }
+    accountPrefs.setItem(key, serializeCells(cells));
   }
   let cells = readCells();
 
@@ -1235,6 +1228,16 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
     else clearDropTarget();
   };
   document.addEventListener("dragend", onDragEnd);
+  // Moved on another device.
+  const kept = userKey();
+  if (kept) {
+    disposers.push(
+      accountPrefs.on(kept, () => {
+        cells = readCells();
+        render(true);
+      }),
+    );
+  }
   disposers.push(() => {
     desktop.removeEventListener("dragover", onDragOver);
     desktop.removeEventListener("drop", onDrop);

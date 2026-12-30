@@ -10,6 +10,7 @@ import {
   type AppDefinition,
   type AppRequestHandler,
   type DesktopActions,
+  type LookSource,
   type NewWindowPlace,
   type TextShare,
   type TextSource,
@@ -19,7 +20,8 @@ import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
 import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, lockFullscreenKeys, onFullscreenChange, toggleFullscreen, unlockFullscreenKeys } from "../core/fullscreen";
-import { bridgeSameOriginIframes, followKeys, isInTerminal, isTextField, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
+import { accountPrefs } from "../core/prefs";
+import { CUSTOM_BINDINGS_KEY, bridgeSameOriginIframes, followKeys, isInTerminal, isTextField, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
 import { detectPlatform, startMenuHint, watchOsKeyTap } from "../core/os-key";
 import { appIconSvg, iconSvg } from "../core/icons";
 import type { MeResponse, Settings } from "../core/types";
@@ -313,12 +315,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   }
   void turnAppsIntoShortcuts();
   /** Show the pins being saved, else the account's saved pins. */
+  /** Apps that show what is on the taskbar and the desktop (the Applications folder). */
+  const appsWatchers = new Set<() => void>();
+  const appsMoved = (): void => appsWatchers.forEach((moved) => moved());
   function showSavedPins(): void {
     if (!appearance.isKnown) return;
     const next = appearance.pendingTaskbarPins ?? appearance.value.taskbarPins;
     if (JSON.stringify(next) === JSON.stringify(pinned)) return;
     pinned = [...next];
     renderTaskbar();
+    appsMoved();
   }
   // The taskbar is built further down; its first render uses these pins.
   if (appearance.isKnown) pinned = [...(appearance.pendingTaskbarPins ?? appearance.value.taskbarPins)];
@@ -519,6 +525,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           onPlace: (callback: (next: unknown) => void) => {
             placeListeners.set(windowId, callback);
           },
+          look: (name: string, source: LookSource) => view.look(name, source, Boolean(restore?.background)),
           dialog: (name: string, dialogParams?: unknown) => dialogs.session(name, dialogParams),
           onDialog: (name: string, reopen: (next: unknown) => void) => dialogs.register(name, reopen),
           onRequest: (handler: AppRequestHandler) => {
@@ -1003,7 +1010,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (meeting) return;
     meeting = true;
     void loadPart(() => import("./together"))
-      .then(({ startTogether }) => {
+      .then(async ({ startTogether, learnDevice }) => {
+        await learnDevice();
         if (disposed) return;
         together = startTogether({
           csrf: () => store.get().csrfToken,
@@ -1121,6 +1129,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     }
     pinned = next;
     renderTaskbar();
+    appsMoved();
     void appearance.saveTaskbarPins(next).then((ok) => {
       if (ok || disposed) return;
       toast.warning("Could not save the taskbar to your account. Showing the saved pins.");
@@ -1178,6 +1187,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     isPinned,
     pin: pinApp,
     unpin: unpinApp,
+    onChange: (changed) => {
+      appsWatchers.add(changed);
+      return () => void appsWatchers.delete(changed);
+    },
     request: requestApp,
     newWindow,
   };
@@ -2292,6 +2305,14 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     options.onSignedOut("You were signed out after a period without activity.");
   }
   // The account's other pages saved their windows: show them here too.
+  disposers.push(
+    realtime.on<Parameters<typeof accountPrefs.heard>[0]>("prefs.changed", (data) => accountPrefs.heard(data)),
+    accountPrefs.on(CUSTOM_BINDINGS_KEY, () => (customBindings = loadCustomKeybindings())),
+    () => accountPrefs.stop(),
+  );
+  const onLeaving = (): void => void accountPrefs.send(true);
+  window.addEventListener("pagehide", onLeaving);
+  disposers.push(() => window.removeEventListener("pagehide", onLeaving));
   if (!options.solo) {
     disposers.push(realtime.on<SessionUpdate>("desktop.session", (data) => sessionSaver.receive(data)));
     // How many pages of the account are open: when this one connects, and
@@ -2312,6 +2333,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     realtime.onResync(() => {
       // Events may have been missed (asleep, offline): catch up.
       if (!sessionReady || disposed) return;
+      void accountPrefs.refresh();
       loadSession(deps.api).then(
         (update) => sessionSaver.receive({ ...update, origin: null }),
         () => undefined,

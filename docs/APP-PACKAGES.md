@@ -437,6 +437,13 @@ extended; withdrawing the consent, a change of the account's role, its
 access to the app or the calling app ends it at once. Window sessions
 opened before `hostApi` 8 end with the upgrade.
 
+`ctx.look(name, {read, show})` keeps something a person chose to see in the
+app's window (opened folders, a filter, a zoom) with the window and shows it on
+all pages of the account; call what it returns when the person chooses. An
+older RAST has no `ctx.look`: use `ctx.look?.(…)`. Boxes, lists, tabs, folded
+parts and text fields follow by themselves; see
+[REALTIME.md](REALTIME.md#the-live-desktop).
+
 `hostApi` 9 puts a live window on an account's desktop: `POST
 /v1/users/{id}/desktop/windows` with `{key, app, source}`. The window
 (RAST's built-in `live` window, titled with the app's name) shows the

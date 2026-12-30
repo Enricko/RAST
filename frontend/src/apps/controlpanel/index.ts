@@ -288,6 +288,28 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
     ctx.setTitle(tab.id === OVERVIEW ? "Control Panel" : `Control Panel — ${title}`);
   };
 
+  /** What a page gets: its dialogs open again only while it is open, and the part of it that shows is known here. */
+  let stops: Array<() => void> = [];
+  const pageContext = (): AppContext => ({
+    ...ctx,
+    onDialog: (name, reopen) => {
+      const stop = ctx.onDialog(name, reopen);
+      stops.push(stop);
+      return stop;
+    },
+    saveState: (next) => {
+      const place = placeOf(next);
+      if (place.tab === active) section = place.section;
+      ctx.saveState(next);
+    },
+  });
+  const leave = (): void => {
+    for (const stop of stops) stop();
+    stops = [];
+    cleanup?.();
+    cleanup = undefined;
+  };
+
   async function selectTab(tabId: string, nextSection?: string): Promise<void> {
     const tab = tabOf(tabId);
     if (!tab) return;
@@ -297,8 +319,7 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
     ctx.saveState(nextSection ? { tab: tab.id, section: nextSection } : { tab: tab.id });
     renderNav();
     setHeader(tab);
-    cleanup?.();
-    cleanup = undefined;
+    leave();
     const token = ++renderToken;
     const loading = h("div", { class: "cp-loading", role: "status" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading…"));
     // Every page gets its own place to draw in: one left before it finished
@@ -310,7 +331,7 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
     headerActions = actions;
     try {
       const result = await tab.render({
-        ctx,
+        ctx: pageContext(),
         host,
         actions,
         section,
@@ -349,14 +370,18 @@ export async function mountControlPanel(ctx: AppContext): Promise<void> {
       go(place.tab, place.section, place.row);
     }
   };
-  ctx.onPlace(goTo);
+  ctx.onPlace((next) => {
+    const place = placeOf(next);
+    // Back at the start of the page there.
+    if (place.tab === active && !place.section && section) go(active);
+    else goTo(next);
+  });
   ctx.onReopen(goTo);
   ctx.onDispose(() => {
     // A page still loading cleans up as soon as it is done.
     renderToken += 1;
     guard?.stop();
-    cleanup?.();
-    cleanup = undefined;
+    leave();
   });
   await selectTab(active, section);
   if (params.row) revealRow(params.row);

@@ -1105,6 +1105,8 @@ realtime stream was interrupted.
 | GET | `/api/desktop/session` | `{session, updatedAt}`; `session` is `null` until the desktop saved one (or when a saved one cannot be read) |
 | PUT | `/api/desktop/session` | `{version: 1, windows: [{key, appId, params?, rect: {x,y,w,h}\|null, state, minimized}], focused: key\|null, stage: {w,h}\|null}` -> `{updatedAt}`; replaces the session and publishes `desktop.session` |
 | POST | `/api/desktop/session/changes` | `{base, changes}` -> `{updatedAt, session?}`: what changed on this page since version `base`, put into the session piece by piece, so that two pages that save at once keep both changes. `session` is the whole one when the page missed something. Publishes `desktop.session` |
+| GET | `/api/prefs` | `{items: {name: value}}`: the account's own small choices, such as how File Station shows files |
+| POST | `/api/prefs` | `{set: {name: value}, remove: [name]}`; at most 256 names of 128 characters, 64 KiB each, 512 KiB in all. Publishes `prefs.changed` |
 | GET (WebSocket) | `/api/desktop/live` | the connection between the account's open pages; see below |
 
 `changes` is `{windows?: [{key, appId?, place?: {rect, state, snap?, minimized},

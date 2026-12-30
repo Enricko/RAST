@@ -3,6 +3,8 @@
 // lately, and the programs that are never limited. Follows
 // `overload.changed` live; every choice counts at once.
 
+import type { DialogSession } from "../../core/ui";
+import { sharedDialog } from "../../core/shared-dialog";
 import { apiErrorMessage } from "../../core/api";
 import { badge, codeValue } from "../../core/components";
 import { h } from "../../core/dom";
@@ -175,7 +177,7 @@ export async function renderOverloadTab(tab: TabRenderContext): Promise<() => vo
       ...view.free.map((entry) => ({ label: entry.label, note: `Goes on until ${formatClock(entry.until)}`, button: limitAgain(entry) })),
       ...view.never.map((entry) => ({ label: entry.label, note: "", button: removeButton(entry) })),
     ];
-    const add = toolButton("Add a program", () => void choose(), { icon: "plus" });
+    const add = toolButton("Add a program", () => openChoice(), { icon: "plus" });
     add.disabled = !view.enabled;
     never.replaceChildren(
       line("RAST and the ways into this server are always left alone. Add a program that may take everything."),
@@ -217,7 +219,9 @@ export async function renderOverloadTab(tab: TabRenderContext): Promise<() => vo
   }
 
   /** Pick one of the programs that run now, the biggest first. */
-  async function choose(): Promise<void> {
+  const openChoice = sharedDialog(ctx, "overload-program", (_none, session) => choose(session));
+
+  async function choose(session: DialogSession): Promise<void> {
     interface Running {
       program: Program;
       label: string;
@@ -242,6 +246,7 @@ export async function renderOverloadTab(tab: TabRenderContext): Promise<() => vo
       ...free.map((one, index) => h("option", { value: String(index) }, `${one.label} (${formatBytes(one.memory)})`)),
     ) as HTMLSelectElement;
     modal({
+      session,
       title: "Never limit a program",
       within: ctx.root,
       body: h("div", { class: "ovl-dialog" }, h("p", { class: "small muted" }, "It may take all memory, disk and processor, also when other programs stop because of it."), select),

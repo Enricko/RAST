@@ -7,6 +7,7 @@
 // Apps that are not installed live in App Center ("Get more apps").
 
 import "../../styles/app-center.css";
+import { accountPrefs } from "../../core/prefs";
 import "../../styles/launcher.css";
 import { APP_DRAG_TYPE, type AppContext, type AppDefinition } from "../../core/app";
 import { h } from "../../core/dom";
@@ -64,21 +65,7 @@ function viewInfo(view: LauncherViewId): ViewInfo {
   return { title: group.label, icon: group.icon, sub: GROUP_SUBS[group.id] ?? "", empty: "No apps here." };
 }
 
-function readLayout(): Layout {
-  try {
-    return localStorage.getItem(LAYOUT_KEY) === "icons" ? "icons" : "cards";
-  } catch {
-    return "cards";
-  }
-}
-
-function writeLayout(layout: Layout): void {
-  try {
-    localStorage.setItem(LAYOUT_KEY, layout);
-  } catch {
-    /* storage turned off: the choice lasts until the window closes */
-  }
-}
+const readLayout = (): Layout => (accountPrefs.getItem(LAYOUT_KEY) === "icons" ? "icons" : "cards");
 
 export function mountLauncher(ctx: AppContext): void {
   ctx.setTitle("Applications");
@@ -108,7 +95,7 @@ export function mountLauncher(ctx: AppContext): void {
     layoutButtons[id].addEventListener("click", () => {
       if (layout === id) return;
       layout = id;
-      writeLayout(id);
+      accountPrefs.setItem(LAYOUT_KEY, id);
       render(true);
     });
   }
@@ -425,6 +412,14 @@ export function mountLauncher(ctx: AppContext): void {
   // Installs, uninstalls and access changes show up right away; pins and
   // desktop shortcuts changed elsewhere show when the window is next used.
   ctx.onDispose(ctx.store.subscribe(() => render()));
+  const stopApps = ctx.desktop.onChange?.(() => render());
+  if (stopApps) ctx.onDispose(stopApps);
+  ctx.onDispose(
+    accountPrefs.on(LAYOUT_KEY, () => {
+      layout = readLayout();
+      render(true);
+    }),
+  );
   ctx.root.addEventListener("pointerenter", () => render());
   ctx.root.addEventListener("focusin", () => render());
   render(true);

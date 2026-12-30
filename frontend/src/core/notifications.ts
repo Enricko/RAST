@@ -3,6 +3,7 @@
 // bottom-right popups, and tracks Do Not Disturb state.
 
 import { ANNOUNCE_GRACE_MS, isAnnounced } from "./announced-jobs";
+import { accountPrefs } from "./prefs";
 import type { ApiClient } from "./api";
 import type { EventStream } from "./sse";
 import type { ToastCenter, ToastKind, ToastSinkPayload } from "./toast";
@@ -47,21 +48,7 @@ type Listener = (state: NotificationState) => void;
 const DND_STORAGE_SLOT = "rast.notifications.dnd.v1";
 const MAX_LOCAL_ITEMS = 200;
 
-function readDnd(): boolean {
-  try {
-    return window.localStorage.getItem(DND_STORAGE_SLOT) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeDnd(on: boolean): void {
-  try {
-    window.localStorage.setItem(DND_STORAGE_SLOT, on ? "1" : "0");
-  } catch {
-    /* ignore */
-  }
-}
+const readDnd = (): boolean => accountPrefs.getItem(DND_STORAGE_SLOT) === "1";
 
 export class NotificationService {
   private items: NotificationItem[] = [];
@@ -86,6 +73,11 @@ export class NotificationService {
     );
 
     this.disposers.push(
+      accountPrefs.on(DND_STORAGE_SLOT, () => {
+        if (this.dnd === readDnd()) return;
+        this.dnd = readDnd();
+        this.emit();
+      }),
       this.events.on("hello", (event) => {
         const data = event.data as { sessionId?: string } | null;
         if (data?.sessionId) this.sessionId = data.sessionId;
@@ -218,7 +210,7 @@ export class NotificationService {
   setDnd(on: boolean): void {
     if (this.dnd === on) return;
     this.dnd = on;
-    writeDnd(on);
+    accountPrefs.setItem(DND_STORAGE_SLOT, on ? "1" : "0");
     this.emit();
   }
 

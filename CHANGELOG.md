@@ -21,6 +21,19 @@ this file by `scripts/changelog-section.sh`.
   is here; click them to follow somebody, say a few words beside your
   pointer or give yourself a name. The window you work in stays in front of you.
   A page that is alone has no connection for this, so it costs nothing then.
+- **Every screen shows the same, one to one.** What you choose in a window is now
+  the same on all your devices at once and is there again after a reload: icon
+  sizes, sorting, filters, opened folders, selected items and previews in File
+  Station, folded parts, tabs, ticked boxes, lists and dates in every app, and
+  dialogs in Control Panel, Mail, App Center, Backup Center, Docker and Activity
+  Logs. Choices that used to stay in one browser belong to your account now:
+  pinned folders, Notepad's letters, Terminal's look, places of icons on the
+  desktop, keyboard shortcuts and Do not disturb. Passwords, and the secret shown
+  while you set up two-factor sign-in, stay on the screen they are on.
+- **Devices have their names.** The others see "Infinix X6833B", "Mac (M2)" or
+  "Windows 11" instead of "Android phone" or "Mac". Browsers keep the name you
+  gave your computer to themselves: type it once in the panel behind the circles
+  in the taskbar, and that device keeps it.
 - **WordCraft and PdfCraft on several screens.** What somebody writes in a
   document shows on the other screens a few seconds later, and everybody stays
   at their own place in it; a frame in their color says who is writing. When two

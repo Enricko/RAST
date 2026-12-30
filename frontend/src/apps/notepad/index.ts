@@ -8,6 +8,7 @@
 // (`ctx.shareText`): a save on one page is a save for all.
 
 import "../../styles/notepad.css";
+import { accountPrefs } from "../../core/prefs";
 import { ApiError } from "../../core/api";
 import type { AppContext, AppInstance, TextOrigin, TextShare } from "../../core/app";
 import { canAskAi, askAi } from "../../core/ask-ai";
@@ -89,7 +90,7 @@ const MAX_SIZE = 28;
 
 function loadPrefs(): Prefs {
   try {
-    const raw = JSON.parse(window.localStorage.getItem(PREFS_KEY) ?? "{}") as Partial<Prefs>;
+    const raw = JSON.parse(accountPrefs.getItem(PREFS_KEY) ?? "{}") as Partial<Prefs>;
     const prefs = { ...DEFAULT_PREFS };
     for (const key of Object.keys(DEFAULT_PREFS) as Array<keyof Prefs>) {
       if (typeof raw[key] === typeof DEFAULT_PREFS[key]) (prefs as Record<string, unknown>)[key] = raw[key];
@@ -323,6 +324,13 @@ class Notepad {
 
     ctx.root.replaceChildren(tabBar, this.menuBar, this.noticeEl, this.page, this.statusBar);
     this.applyPrefs();
+    // Chosen on another device.
+    ctx.onDispose(
+      accountPrefs.on(PREFS_KEY, () => {
+        this.prefs = loadPrefs();
+        this.applyPrefs();
+      }),
+    );
     this.wire();
   }
 
@@ -1109,11 +1117,7 @@ class Notepad {
       zoom: clamp(Math.round(next.zoom / 10) * 10, MIN_ZOOM, MAX_ZOOM),
       size: clamp(Math.round(next.size), MIN_SIZE, MAX_SIZE),
     };
-    try {
-      window.localStorage.setItem(PREFS_KEY, JSON.stringify(this.prefs));
-    } catch {
-      // A full or closed storage keeps the settings for this page only.
-    }
+    accountPrefs.setItem(PREFS_KEY, JSON.stringify(this.prefs));
     this.applyPrefs();
   }
 

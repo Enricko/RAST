@@ -1259,7 +1259,8 @@ pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
         }
         // Ownership-scoped administrative events are delivered to their audience.
         "access.changed" | "appearance.changed" | "desktop.session" | "desktop.pages"
-        | "session.changed" | "notice" | "hello" | "ping" | "resync" | "security.idle" => None,
+        | "prefs.changed" | "session.changed" | "notice" | "hello" | "ping" | "resync"
+        | "security.idle" => None,
         _ => None,
     }
 }

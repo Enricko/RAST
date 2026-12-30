@@ -122,6 +122,8 @@ class MonitorApp {
   private unavailableReasonText = "";
   private fatalError: unknown = null;
   private paused = false;
+  /** Paused or going on: the same on every page of the account. */
+  private pauseTold: (() => void) | undefined;
   private layoutBuilt = false;
   private lastRenderAt = 0;
   private renderTimer = 0;
@@ -333,6 +335,12 @@ class MonitorApp {
     this.ctx.onReopen?.((raw) => {
       const next = pageOf(raw);
       if (next) this.go(next);
+    });
+    this.pauseTold = this.ctx.look?.("paused", {
+      read: () => this.paused,
+      show: (paused) => {
+        if (typeof paused === "boolean" && paused !== this.paused) this.togglePause();
+      },
     });
     this.ctx.onPlace((raw) => this.go(pageOf(raw) ?? "overview"));
     this.lc.setInterval(() => this.tick(), 1000);
@@ -602,6 +610,7 @@ class MonitorApp {
       this.scheduleRender();
     }
     this.renderBanners();
+    this.pauseTold?.();
   }
 
   // ------------------------------------------------------------- navigation

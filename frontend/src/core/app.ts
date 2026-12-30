@@ -23,6 +23,8 @@ export interface DesktopActions {
   isPinned(appId: string): boolean;
   pin(appId: string): void;
   unpin(appId: string): void;
+  /** Called when the taskbar's or the desktop's apps change, here or on another page. Returns a function that stops it. */
+  onChange?(changed: () => void): () => void;
   /**
    * Ask an app's window to do something (RAST AI working in an app): the
    * topmost window of `appId` that answers requests (see
@@ -117,6 +119,14 @@ export interface TextShare {
   end(): void;
 }
 
+/** Something the person chose to see: see `AppContext.look`. */
+export interface LookSource {
+  /** What it is now, as JSON takes it (undefined: nothing to tell the others). */
+  read(): unknown;
+  /** Another page has it so, or this window had before a reload. */
+  show(value: unknown): void;
+}
+
 export interface AppContext {
   api: ApiClient;
   store: Store;
@@ -169,6 +179,16 @@ export interface AppContext {
    * window's app elsewhere: show `params` (the shape `saveState` saves).
    */
   onPlace(callback: (params: unknown) => void): void;
+  /**
+   * Something the person chose to see in the window, besides where the app is
+   * (`saveState`): an icon size, a filter, opened folders, a selection. It
+   * stays with the window and is the same on every page of the account. The
+   * app says what it is now (`read`, as JSON takes it) and shows what another
+   * page has, or what the window had before a reload (`show`, called right
+   * away when there is something). Call what this returns when the person
+   * chose something else: the last choice counts, everywhere.
+   */
+  look?(name: string, source: LookSource): () => void;
   /**
    * A dialog that stays with the window: pass the result as `session` to
    * `modal()`, `promptDialog()` or `confirmDialog()`. A kept confirmation

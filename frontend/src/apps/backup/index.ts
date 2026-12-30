@@ -2,6 +2,8 @@
 // schedule editor, integrity verification and an offline restore guide.
 // OWNER: teammate `frontend-apps`.
 
+import type { DialogSession } from "../../core/ui";
+import { sharedDialog } from "../../core/shared-dialog";
 import type { AppContext } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
@@ -448,6 +450,9 @@ class BackupCenterApp {
     this.notice.show(message, { kind: "warning" });
   }
 
+  private shareRemote: () => void = () => undefined;
+  private shareGuide: (backup: BackupRow) => void = () => undefined;
+
   async start(): Promise<void> {
     // Dialogs that were open (a reload, another device) open again.
     this.ctx.onDialog("backup-create", () => void this.openCreateDialog());
@@ -458,6 +463,8 @@ class BackupCenterApp {
       const backup = this.backups.find((candidate) => candidate.id === id);
       if (backup) void this.deleteBackup(backup);
     });
+    this.shareRemote = sharedDialog(this.ctx, "backup-copies", (_none, session) => this.openRemoteEditor(session));
+    this.shareGuide = sharedDialog(this.ctx, "backup-guide", (backup, session) => this.openRestoreGuide(backup, session), (backup) => ({ id: backup.id }), ({ id }) => this.backups.find((backup) => backup.id === id));
     this.ctx.setTitle("Backup Center");
     await this.hydratePermissions();
     this.applyAccessPolicy();
@@ -621,7 +628,7 @@ class BackupCenterApp {
     ];
     if (!this.readOnly) {
       const copies = remoteText(this.remote);
-      rows.push(row("upload", "Copies elsewhere", copies.text, copies.tone, this.remote?.enabled ? "Change" : "Set up", () => void this.openRemoteEditor()));
+      rows.push(row("upload", "Copies elsewhere", copies.text, copies.tone, this.remote?.enabled ? "Change" : "Set up", () => this.shareRemote()));
     }
     this.scheduleHost.appendChild(h("div", { class: "backup-facts" }, ...rows));
   }
@@ -742,7 +749,7 @@ class BackupCenterApp {
       { label: "Download", icon: "download", disabled: !done, onClick: () => this.download(backup) },
       { label: "Try a restore", icon: "restore", disabled: !done, onClick: () => void this.testRestore(backup) },
       { label: "Check the file", icon: "shield", disabled: !done, onClick: () => void this.verify(backup) },
-      { label: "How to restore it", icon: "info", onClick: () => void this.openRestoreGuide(backup) },
+      { label: "How to restore it", icon: "info", onClick: () => this.shareGuide(backup) },
     ];
     if (this.remote?.enabled) items.push({ label: "Copy elsewhere now", icon: "upload", disabled: !done, onClick: () => void this.uploadRemote(backup) });
     if (backup.sha256) items.push({ label: "Copy its checksum", icon: "copy", onClick: () => void this.copyChecksum(backup.sha256) });
@@ -811,7 +818,7 @@ class BackupCenterApp {
   }
 
 
-  private async openRemoteEditor(): Promise<void> {
+  private async openRemoteEditor(session: DialogSession): Promise<void> {
     if (this.denied || this.readOnly) {
       this.ctx.toast.warning(
         this.denied ? "Your access to Backup Center was changed." : "You have read-only access to Backup Center.",
@@ -975,6 +982,7 @@ class BackupCenterApp {
     );
 
     const close = modal({
+      session,
       within: this.ctx.root,
       title: "Off-site backup (S3 / Cloudflare R2)",
       body,
@@ -1545,7 +1553,7 @@ class BackupCenterApp {
 
   // --------------------------------------------------------- restore guide
 
-  private async openRestoreGuide(backup: BackupRow): Promise<void> {
+  private async openRestoreGuide(backup: BackupRow, session: DialogSession): Promise<void> {
     if (this.readOnly || backup.downloadable === false) {
       this.ctx.toast.warning("The restore guide is available to administrators only.");
       return;
@@ -1562,6 +1570,7 @@ class BackupCenterApp {
       stepsHost,
     );
     const close = modal({
+      session,
       within: this.ctx.root,
       title: `Restore guide — ${backup.fileName || backup.id}`,
       body,

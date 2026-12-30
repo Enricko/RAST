@@ -23,7 +23,7 @@ import { PAGE_ID } from "../core/page-id";
 import type { SnapPlace, WindowPlacement, WindowRect, WindowState } from "../core/wm";
 import { Pieces, difference, leftOut, merged, putBack, without, type SessionChanges } from "./together/changes";
 import type { SavedDialog } from "./window-dialogs";
-import type { WindowView } from "./window-view";
+import { isTyped, type WindowView } from "./window-view";
 
 export const SESSION_PATH = "/api/desktop/session";
 export const CHANGES_PATH = "/api/desktop/session/changes";
@@ -196,12 +196,13 @@ interface Flight {
 
 /** The changes without what was typed (new windows keep theirs). */
 function withoutTexts(changes: SessionChanges): SessionChanges | null {
-  if (!changes.windows?.some((window) => window.fields && !window.appId)) return changes;
+  if (!changes.windows?.some((window) => !window.appId && window.fields?.some(({ field }) => isTyped(field)))) return changes;
   const windows = changes.windows
     .map((window) => {
       if (window.appId) return window;
-      const { fields: _, ...rest } = window;
-      return rest;
+      const { fields, ...rest } = window;
+      const chosen = fields?.filter(({ field }) => !isTyped(field));
+      return chosen?.length ? { ...rest, fields: chosen } : rest;
     })
     .filter((window) => Object.keys(window).length > 1);
   const { windows: _, ...rest } = changes;
