@@ -147,6 +147,11 @@ pub async fn cancel_job(
     {
         return Err(AppError::NotFound("job not found"));
     }
+    // A visitor's part in the account's jobs is that in its files.
+    let kind = job.get("kind").and_then(Value::as_str).unwrap_or_default();
+    if user.visit.is_some() && !kind.starts_with("file.") {
+        return Err(AppError::Forbidden("a visitor cannot stop this"));
+    }
     let cancelled = state.jobs.cancel(&id);
     audit::record_with_events(
         &state.db,

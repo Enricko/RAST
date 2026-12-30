@@ -11,10 +11,15 @@
 //!   the account ends it or the sign-in that made it at once, and after
 //!   [`LONGEST`] in any case. Using it extends nothing, and a restart of RAST
 //!   ends all of them.
-//! - **Not the whole account** ([`allows`], [`opens`]): its sign-in, other
-//!   accounts and the server's settings are closed to every visitor. What
-//!   could leave something behind (a shell, containers, backups, installing
-//!   software, the server's own files) is open only when the account said so.
+//! - **Never an administrator**, also on an administrator's desktop
+//!   (`AuthUser::is_admin`): settings, other accounts, root shells, Docker,
+//!   backups and the server's own files are out of reach. So is the account's
+//!   sign-in ([`allows`]).
+//! - **The account's files**, and its own apps when the account said so
+//!   ([`opens`]): a list of what is open, not of what is closed.
+//! - **On its pages as well**: they show what a visitor opens, with the
+//!   account's rights, so windows of closed apps are kept apart
+//!   (`together::closed`).
 //! - **Told apart**: Activity Logs name the visitor beside the account, and
 //!   Control Panel → Profile lists the session by their name.
 //!
@@ -23,7 +28,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -55,8 +60,10 @@ struct Visit {
     by: String,
     name: String,
     device: String,
-    /// Also what could leave something behind.
+    /// The account's own apps too.
     full: bool,
+    /// It is an administrator's desktop.
+    admin: bool,
     since: Instant,
     since_ms: i64,
     kept: Instant,
@@ -76,7 +83,10 @@ impl Visit {
 pub struct Scope {
     pub visit: String,
     pub name: String,
+    /// The account's own apps too, not only its files.
     pub full: bool,
+    /// It is an administrator's desktop.
+    pub admin: bool,
 }
 
 /// A visit as the account's pages see it.
@@ -139,6 +149,7 @@ pub fn open(user: &AuthUser, name: &str, device: &str, full: bool) -> Option<(St
             name: name.to_string(),
             device: device.to_string(),
             full,
+            admin: user.role == super::Role::Admin,
             since: now,
             since_ms: crate::db::now_ms(),
             kept: now,
@@ -217,14 +228,6 @@ pub fn end_with(session: &str) -> Vec<Ended> {
     end_where(|visit| visit.by == session || visit.session.as_deref() == Some(session))
 }
 
-/// The sign-in that made the visit of this session.
-pub fn made_by(session: &str) -> Option<String> {
-    all()
-        .values()
-        .find(|visit| visit.session.as_deref() == Some(session))
-        .map(|visit| visit.by.clone())
-}
-
 /// The sign-ins that made the visits there are.
 pub fn makers() -> Vec<String> {
     let mut makers: Vec<String> = all().values().map(|visit| visit.by.clone()).collect();
@@ -263,40 +266,59 @@ pub fn is_agent(user_agent: &str) -> bool {
     user_agent.starts_with(AGENT)
 }
 
-/// The visit this session belongs to, while it goes on.
-pub fn of(session: &str) -> Option<Scope> {
+/// The visit this session belongs to, while it goes on, and the sign-in that
+/// made it. Asked once for each request (`session::validate`): what a
+/// request may do is decided then, also when the visit ends meanwhile.
+pub fn of(session: &str) -> Option<(Arc<Scope>, String)> {
     let now = Instant::now();
     all()
         .iter()
         .find(|(_, visit)| visit.session.as_deref() == Some(session) && visit.lives(now))
-        .map(|(id, visit)| Scope {
-            visit: id.clone(),
-            name: visit.name.clone(),
-            full: visit.full,
+        .map(|(id, visit)| {
+            let scope = Scope {
+                visit: id.clone(),
+                name: visit.name.clone(),
+                full: visit.full,
+                admin: visit.admin,
+            };
+            (Arc::new(scope), visit.by.clone())
         })
 }
 
-/// Apps closed to every visitor: the server's and the account's own settings,
-/// letting others in, and licenses.
-const NEVER: &[&str] = &["controlpanel", "remote", "pro"];
-/// Apps that could leave something behind: shells, containers and web apps,
-/// backups, installing software, an assistant that works for the account, the
-/// server's own databases and files.
-const LASTING: &[&str] = &[
-    "terminal",
+/// Apps open to every visitor: the account's files, and what shows them.
+const FILES: &[&str] = &[
+    "files",
+    access::NOTEPAD_APP,
+    access::LAUNCHER_APP,
+    "monitor",
+    "wordcraft",
+    "pdfcraft",
+];
+/// Apps closed to every visitor: settings of the server and the account,
+/// letting others in, licenses, and what only administrators have.
+const NEVER: &[&str] = &[
+    "controlpanel",
+    "remote",
+    "pro",
+    "packages",
     "applications",
     "backup",
-    "packages",
-    "agent",
     "deploy",
-    "mysql",
+    "studio",
     "phpmyadmin",
     access::SERVER_FILES,
 ];
+/// Closed on an administrator's desktop as well. The account's own pages show
+/// what a visitor opens, and there these work with administrator rights.
+const NEVER_THERE: &[&str] = &["terminal", "agent", "db"];
 
-/// Whether a visitor may use this app.
+/// Whether a visitor may use this app. An app nobody thought of here is one
+/// of the account's own apps: open with those only.
 pub fn opens(scope: &Scope, app_id: &str) -> bool {
-    !NEVER.contains(&app_id) && (scope.full || !LASTING.contains(&app_id))
+    if NEVER.contains(&app_id) || (scope.admin && NEVER_THERE.contains(&app_id)) {
+        return false;
+    }
+    scope.full || FILES.contains(&app_id)
 }
 
 /// What a visitor may ask of the routes under `/api/<name>`.
@@ -304,28 +326,25 @@ enum Gate {
     Open,
     /// Only to read.
     Read,
-    /// To read; more when the account opened what lasts as well.
-    ReadOrFull,
+    /// With the account's own apps.
     Full,
     Never,
 }
 
 /// Every first part of RAST's own addresses. (An app package's are its
-/// app's: [`opens`] decides.)
+/// app's: [`opens`] decides.) What only administrators may do is closed to
+/// visitors everywhere (`AuthUser::is_admin`).
 fn gate(name: &str) -> Option<Gate> {
     Some(match name {
-        "access" | "android" | "appearance" | "appfiles" | "appweb" | "bootstrap"
-        | "circuit-studio" | "code" | "dbstudio" | "desktop" | "domains" | "events" | "files"
-        | "fonts" | "jobs" | "logs" | "mail" | "monitor" | "notifications" | "prefs" | "public"
-        | "rast-code" | "webstorage" => Gate::Open,
-        "appguests" | "appsites" | "hardware" | "system" => Gate::Read,
-        // A link outlives the visit.
-        "links" | "packages" => Gate::ReadOrFull,
-        "ai" | "apps" | "backups" | "docker" | "mysql" | "phpmyadmin" | "studio" | "terminal" => {
-            Gate::Full
-        }
-        "alerts" | "auth" | "groups" | "network" | "overload" | "security" | "settings"
-        | "setup" | "shares" | "users" | "visit" | "visits" => Gate::Never,
+        "access" | "appearance" | "appfiles" | "appweb" | "bootstrap" | "desktop" | "events"
+        | "files" | "fonts" | "jobs" | "monitor" | "notifications" | "prefs" | "public"
+        | "webstorage" => Gate::Open,
+        "appguests" | "appsites" | "system" => Gate::Read,
+        "ai" | "android" | "circuit-studio" | "code" | "dbstudio" | "domains" | "links"
+        | "logs" | "mail" | "mysql" | "rast-code" | "terminal" => Gate::Full,
+        "alerts" | "apps" | "auth" | "backups" | "docker" | "groups" | "hardware" | "network"
+        | "overload" | "packages" | "phpmyadmin" | "security" | "settings" | "setup" | "shares"
+        | "studio" | "users" | "visit" | "visits" => Gate::Never,
         _ => return None,
     })
 }
@@ -339,34 +358,27 @@ pub fn allows(scope: &Scope, method: &Method, path: &str) -> bool {
     {
         return true;
     }
-    // RAST's own update, mail's settings for the whole server, and what apps
-    // ask of the account's own pages.
-    if path.starts_with("/api/system/update")
-        || path.starts_with("/api/mail/admin")
-        || path.starts_with("/api/desktop/requests")
+    // What apps ask of the account's own pages, and the whole session at
+    // once: with it, windows a visitor does not see.
+    if path.starts_with("/api/desktop/requests")
+        || (*method == Method::PUT && path == "/api/desktop/session")
     {
         return false;
     }
-    // The whole session at once: with it, windows a visitor does not see.
-    if *method == Method::PUT && path == "/api/desktop/session" {
+    let app = access::middleware::app_for_path(path);
+    if app.is_some_and(|app| !opens(scope, app)) {
         return false;
-    }
-    if let Some(app) = access::middleware::app_for_path(path) {
-        if !opens(scope, app) {
-            return false;
-        }
     }
     let Some(name) = path
         .strip_prefix("/api/")
         .and_then(|rest| rest.split('/').next())
     else {
-        // Pages of the account's own programs (VS Code): the app decided.
-        return true;
+        // Pages of the account's own programs (VS Code).
+        return app.is_some();
     };
     match gate(name) {
         Some(Gate::Open) => true,
         Some(Gate::Read) => read,
-        Some(Gate::ReadOrFull) => read || scope.full,
         Some(Gate::Full) => scope.full,
         Some(Gate::Never) => false,
         None => opens(scope, name),
@@ -386,6 +398,7 @@ mod tests {
             session_id: format!("own-{id}"),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         }
     }
 
@@ -394,6 +407,7 @@ mod tests {
             visit: "v".into(),
             name: "Budi".into(),
             full,
+            admin: true,
         }
     }
 
@@ -410,7 +424,9 @@ mod tests {
         assert!(of("s-9001").is_none());
         assert!(entered(&id, "s-9001"));
         assert!(!entered(&id, "s-other"), "one browser");
-        assert_eq!(of("s-9001").unwrap().name, "Budi");
+        assert_eq!(of("s-9001").unwrap().0.name, "Budi");
+        assert_eq!(of("s-9001").unwrap().1, "own-9001");
+        assert!(of("s-9001").unwrap().0.admin);
         assert!(keep(9002, &id).is_none(), "another account");
         assert_eq!(keep(9001, &id), Some(Some("s-9001".into())));
         assert!(end(9002, &id).is_none());
@@ -457,50 +473,69 @@ mod tests {
                 "/api/settings",
                 "/api/security/policy",
                 "/api/network",
-                "/api/system/update",
-                "/api/system/update/install",
-                "/api/mail/admin/dkim",
+                "/api/hardware",
                 "/api/visits/x",
                 "/api/visit/enter",
                 "/api/remote/live",
                 "/api/pro/licenses",
+                "/api/deploy/projects",
+                "/api/studio/base-domain",
+                "/api/docker/containers",
+                "/api/apps/1/start",
+                "/api/backups",
+                "/api/packages/install",
                 "/api/desktop/requests/1/claim",
+                "/api/terminal/sessions",
+                "/api/ai/conversations",
+                "/api/db/servers",
+                "/phpmyadmin/",
+                "/somewhere/else",
             ] {
                 assert!(!allows(&budi, &get, path), "GET {path}");
                 assert!(!allows(&budi, &post, path), "POST {path}");
             }
-            for path in ["/api/visits", "/api/auth/me", "/api/appguests/remote"] {
+            assert!(!allows(&budi, &Method::PUT, "/api/desktop/session"));
+            for path in [
+                "/api/visits",
+                "/api/auth/me",
+                "/api/appguests/remote",
+                "/api/system/info",
+            ] {
                 assert!(allows(&budi, &get, path), "GET {path}");
                 assert!(!allows(&budi, &post, path), "POST {path}");
             }
             for path in [
                 "/api/files/mkdir",
-                "/api/desktop/session",
+                "/api/desktop/session/changes",
                 "/api/desktop/live",
                 "/api/prefs",
-                "/api/rast-code/x",
-                "/api/web-browser/x",
+                "/api/webstorage/wordcraft",
                 "/api/auth/logout",
             ] {
                 assert!(allows(&budi, &post, path), "POST {path}");
             }
             for path in [
-                "/api/terminal/sessions",
-                "/api/docker/containers",
-                "/api/apps/1/start",
-                "/api/backups",
-                "/api/ai/conversations",
-                "/api/packages/install",
-                "/api/studio/projects",
-                "/api/deploy/projects",
+                "/code/",
+                "/api/code/start",
+                "/api/rast-code/x",
+                "/api/web-browser/x",
+                "/api/some-app-of-later/x",
+                "/api/mail/send",
                 "/api/links",
+                "/api/logs",
+                "/api/domains/enter",
             ] {
+                assert_eq!(allows(&budi, &get, path), full, "GET {path}");
                 assert_eq!(allows(&budi, &post, path), full, "POST {path}");
             }
-            assert!(allows(&budi, &get, "/api/links"));
-            assert_eq!(opens(&budi, access::SERVER_FILES), full);
-            assert!(!opens(&budi, "controlpanel"));
-            assert!(opens(&budi, "files"));
+            assert!(!opens(&budi, access::SERVER_FILES) && opens(&budi, "files"));
+            // On the desktop of somebody who is no administrator these are theirs.
+            let theirs = Scope {
+                admin: false,
+                ..budi
+            };
+            assert_eq!(allows(&theirs, &get, "/api/terminal/sessions"), full);
+            assert_eq!(allows(&theirs, &post, "/api/ai/conversations"), full);
         }
     }
 

@@ -457,7 +457,7 @@ pub async fn me(
                 read_only: grant.read_only,
                 label: app_label(&app_id),
                 installed: grant.fallback != "not-installed",
-                closed: grant.fallback == "visitor",
+                closed: user.visit.is_some() && !grant.allowed,
             },
         );
     }
@@ -465,6 +465,11 @@ pub async fn me(
     let groups = access::group_refs_for_user(&state.db, user.id).await?;
     let policy = totp::enforcement_policy(&state.db).await;
     let must_setup_two_factor = policy.applies_to(record.role) && !record.two_factor_enabled;
+    let mut shown = UserDto::from(record);
+    if user.visit.is_some() {
+        // The page offers a visitor what they have.
+        shown.role = auth::Role::User;
+    }
     Ok(Json(MeResponse {
         csrf_token: csrf::token(&state.secrets, &user.session_id),
         session_expires_at: expires_at,
@@ -485,10 +490,12 @@ pub async fn me(
         } else {
             crate::security::policy::current().idle_logout_minutes
         },
-        user: UserDto::from(record),
+        user: shown,
         window,
         window_app: scope.map(|scope| scope.app),
-        visit: auth::visit::of(&user.session_id).map(|visit| VisitDto { name: visit.name }),
+        visit: user.visit.as_ref().map(|visit| VisitDto {
+            name: visit.name.clone(),
+        }),
     }))
 }
 
@@ -519,7 +526,7 @@ pub(crate) fn account_noted(state: &AppState, user_id: i64, event: &str, to_user
 pub async fn logout(State(state): State<AppState>, user: AuthUser) -> AppResult<Response> {
     // A visitor who signs out leaves (their own sign-in is back with
     // `/api/visit/leave`); an account that does ends its visits.
-    let visitor = auth::visit::of(&user.session_id).is_some();
+    let visitor = user.visit.is_some();
     let why = if visitor {
         "left"
     } else {

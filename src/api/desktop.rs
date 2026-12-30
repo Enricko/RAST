@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    auth::{visit, AuthUser},
+    auth::AuthUser,
     error::{AppError, AppResult},
     state::AppState,
     together::{changes::SessionChanges, closed},
@@ -396,8 +396,8 @@ impl DesktopSession {
 /// until the account's desktop saved one.
 pub async fn get_session(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
     let (mut session, updated_at) = state.together.session(&state.db, user.id).await?;
-    if let Some(visitor) = visit::of(&user.session_id) {
-        session = closed::session_for(session.as_ref(), &visitor);
+    if let Some(visitor) = &user.visit {
+        session = closed::session_for(session.as_ref(), visitor);
     }
     Ok(Json(json!({"session": session, "updatedAt": updated_at})))
 }
@@ -447,14 +447,18 @@ pub async fn change_session(
     headers: HeaderMap,
     Json(body): Json<ChangeBody>,
 ) -> AppResult<Json<Value>> {
-    let visitor = visit::of(&user.session_id);
+    let visitor = user.visit.clone();
+    // (A visitor's page speaks for itself, never for one of the account's.)
+    let origin = origin(&headers).filter(|page| {
+        visitor.is_none() || state.together.is_page_of(user.id, page, &user.session_id)
+    });
     let changed = state
         .together
         .change(
             &state,
             user.id,
-            origin(&headers).as_deref(),
-            visitor.as_ref(),
+            origin.as_deref(),
+            visitor.as_deref(),
             &body.changes,
         )
         .await?;

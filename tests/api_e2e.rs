@@ -2249,6 +2249,7 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     let access = rast::access::folder_access_by_name(&pool, &user, "Legacy Share")
         .await
@@ -2265,6 +2266,7 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     let admin_access = rast::access::folder_access_by_name(&pool, &admin, "Legacy Share")
         .await
@@ -9503,6 +9505,7 @@ async fn a_web_app_is_packaged_from_its_own_pages() {
         session_id: "test".into(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     let home = server.state.storage.homes_root.join("admin");
     let site = home.join("site");
@@ -11050,6 +11053,7 @@ async fn ended_leases_say_why() {
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     server.state.hardware.revoke_app("agent", &admin).await;
     let (_, listed) = host_call(&server, &agent, "GET", "/v1/hardware/leases", None).await;
@@ -13999,6 +14003,7 @@ async fn host_api_16_runs_web_apps_for_an_allowed_package() {
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     let mut env = std::collections::BTreeMap::new();
     env.insert("TOKEN".into(), "s3cret-value".into());
@@ -16031,6 +16036,8 @@ async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
     assert_eq!(apps["files"]["allowed"], true);
     assert_eq!(apps["controlpanel"]["allowed"], false);
     assert_eq!(apps["terminal"]["allowed"], false);
+    assert_eq!(apps["terminal"]["closed"], true);
+    assert_eq!(me["user"]["role"], "user", "nobody visits as administrator");
     let (status, _, you) = get("/api/visits", visitor.clone()).await;
     assert_eq!(
         (status, &you["you"]["host"]),
@@ -16059,10 +16066,36 @@ async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
         "/api/settings",
         "/api/security/policy",
         "/api/terminal/sessions",
+        "/api/links?all=true",
+        "/api/logs/export",
+        "/api/docker/containers",
+        "/api/code/status",
+        "/api/db/servers",
+        "/api/some-package/x",
     ] {
         let (status, _, body) = get(path, visitor.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
     }
+    let (status, _, body) = get("/api/files?path=/server/etc", visitor.clone()).await;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "{status} {body}"
+    );
+    // Jobs of other accounts stay with those, and with administrators.
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, status, created_at) VALUES ('others', 'backup', 'running', 1)",
+    )
+    .execute(&server.state.db)
+    .await
+    .expect("job");
+    let (_, _, jobs) = get("/api/jobs", host.cookie.clone()).await;
+    assert!(jobs.to_string().contains("others"), "{jobs}");
+    let (_, _, jobs) = get("/api/jobs", visitor.clone()).await;
+    assert!(!jobs.to_string().contains("others"), "{jobs}");
+    let (status, _, _) = server
+        .request("POST", "/api/jobs/others/cancel", None, writes.clone())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _, _) = open(writes.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a visitor lets nobody in");
 
@@ -16085,7 +16118,7 @@ async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, _, body) = change(
         json!({"windows": [window("w-fs", "files"), window("w-x", "terminal"), {"key": "w-cp", "params": {"tab": "users"}}],
-               "closed": ["w-cp"]}),
+               "closed": ["w-cp"], "order": ["w-fs"]}),
         writes.clone(),
     )
     .await;
@@ -16100,6 +16133,13 @@ async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
     let (_, _, all) = get("/api/desktop/session", host.cookie.clone()).await;
     assert_eq!(keys(&all), ["w-cp", "w-fs"]);
     assert!(all["session"]["windows"][0]["params"].is_null());
+    // Nor does the account's page open the server's own files for them.
+    let mut shadow = window("w-no", "notepad");
+    shadow["params"] = json!({"tabs": [{"path": "/server/etc/shadow"}]});
+    let (status, _, body) = change(json!({"windows": [shadow]}), writes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, all) = get("/api/desktop/session", host.cookie.clone()).await;
+    assert_eq!(keys(&all), ["w-cp", "w-fs"]);
     let (_, _, seen) = get("/api/desktop/session", visitor.clone()).await;
     assert_eq!(keys(&seen), ["w-fs"]);
     let (status, _, _) = server
@@ -16134,6 +16174,24 @@ async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _, _) = get("/api/auth/me", visitor.clone()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let both = format!("{visitor}; rast_session_home={own}");
+    // Let in again before going back: their own sign-in still waits.
+    let (_, _, again) = open(host.headers_with_csrf()).await;
+    let (status, headers, body) = enter(again["ticket"].clone(), with_cookie(&both)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !cookies_set(&headers).contains_key("rast_session_home"),
+        "{headers:?}"
+    );
+    let visitor = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    // It lasts longer than the longest visit.
+    let left: i64 = sqlx::query_scalar(
+        "SELECT MIN(s.expires_at) FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.username = 'visiting'",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .expect("session");
+    assert!(left - rast::db::now_ms() > 12 * 3_600_000, "{left}");
     let both = format!("{visitor}; rast_session_home={own}");
     let (status, headers, body) = server
         .request("POST", "/api/visit/leave", None, with_cookie(&both))

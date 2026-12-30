@@ -2,7 +2,8 @@
 // *Visits*): the panel that says whose it is, and the way back to one's own.
 //
 // Whoever signs this browser in (RAST Remote's window, or its page for people
-// without an account) posts the ticket to `/api/visit/enter` and opens `/`.
+// without an account) posts the ticket to `/api/visit/enter`, writes the note
+// `rast.visit.at` in `localStorage` and opens `/`.
 // The browser is signed in to that desktop then, in every tab, and its own
 // sign-in waits at the server's visit routes until `/api/visit/leave`.
 //
@@ -15,7 +16,7 @@ import { forgetDrafts } from "../apps/notepad/drafts";
 import { h } from "../core/dom";
 import { iconSvg } from "../core/icons";
 import type { MeResponse } from "../core/types";
-import { VISITS, VISIT_FLAG } from "./visit-news";
+import { VISITS, VISIT_FLAG, goesHome } from "./visit-news";
 
 const KEPT = "rast.visit.kept";
 const BACK = "rast.visit.back";
@@ -35,27 +36,27 @@ function own(): Map<string, string> {
 /** The visitor's own choices wait here; the desktop they visit brings its own. */
 export function begin(me: MeResponse): void {
   try {
-    if (localStorage.getItem(VISIT_FLAG) === null) {
-      localStorage.setItem(KEPT, JSON.stringify([...own()]));
-      localStorage.setItem(VISIT_FLAG, String(me.user.id));
-    }
+    if (localStorage.getItem(KEPT) === null) localStorage.setItem(KEPT, JSON.stringify([...own()]));
+    const hosts = new Set((localStorage.getItem(VISIT_FLAG) ?? "").split(",").filter((id) => /^\d+$/.test(id)));
+    localStorage.setItem(VISIT_FLAG, [...hosts.add(String(me.user.id))].join());
   } catch {
     /* a browser that keeps nothing has nothing to put back */
   }
   new BroadcastChannel(VISITS).postMessage({ at: me.user.displayName || me.user.username });
 }
 
-/** Nothing of the desktop somebody visited stays in this browser. */
-async function putBack(): Promise<void> {
+/** Nothing of the desktops somebody visited stays in this browser. */
+export async function putBack(): Promise<void> {
   try {
-    const host = localStorage.getItem(VISIT_FLAG);
-    if (host === null) return;
-    const kept = JSON.parse(localStorage.getItem(KEPT) ?? "[]") as Array<[string, string]>;
-    for (const name of own().keys()) localStorage.removeItem(name);
-    for (const [name, value] of kept) localStorage.setItem(name, value);
-    localStorage.removeItem(KEPT);
+    const hosts = (localStorage.getItem(VISIT_FLAG) ?? "").split(",").filter(Boolean);
+    const kept = localStorage.getItem(KEPT);
+    if (kept !== null) {
+      for (const name of own().keys()) localStorage.removeItem(name);
+      for (const [name, value] of JSON.parse(kept) as Array<[string, string]>) localStorage.setItem(name, value);
+      localStorage.removeItem(KEPT);
+    }
     localStorage.removeItem(VISIT_FLAG);
-    await forgetDrafts(host);
+    for (const host of hosts) await forgetDrafts(host);
   } catch {
     /* the same */
   }
@@ -80,6 +81,7 @@ let going = false;
 export async function goHome(root: HTMLElement, how: "left" | "ended"): Promise<void> {
   if (going) return;
   going = true;
+  goesHome();
   cover(root, "Going back…", null);
   for (;;) {
     try {
@@ -119,7 +121,7 @@ export function pause(root: HTMLElement, name: string): void {
 }
 
 /** The panel in the corner of the desktop somebody visits. */
-export function visitPanel(root: HTMLElement, me: MeResponse): void {
+export function visitPanel(root: HTMLElement, me: MeResponse, leave: () => void): void {
   const desktop = root.querySelector<HTMLElement>(".desktop");
   if (!desktop) return;
   const host = me.user.displayName || me.user.username;
@@ -127,7 +129,7 @@ export function visitPanel(root: HTMLElement, me: MeResponse): void {
     "div",
     { class: "visit-body" },
     h("p", {}, `You work here as ${me.visit?.name ?? "a visitor"}.`),
-    h("button", { class: "btn btn-danger", type: "button", onClick: () => void goHome(root, "left") }, "Leave"),
+    h("button", { class: "btn btn-danger", type: "button", onClick: leave }, "Leave"),
   );
   const toggle = h(
     "button",

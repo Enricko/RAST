@@ -316,11 +316,11 @@ async fn deliverable(
     // next sample without reconnecting.
     // Somebody who visits the desktop hears of the windows open to them, and
     // carries out nothing that apps ask of the account's pages.
-    let visitor = auth::visit::of(&user.session_id);
+    let visitor = user.visit.as_deref();
     if visitor.is_some() && event.kind == "desktop.request" {
         return None;
     }
-    let payload = if let (Some(scope), "desktop.session") = (&visitor, event.kind.as_str()) {
+    let payload = if let (Some(scope), "desktop.session") = (visitor, event.kind.as_str()) {
         let mut data = event.data.clone();
         crate::together::closed::cut(&mut data["session"], scope);
         data

@@ -217,6 +217,7 @@ mod tests {
             session_id: "test".into(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         }
     }
 
@@ -229,6 +230,7 @@ mod tests {
             session_id: "test".into(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         }
     }
 

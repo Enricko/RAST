@@ -92,6 +92,8 @@ pub struct SessionRecord {
     pub user_agent: String,
     /// For an app window's session (host API 8): what it is bound to.
     pub window: Option<super::window::WindowScope>,
+    /// For a visitor's session: what it reaches.
+    pub visit: Option<std::sync::Arc<super::visit::Scope>>,
 }
 
 /// Create a window session of `user_id` for `app`'s window, opened by
@@ -148,6 +150,18 @@ pub async fn create_visit(
     Ok(NewSession { expires_at, ..made })
 }
 
+/// A visitor's own sign-in is not used while they visit: it lasts at least
+/// `until`, within its longest age.
+pub async fn outlast(pool: &SqlitePool, record: &SessionRecord, until: i64) -> AppResult<()> {
+    let until = until.min(record.created_at + ABSOLUTE_MAX_AGE_MS);
+    sqlx::query("UPDATE sessions SET expires_at = MAX(expires_at, ?) WHERE id = ?")
+        .bind(until)
+        .bind(&record.session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Validate a token and return its session, or `None` when expired/revoked.
 pub async fn validate(
     pool: &SqlitePool,
@@ -184,6 +198,7 @@ pub async fn validate(
             }
             _ => None,
         },
+        visit: None,
     };
 
     // An app window's session (host API 8) ends WINDOW_SESSION_HOURS after
@@ -209,12 +224,11 @@ pub async fn validate(
 
     // A visitor's session lives as long as its visit, however it is used.
     if super::visit::is_agent(&record.user_agent) {
-        let by = super::visit::of(&record.session_id)
-            .and_then(|_| super::visit::made_by(&record.session_id));
-        return Ok(match by {
-            Some(by) if goes_on(pool, &by).await? => Some(record),
-            _ => None,
-        });
+        let Some((scope, by)) = super::visit::of(&record.session_id) else {
+            return Ok(None);
+        };
+        record.visit = Some(scope);
+        return Ok(goes_on(pool, &by).await?.then_some(record));
     }
 
     // Sliding expiry: extend on activity, capped by the absolute lifetime.

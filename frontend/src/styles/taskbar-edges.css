@@ -198,11 +198,17 @@
   height: min(640px, calc(100 * var(--vh) - var(--taskbar-h) - 22px - var(--safe-bottom)));
 }
 
+/* Something stays in the bottom right corner (who visits this desktop): the tray's panels open above it. */
+.desktop .menu-panel:is(.user-menu, .status-panel, .clock-panel, .notif-panel),
+:root[data-taskbar="right"] .desktop .menu-panel:is(.user-menu, .status-panel, .clock-panel, .notif-panel) {
+  bottom: calc(var(--desk-bottom) + var(--corner-h, 0px) + 10px);
+}
+
 /* On a short screen (a phone on its side) these scroll instead of running off it. */
 .desktop .user-menu,
 .desktop .status-panel,
 .desktop .clock-panel {
-  max-height: calc(100 * var(--vh) - var(--desk-top) - var(--desk-bottom) - 20px);
+  max-height: calc(100 * var(--vh) - var(--desk-top) - var(--desk-bottom) - var(--corner-h, 0px) - 20px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }

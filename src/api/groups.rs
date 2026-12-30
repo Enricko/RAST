@@ -1369,6 +1369,7 @@ fn auth_user_from_record(record: &users::UserRecord) -> AuthUser {
         session_id: String::new(),
         quota_bytes: record.quota_bytes,
         must_change_password: record.must_change_password,
+        visit: None,
     }
 }
 

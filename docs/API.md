@@ -92,17 +92,23 @@ the visit: ended by the account, 90 seconds after the account's page said last
 that it goes on, together with the sign-in that made it, after 12 hours, or
 when RAST restarts.
 
-Closed to every visitor: the account's sign-in, users, groups and shares,
-settings, security, network, updates, RAST Remote and RAST Pro. Closed unless
-the visit is `full`: Terminal, Docker, backups, App Center's changes, share
-links, RAST AI, RAST Deploy, MySQL, phpMyAdmin and Server folders. What a
-visitor sends about a window of a closed app is left out, and they hear nothing
-of it: the account's pages would repeat it with the account's rights.
+A visitor reaches the account's files, with File Station, Notepad, WordCraft
+and PdfCraft, and the Resource Monitor. A `full` visit also opens its other
+apps, such as Mail, VS Code and RAST Code. Nobody is an administrator during a
+visit, also on an administrator's desktop: the account's sign-in, users,
+groups, shares, settings, security, network, updates, App Center, Docker,
+backups, Server folders, RAST Remote, RAST Pro and RAST Deploy stay closed. On
+an administrator's desktop Terminal, RAST AI and RAST DB Studio stay closed as
+well. What a visitor sends about a window of a closed app, or one that shows
+the server's own files, is left out, and they hear nothing of it: the
+account's pages would repeat it with the account's rights.
 `GET /api/auth/me` has `visit: {name}`, and `closed: true` for each closed app.
 Activity Logs name both: `ani (Budi visiting)`.
 
 A page that takes somebody to a desktop posts the ticket and opens `/`. Two
-notes in the tab's `sessionStorage` belong to it: `rast.visit.back` (written
+notes in the tab's `sessionStorage` belong to it, and one in `localStorage`
+(`rast.visit.at`, written empty before the ticket is posted: with it, RAST's
+page finds the way home however early the visit ends): `rast.visit.back` (written
 before: the page under `/guest/` to come back to, instead of `/`) and
 `rast.visit.end` (there afterwards: `left` or `ended`).
 

@@ -38,7 +38,7 @@ impl AuditLog {
     pub fn actor(mut self, user: &AuthUser) -> Self {
         self.user_id = Some(user.id);
         // Somebody who visits the account's desktop is named beside it.
-        self.username = match crate::auth::visit::of(&user.session_id) {
+        self.username = match &user.visit {
             Some(visit) => format!("{} ({} visiting)", user.username, visit.name),
             None => user.username.clone(),
         };
@@ -200,6 +200,7 @@ mod tests {
             session_id: "s".into(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         };
         record(
             &pool,

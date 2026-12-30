@@ -832,6 +832,7 @@ async fn phpmyadmin_opens_the_servers_mysql_for_administrators() {
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     let after_restart = Doors::default();
     after_restart.restore(&server.state).await;

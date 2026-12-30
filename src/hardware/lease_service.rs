@@ -859,6 +859,7 @@ async fn account_may_open(state: &AppState, user_id: i64, app: &crate::apphost::
         session_id: String::new(),
         quota_bytes,
         must_change_password: false,
+        visit: None,
     };
     crate::apphost::proxy::may_open(state, &user, app)
         .await
@@ -1280,6 +1281,7 @@ mod tests {
             session_id: String::new(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         };
         rig.hardware.revoke_app("browser", &admin).await;
         assert!(

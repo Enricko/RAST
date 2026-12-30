@@ -3032,5 +3032,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     desktop.remove();
   }
 
-  return { snapshot, dispose };
+  /** What is not at the server yet goes there; waits a little, never for long. */
+  async function flush(): Promise<void> {
+    if (!sessionReady) return;
+    const saved = sessionSaver.flush().catch(() => undefined);
+    await Promise.race([saved, new Promise((done) => setTimeout(done, 3000))]);
+  }
+
+  return { snapshot, flush, dispose };
 }

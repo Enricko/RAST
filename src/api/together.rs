@@ -59,8 +59,9 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
     together::{
-        changes::SessionChanges, closed::window_of, Arrival, Frame, Pointer, Seat, Update, Words,
-        MAX_BROUGHT, PAGES_EVENT,
+        changes::SessionChanges,
+        closed::{is_server_text, window_of},
+        Arrival, Frame, Pointer, Room, Seat, Update, Words, MAX_BROUGHT, PAGES_EVENT,
     },
 };
 
@@ -173,10 +174,23 @@ enum Word {
 }
 
 impl Word {
+    /// Whether it is about a window or a file that is closed to this visitor.
+    fn is_shut(&self, room: &Room, p: u32) -> bool {
+        let text = match self {
+            Self::Text { k, .. }
+            | Self::Whole { k, .. }
+            | Self::End { k, .. }
+            | Self::Forget { k } => is_server_text(k),
+            _ => false,
+        };
+        text || self.window().is_some_and(|w| room.is_closed_to(p, w))
+    }
+
     /// The window this is about.
     fn window(&self) -> Option<&str> {
         match self {
             Self::Grab { w } | Self::Move { w, .. } | Self::Drop { w } => Some(w),
+            Self::At { at } => at.w.as_deref(),
             Self::Text { k, .. }
             | Self::Whole { k, .. }
             | Self::End { k, .. }
@@ -241,7 +255,7 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
     if !csrf::verify_token(&start.csrf, &state.secrets, &user.session_id) || !page_id(&start.page) {
         return close(socket, "session").await;
     }
-    let visit = crate::auth::visit::of(&user.session_id);
+    let visit = user.visit.as_deref().cloned();
     let visitor = visit.is_some();
     let arrival = Arrival {
         page: start.page,
@@ -365,7 +379,7 @@ async fn take(state: &AppState, seat: &Seat, visitor: bool, word: Word) {
         return;
     }
     // What concerns a window that is closed to a visitor does not count.
-    if visitor && word.window().is_some_and(|w| room.is_closed_to(p, w)) {
+    if visitor && word.is_shut(room, p) {
         return;
     }
     let window = |w: &str| !w.is_empty() && w.len() <= MAX_WINDOW;

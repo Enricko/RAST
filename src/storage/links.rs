@@ -646,6 +646,7 @@ pub async fn owner(pool: &SqlitePool, record: &LinkRecord) -> AppResult<Option<A
         session_id: format!("share-link:{}", record.id),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     match transfer::revalidate_actor(pool, &probe).await {
         Ok(user)
@@ -747,6 +748,7 @@ mod tests {
             session_id: "test".into(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         }
     }
 

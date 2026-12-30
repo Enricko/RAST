@@ -97,7 +97,7 @@ pub fn watch(state: AppState) {
 }
 
 async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<serde_json::Value>> {
-    if let Some(scope) = visit::of(&user.session_id) {
+    if let Some(scope) = &user.visit {
         let host = match user.display_name.trim() {
             "" => user.username.as_str(),
             name => name,
@@ -261,12 +261,16 @@ async fn enter(
             )
             .await;
         }
-        Some((token, _)) => {
+        Some((token, record)) => {
+            let until = db::now_ms() + (hours as i64 + 3600) * 1000;
+            session::outlast(&state.db, &record, until).await?;
             out.append(
                 header::SET_COOKIE,
                 cookie(&state, HOME_COOKIE, &token, HOME_PATH, hours + 3600),
             );
         }
+        // The last visit is over already: their own sign-in still waits.
+        None if waiting(&state, &headers).await?.is_some() => {}
         None => {
             out.append(
                 header::SET_COOKIE,
@@ -291,17 +295,22 @@ async fn enter(
     Ok(response)
 }
 
+/// The visitor's own sign-in that waits in this browser, where it still counts.
+async fn waiting(state: &AppState, headers: &HeaderMap) -> AppResult<Option<String>> {
+    let Some(token) = auth::cookie_value(headers, HOME_COOKIE) else {
+        return Ok(None);
+    };
+    let record = session::validate(&state.db, &token, state.config.session_ttl_hours).await?;
+    Ok(record
+        .filter(|record| record.visit.is_none())
+        .map(|_| token))
+}
+
 /// The cookies of a browser whose visit is over: its own sign-in, where it
 /// still counts, or none. (True: it is back.)
 async fn homeward(state: &AppState, headers: &HeaderMap, out: &mut HeaderMap) -> AppResult<bool> {
     let hours = state.config.session_ttl_hours;
-    let home = match auth::cookie_value(headers, HOME_COOKIE) {
-        Some(token) => session::validate(&state.db, &token, hours)
-            .await?
-            .filter(|record| !visit::is_agent(&record.user_agent))
-            .map(|_| token),
-        None => None,
-    };
+    let home = waiting(state, headers).await?;
     match &home {
         Some(token) => {
             out.append(

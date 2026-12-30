@@ -612,7 +612,7 @@ pub async fn folder_access_by_name(
     user: &AuthUser,
     share_name: &str,
 ) -> AppResult<FolderAccess> {
-    if user.is_admin() {
+    if user.has_every_folder() {
         let row = sqlx::query("SELECT id, name FROM shares WHERE name = ?")
             .bind(share_name)
             .fetch_optional(pool)
@@ -621,7 +621,7 @@ pub async fn folder_access_by_name(
         return Ok(FolderAccess {
             share_id: row.get("id"),
             share_name: row.get::<String, _>("name"),
-            level: Some(Perm::Admin),
+            level: Some(admin_level(user)),
             sources: Vec::new(),
             fallback: Some("admin".into()),
         });
@@ -642,13 +642,23 @@ pub async fn folder_access_by_name(
     Ok(access)
 }
 
+/// An administrator's level in every shared folder. (Who visits their desktop
+/// works with the files, and gives nobody access.)
+fn admin_level(user: &AuthUser) -> Perm {
+    if user.is_admin() {
+        Perm::Admin
+    } else {
+        Perm::Write
+    }
+}
+
 /// Evaluate access to a shared folder by id.
 pub async fn folder_access_by_id(
     pool: &SqlitePool,
     user: &AuthUser,
     share_id: &str,
 ) -> AppResult<FolderAccess> {
-    if user.is_admin() {
+    if user.has_every_folder() {
         let row = sqlx::query("SELECT id, name FROM shares WHERE id = ?")
             .bind(share_id)
             .fetch_optional(pool)
@@ -657,7 +667,7 @@ pub async fn folder_access_by_id(
         return Ok(FolderAccess {
             share_id: row.get("id"),
             share_name: row.get::<String, _>("name"),
-            level: Some(Perm::Admin),
+            level: Some(admin_level(user)),
             sources: Vec::new(),
             fallback: Some("admin".into()),
         });
@@ -684,11 +694,11 @@ async fn compute_folder(
     share_id: String,
     share_name: String,
 ) -> AppResult<FolderAccess> {
-    if user.is_admin() {
+    if user.has_every_folder() {
         return Ok(FolderAccess {
             share_id,
             share_name,
-            level: Some(Perm::Admin),
+            level: Some(admin_level(user)),
             sources: Vec::new(),
             fallback: Some("admin".into()),
         });
@@ -823,17 +833,19 @@ pub async fn app_access(pool: &SqlitePool, user: &AuthUser, app_id: &str) -> App
             fallback: "not-installed".into(),
         });
     }
-    // A visitor has what the account opened to them (auth::visit).
-    if crate::auth::visit::of(&user.session_id)
-        .is_some_and(|scope| !crate::auth::visit::opens(&scope, app_id))
-    {
-        return Ok(AppAccess {
-            app_id: app_id.to_string(),
-            allowed: false,
-            read_only: false,
-            sources: Vec::new(),
-            fallback: "visitor".into(),
-        });
+    // A visitor has what the account opened to them (auth::visit), of what
+    // the account has itself.
+    if let Some(scope) = &user.visit {
+        let open = crate::auth::visit::opens(scope, app_id) && !app_admin_only(app_id);
+        if !open || scope.admin {
+            return Ok(AppAccess {
+                app_id: app_id.to_string(),
+                allowed: open,
+                read_only: false,
+                sources: Vec::new(),
+                fallback: "visitor".into(),
+            });
+        }
     }
     if user.is_admin() {
         return Ok(AppAccess {
@@ -1284,7 +1296,7 @@ pub async fn event_allowed(
     kind: &str,
     data: &serde_json::Value,
 ) -> bool {
-    if user.is_admin() && crate::auth::visit::of(&user.session_id).is_none() {
+    if user.is_admin() {
         return true;
     }
     match event_app(kind, data) {

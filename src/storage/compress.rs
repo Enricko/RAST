@@ -349,6 +349,7 @@ mod tests {
                 session_id: "test".into(),
                 quota_bytes: quota,
                 must_change_password: false,
+                visit: None,
             },
         }
     }

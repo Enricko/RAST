@@ -68,17 +68,24 @@ export async function boot(root: HTMLElement): Promise<void> {
   let handlingLostSession = false;
   /** This page shows somebody else's desktop, for as long as they allow. */
   let visiting = false;
-  const goHome = (how: "left" | "ended"): void => {
+  const stop = (): void => {
     desktop?.dispose();
     desktop = null;
     events.stop();
-    void import("./visit").then((visit) => visit.goHome(root, how));
+    document.querySelectorAll(".modal-backdrop").forEach((node) => node.remove());
+  };
+  const goHome = async (how: "left" | "ended"): Promise<void> => {
+    // What was done last here goes to the server first.
+    if (how === "left") await desktop?.flush();
+    stop();
+    await (await import("./visit")).goHome(root, how);
   };
   // Another tab went onto somebody's desktop: the browser is signed in there now.
   hearVisits((at) => {
     if (visiting) return;
-    if (at === null) window.location.reload();
-    else void import("./visit").then((visit) => visit.pause(root, at));
+    if (at === null) return window.location.reload();
+    stop();
+    void import("./visit").then((visit) => visit.pause(root, at));
   });
 
   // Package Center apps are known before the desktop opens saved windows.
@@ -88,6 +95,8 @@ export async function boot(root: HTMLElement): Promise<void> {
     if (me.visit && !visiting) {
       visiting = true;
       (await import("./visit")).begin(me);
+    } else if (!me.visit && onVisit()) {
+      await (await import("./visit")).putBack();
     }
     // A domain for people with an account sent this visitor here to sign in.
     const back = enterAddress(window.location.search);
@@ -113,12 +122,12 @@ export async function boot(root: HTMLElement): Promise<void> {
       restore: pendingRestore,
       solo: soloApp(me),
       onSignedOut: (notice) => {
-        if (visiting) return goHome("left");
+        if (visiting) return void goHome("left");
         pendingRestore = null;
         showLogin(notice);
       },
       onSessionRevoked: (reason) => {
-        if (visiting) return goHome("ended");
+        if (visiting) return void goHome("ended");
         if (handlingLostSession) return;
         handlingLostSession = true;
         pendingRestore = null;
@@ -130,7 +139,7 @@ export async function boot(root: HTMLElement): Promise<void> {
       },
     });
     pendingRestore = null;
-    if (me.visit) void import("./visit").then((visit) => visit.visitPanel(root, me));
+    if (me.visit) void import("./visit").then((visit) => visit.visitPanel(root, me, () => void goHome("left")));
   };
 
   const showLogin = (notice?: string): void => {
@@ -149,7 +158,7 @@ export async function boot(root: HTMLElement): Promise<void> {
   };
 
   api.onSessionLost(() => {
-    if (visiting) return goHome("ended");
+    if (visiting) return void goHome("ended");
     if (!desktop || handlingLostSession) return;
     handlingLostSession = true;
     // Preserve the workspace: remember which apps were open, then re-open them
@@ -173,7 +182,7 @@ export async function boot(root: HTMLElement): Promise<void> {
 
   if (!bootstrap.authenticated) {
     // A visit that ended while no page was open: one's own sign-in may be back.
-    if (onVisit()) goHome("ended");
+    if (onVisit()) void goHome("ended");
     else showLogin();
     return;
   }

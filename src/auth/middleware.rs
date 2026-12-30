@@ -142,6 +142,7 @@ pub async fn require_auth(
         session_id: record.session_id.clone(),
         quota_bytes: row.quota_bytes,
         must_change_password: row.must_change_password,
+        visit: record.visit.clone(),
     };
 
     // An app window's session (host API 8, auth::window): still bound to
@@ -161,8 +162,8 @@ pub async fn require_auth(
     }
 
     // A visitor's session (auth::visit) reaches what its account opened.
-    if let Some(scope) = crate::auth::visit::of(&record.session_id) {
-        if !crate::auth::visit::allows(&scope, req.method(), req.uri().path()) {
+    if let Some(scope) = &user.visit {
+        if !crate::auth::visit::allows(scope, req.method(), req.uri().path()) {
             return Err(AppError::Forbidden("this is closed to visitors"));
         }
     }

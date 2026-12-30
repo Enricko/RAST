@@ -12,9 +12,48 @@ use serde_json::Value;
 
 use super::changes::SessionChanges;
 use crate::{
-    api::desktop::DesktopSession,
+    api::desktop::{DesktopSession, SavedDialog},
     auth::visit::{opens, Scope},
 };
+
+/// Whether this names a place in the server's own files, however it is
+/// written: no visitor has those, and the account's page would open them.
+fn names_server(text: &str) -> bool {
+    let Some(at) = text.find('/') else {
+        return false;
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text[at..].split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case("server"))
+}
+
+fn names_server_in(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(text)) => names_server(text),
+        Some(Value::Array(all)) => all.iter().any(|one| names_server_in(Some(one))),
+        Some(Value::Object(all)) => all
+            .iter()
+            .any(|(name, one)| names_server(name) || names_server_in(Some(one))),
+        _ => false,
+    }
+}
+
+fn shows_server(params: Option<&Value>, dialogs: &[SavedDialog]) -> bool {
+    names_server_in(params)
+        || dialogs
+            .iter()
+            .any(|dialog| names_server_in(dialog.params.as_ref()))
+}
 
 /// The keys of the windows that are closed to a visitor.
 pub fn keys(session: Option<&DesktopSession>, scope: &Scope) -> HashSet<String> {
@@ -22,7 +61,10 @@ pub fn keys(session: Option<&DesktopSession>, scope: &Scope) -> HashSet<String> 
         session
             .windows
             .iter()
-            .filter(|window| !opens(scope, &window.app_id))
+            .filter(|window| {
+                !opens(scope, &window.app_id)
+                    || shows_server(window.params.as_ref(), &window.dialogs)
+            })
             .map(|window| window.key.clone())
             .collect()
     })
@@ -58,19 +100,21 @@ pub fn changes_for(
     scope: &Scope,
 ) -> SessionChanges {
     let mut changes = changes.clone();
-    // (A window opened in these very changes is in `closed` once it is there.)
-    let opened: HashSet<String> = changes
+    let shut: HashSet<String> = changes
         .windows
         .iter()
         .filter(|window| {
-            window
-                .app_id
-                .as_deref()
-                .is_some_and(|app| !opens(scope, app))
+            let app = window.app_id.as_deref();
+            app.is_some_and(|app| !opens(scope, app))
+                || shows_server(
+                    window.params.as_ref().and_then(Option::as_ref),
+                    window.dialogs.as_deref().unwrap_or_default(),
+                )
+                || window.fields.iter().any(|field| names_server(&field.field))
         })
         .map(|window| window.key.clone())
         .collect();
-    let shut = |key: &String| closed.contains(key) || opened.contains(key);
+    let shut = |key: &String| closed.contains(key) || shut.contains(key);
     changes.windows.retain(|window| !shut(&window.key));
     changes.closed.retain(|key| !shut(key));
     if let Some(order) = &mut changes.order {
@@ -83,9 +127,41 @@ pub fn changes_for(
     changes
 }
 
+/// A visitor's changes of `session`: windows they do not see stay where they
+/// are in the stack.
+pub fn changes_from(
+    changes: &SessionChanges,
+    session: Option<&DesktopSession>,
+    scope: &Scope,
+) -> SessionChanges {
+    let closed = keys(session, scope);
+    let mut taken = changes_for(changes, &closed, scope);
+    if let (Some(order), Some(session)) = (&mut taken.order, session) {
+        let there = |key: &String| session.windows.iter().any(|window| window.key == *key);
+        let (known, new): (Vec<String>, Vec<String>) = order.drain(..).partition(there);
+        let mut known = known.into_iter();
+        // The places of open windows get them in the visitor's order.
+        for window in &session.windows {
+            if closed.contains(&window.key) {
+                order.push(window.key.clone());
+            } else if let Some(next) = known.next() {
+                order.push(next);
+            }
+        }
+        order.extend(known.chain(new));
+    }
+    taken
+}
+
 /// The window a text or a field belongs to.
 pub fn window_of(key: &str) -> &str {
     key.split_once('/').map_or(key, |(window, _)| window)
+}
+
+/// Whether a text is one of the server's own files.
+pub fn is_server_text(key: &str) -> bool {
+    key.split_once('/')
+        .is_some_and(|(_, field)| names_server(field))
 }
 
 #[cfg(test)]
@@ -98,6 +174,7 @@ mod tests {
             visit: "v".into(),
             name: "Budi".into(),
             full,
+            admin: false,
         }
     }
 
@@ -156,5 +233,64 @@ mod tests {
         );
         assert!(taken.get("focused").is_none() && taken.get("dialogs").is_none());
         assert_eq!(window_of("cp/new-password"), "cp");
+    }
+
+    #[test]
+    fn windows_a_visitor_does_not_see_stay_where_they_are() {
+        let asked = |order: Value| -> SessionChanges {
+            serde_json::from_value(json!({ "order": order })).unwrap()
+        };
+        let order = |order: Value| {
+            changes_from(&asked(order), Some(&session()), &scope(false))
+                .order
+                .unwrap()
+        };
+        assert_eq!(order(json!(["fs"])), ["fs", "cp", "sh"]);
+        assert_eq!(order(json!(["note", "fs"])), ["fs", "cp", "sh", "note"]);
+        assert_eq!(order(json!(["sh", "cp"])), ["cp", "sh"]);
+    }
+
+    #[test]
+    fn no_window_shows_a_visitor_the_servers_own_files() {
+        for path in [
+            "/server",
+            "/server/etc/shadow",
+            "//server/etc",
+            "/a/../server/x",
+            "f:/server/x",
+            "/./Server",
+        ] {
+            assert!(names_server(path), "{path}");
+        }
+        for path in [
+            "",
+            "server",
+            "/",
+            "/servers/x",
+            "/projects/server/x",
+            "/server/../a",
+            "text",
+        ] {
+            assert!(!names_server(path), "{path}");
+        }
+        assert!(is_server_text("w-x/f:/server/etc/shadow") && !is_server_text("w-x/f:/a/server"));
+        let asked: SessionChanges = serde_json::from_value(json!({"windows": [
+            {"key": "a", "appId": "notepad", "params": {"tabs": [{"path": "/server/etc/shadow"}]}},
+            {"key": "fs", "params": {"path": "/server/etc"}},
+            {"key": "b", "appId": "files", "dialogs": [{"name": "open", "params": {"path": "/server"}}]},
+            {"key": "c", "appId": "files", "params": {"path": "/projects"}},
+        ]}))
+        .unwrap();
+        let taken = changes_from(&asked, Some(&session()), &scope(true)).windows;
+        assert_eq!(
+            taken
+                .iter()
+                .map(|window| window.key.as_str())
+                .collect::<Vec<_>>(),
+            ["c"]
+        );
+        let mut there = session();
+        there.windows[0].params = Some(json!({"path": "/server/etc"}));
+        assert!(keys(Some(&there), &scope(true)).contains("fs"));
     }
 }
