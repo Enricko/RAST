@@ -1192,7 +1192,11 @@ async fn window_consent_view(state: &AppState, user: &AuthUser) -> AppResult<ser
                 "caller": caller,
                 "callerName": app_label(&caller),
                 "app": app,
-                "appName": app_label(&app),
+                "appName": if app == auth::window::VISITS {
+                    "Your desktop, for people you let in".to_string()
+                } else {
+                    app_label(&app)
+                },
                 "createdAt": created_at,
             })
         })
@@ -1239,21 +1243,27 @@ async fn allow_window(
     user: AuthUser,
     Json(body): Json<AllowWindowRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if let Some(refusal) = auth::window::refusal(&body.app) {
-        return Err(AppError::BadRequest(refusal));
-    }
     let caller = state
         .apps
         .get(&body.caller)
         .ok_or_else(|| AppError::bad_request("no such app opens windows on this server"))?;
+    let visits = body.app == auth::window::VISITS;
+    if visits {
+        if !crate::apphost::host_api::may_let_in(&caller) {
+            return Err(AppError::bad_request("this app lets nobody in"));
+        }
+    } else if let Some(refusal) = auth::window::refusal(&body.app) {
+        return Err(AppError::BadRequest(refusal));
+    }
     if !crate::apphost::proxy::may_open(&state, &user, &caller).await? {
         return Err(AppError::Forbidden(
             "you may not open the app that would open the windows",
         ));
     }
-    if !access::app_access(&state.db, &user, &body.app)
-        .await?
-        .allowed
+    if !visits
+        && !access::app_access(&state.db, &user, &body.app)
+            .await?
+            .allowed
     {
         return Err(AppError::Forbidden("you may not open that app"));
     }
@@ -1314,11 +1324,18 @@ async fn allow_window(
         AuditLog::new("auth.window_consent")
             .actor(&user)
             .success()
-            .detail(format!(
-                "{} may open {} windows",
-                app_label(&caller.app_id),
-                app_label(&body.app)
-            )),
+            .detail(if visits {
+                format!(
+                    "{} may let people onto the desktop",
+                    app_label(&caller.app_id)
+                )
+            } else {
+                format!(
+                    "{} may open {} windows",
+                    app_label(&caller.app_id),
+                    app_label(&body.app)
+                )
+            }),
     )
     .await;
     Ok(Json(window_consent_view(&state, &user).await?))
@@ -1338,6 +1355,10 @@ async fn withdraw_window(
         .execute(&state.db)
         .await?;
     let ended = auth::window::end_sessions(&state.db, user.id, &caller, &app).await?;
+    if app == auth::window::VISITS {
+        let visits = auth::visit::end_of_app(&caller, None, Some(user.id));
+        super::visits::over(&state, visits, "the account withdrew its consent").await;
+    }
     sessions_changed(&state, user.id);
     audit::record_with_events(
         &state.db,

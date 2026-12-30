@@ -1064,6 +1064,11 @@ that asks, and never for another one. Without RAST Pro the answer is
 such app) it is 503 `unavailable`. The app's own server program enforces the
 answer: it asks before it serves something, and again from time to time.
 
+`hostApi` 22 lets RAST Remote's server bring people onto an account's desktop
+while no page of the account is open (`/v1/users/{id}/visits`,
+`/v1/visits/keep`, `/v1/visits/{id}`): only for accounts that allowed it with
+their password (docs/API.md, *Visits*).
+
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").
 

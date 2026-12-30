@@ -73,13 +73,13 @@ extended.
 
 ### Visits
 
-An account can let somebody work on its own desktop from their browser, for as
-long as its page says so (`src/auth/visit.rs`). RAST Remote uses this when
-somebody gets control.
+An account can let somebody work on its own desktop from their browser
+(`src/auth/visit.rs`), for as long as whoever made the visit says so: a page of
+the account, or an app that the account allowed to. RAST Remote uses this.
 
 | Method | Path | Body / Notes |
 | --- | --- | --- |
-| GET | `/api/visits` | `{visits:[{id, name, device, full, since, entered}]}`; somebody who visits gets `{you:{name, host}}` |
+| GET | `/api/visits` | `{visits:[{id, name, device, full, since, entered}], apps}` (`apps`: those that may let people in while no page of the account is open); somebody who visits gets `{you:{name, host}}` |
 | POST | `/api/visits` | `{name, device?, full?}` → `{id, ticket}`; at most 6 visits at a time (409) |
 | POST | `/api/visits/{id}/keep` | the visit goes on; without it for 90 seconds it ends |
 | DELETE | `/api/visits/{id}` | ends it at once |
@@ -88,9 +88,17 @@ somebody gets control.
 
 The browser gets a session of the visit. Its own sign-in waits in the cookie
 `rast_session_home`, which only the two routes above see. The session ends with
-the visit: ended by the account, 90 seconds after the account's page said last
-that it goes on, together with the sign-in that made it, after 12 hours, or
-when RAST restarts.
+the visit: ended by the account, 90 seconds after its maker said last that it
+goes on, together with the sign-in that made it, after 12 hours, when the
+visitor's browser asked for nothing for 10 minutes, or when RAST restarts.
+
+An app's server makes visits too (`hostApi` 22, RAST Remote only), once the
+account allowed it with its password and 2FA code: `POST
+/api/auth/window-consents` with `{caller: "remote", app: "visits", password,
+code?}`. Whom it lets in is then the app's to decide, also while the account's
+own pages are closed. Taking it back (`DELETE
+/api/auth/window-consents/remote/visits`) signs those visitors out at once, and
+so does a new password.
 
 A visitor reaches the account's files, with File Station, Notepad, WordCraft
 and PdfCraft, and the Resource Monitor. A `full` visit also opens the

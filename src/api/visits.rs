@@ -3,7 +3,7 @@
 //!
 //! | Route | Who | |
 //! | --- | --- | --- |
-//! | `GET /api/visits` | the account; a visitor | `{visits: [{id, name, device, full, since, entered}]}`; a visitor gets `{you: {name, host}}` instead |
+//! | `GET /api/visits` | the account; a visitor | `{visits: [{id, name, device, full, since, entered}], apps}` (`apps`: those that may let people in while no page is open, `POST /api/auth/window-consents`); a visitor gets `{you: {name, host}}` instead |
 //! | `POST /api/visits` | the account | `{name, device?, full?}` → `{id, ticket}` |
 //! | `POST /api/visits/{id}/keep` | the account | every half minute, or the visit ends |
 //! | `DELETE /api/visits/{id}` | the account | ends it at once |
@@ -29,8 +29,8 @@ use crate::{
         self,
         middleware::origin_allowed,
         session,
-        visit::{self, Ended, HOME_COOKIE},
-        AuthUser,
+        visit::{self, Ended, Maker, HOME_COOKIE},
+        window, AuthUser,
     },
     db,
     error::{AppError, AppResult},
@@ -87,15 +87,36 @@ pub(crate) async fn over(state: &AppState, visits: Vec<Ended>, why: &str) {
     }
 }
 
+/// Whether whoever made visits to this account still may; an app also has to
+/// be there, and open to the account.
+async fn goes_on(state: &AppState, user_id: i64, by: &Maker) -> AppResult<bool> {
+    if let Maker::App(app) = by {
+        let Some(app) = state.apps.get(app) else {
+            return Ok(false);
+        };
+        let user = match crate::apphost::host_api::acting_user(state, user_id).await {
+            Ok(user) => user,
+            // The account is gone, or turned off.
+            Err(AppError::NotFound(_) | AppError::Forbidden(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !crate::apphost::proxy::may_open(state, &user, &app).await? {
+            return Ok(false);
+        }
+    }
+    visit::goes_on(&state.db, user_id, by).await
+}
+
 /// Visits nobody keeps end by themselves.
 pub fn watch(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             over(&state, visit::lapsed(), "nobody kept it open").await;
-            for by in visit::makers() {
-                if matches!(session::goes_on(&state.db, &by).await, Ok(false)) {
-                    over(&state, visit::end_with(&by), "the account's sign-in ended").await;
+            for (user_id, by) in visit::makers() {
+                if matches!(goes_on(&state, user_id, &by).await, Ok(false)) {
+                    let ended = visit::end_by(user_id, &by);
+                    over(&state, ended, "the account's sign-in or consent ended").await;
                 }
             }
         }
@@ -110,13 +131,21 @@ async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<s
         };
         return Ok(Json(json!({ "you": { "name": scope.name, "host": host } })));
     }
-    let _ = state;
-    Ok(Json(json!({ "visits": visit::list(user.id) })))
+    // Apps that may let people in while no page of the account is open.
+    let apps: Vec<String> =
+        sqlx::query_scalar("SELECT caller FROM window_consents WHERE user_id = ? AND app_id = ?")
+            .bind(user.id)
+            .bind(window::VISITS)
+            .fetch_all(&state.db)
+            .await?;
+    Ok(Json(
+        json!({ "visits": visit::list(user.id), "apps": apps }),
+    ))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Open {
+pub(crate) struct Open {
     name: String,
     #[serde(default)]
     device: String,
@@ -139,18 +168,42 @@ async fn open(
     user: AuthUser,
     Json(asked): Json<Open>,
 ) -> AppResult<Response> {
+    let by = Maker::Session(user.session_id.clone());
+    make(&state, &user, by, &asked)
+}
+
+/// Makes a visit to this account's desktop, for its page or for an app it
+/// allowed to: the answer has the ticket.
+pub(crate) fn make(
+    state: &AppState,
+    user: &AuthUser,
+    by: Maker,
+    asked: &Open,
+) -> AppResult<Response> {
     let (name, device) = (words(&asked.name, 60), words(&asked.device, 60));
     if name.is_empty() {
         return Err(AppError::bad_request("a visitor needs a name"));
     }
-    let (id, ticket) = visit::open(&user, &name, &device, asked.full)
+    let (id, ticket) = visit::open(user, by, &name, &device, asked.full)
         .ok_or(AppError::conflict("too many visitors are here already"))?;
     let mut response = Json(json!({ "id": id, "ticket": ticket })).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    changed(&state, user.id);
+    changed(state, user.id);
     Ok(response)
+}
+
+/// The sessions of visits that go on last a little longer.
+pub(crate) async fn prolong(state: &AppState, sessions: &[String]) -> AppResult<()> {
+    for session in sessions {
+        sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(db::now_ms() + visit::KEPT.as_millis() as i64)
+            .bind(session)
+            .execute(&state.db)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn keep(
@@ -159,13 +212,7 @@ async fn keep(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     let session = visit::keep(user.id, &id).ok_or(AppError::NotFound("this visit is over"))?;
-    if let Some(session) = session {
-        sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL")
-            .bind(db::now_ms() + visit::KEPT.as_millis() as i64)
-            .bind(session)
-            .execute(&state.db)
-            .await?;
-    }
+    prolong(&state, session.as_slice()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

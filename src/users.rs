@@ -474,6 +474,12 @@ pub async fn set_password(
     // A new password ends the account's sign-in lockouts, as it always has.
     crate::auth::lockout::clear_account(pool, id).await?;
     crate::auth::session::revoke_all_for_user(pool, id, revoke_sessions_except).await?;
+    // Nobody comes onto the desktop by what was allowed with the old one.
+    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND app_id = ?")
+        .bind(id)
+        .bind(crate::auth::window::VISITS)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

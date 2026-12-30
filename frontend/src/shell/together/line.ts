@@ -23,6 +23,8 @@ export interface Who {
   follow?: number;
   /** Pages of one browser have the same number. */
   browser: number;
+  /** Somebody who was let in: their visit. */
+  visit?: string;
 }
 
 /** Where a pointer is: in a window (or on the desktop), at an element there. */

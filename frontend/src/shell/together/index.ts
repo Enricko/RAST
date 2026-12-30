@@ -468,6 +468,14 @@ export function startTogether(host: TogetherHost): Together {
           // What they do is behind the panel.
           if (p !== null) host.closePanel();
         },
+        end: people.get(you)?.visit
+          ? null
+          : (who) =>
+              void fetch(`/api/visits/${who.visit}`, { method: "DELETE", credentials: "same-origin", headers: { "X-CSRF-Token": host.csrf() } })
+                .then((answer) => {
+                  if (!answer.ok && answer.status !== 404) throw new Error(String(answer.status));
+                })
+                .catch(() => host.toast.error("The visit goes on: RAST did not answer. Try again.")),
         title: host.title,
         rename: (name) => {
           keep(NAME, name);

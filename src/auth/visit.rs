@@ -37,16 +37,19 @@ use serde::Serialize;
 
 use super::{
     session::{hash_token, new_session_id, random_token},
-    AuthUser,
+    window, AuthUser,
 };
-use crate::access;
+use crate::{access, error::AppResult};
 
 /// How long a ticket works.
 pub const TICKET: Duration = Duration::from_secs(60);
-/// How long a visit goes on after its account's page said so last.
+/// How long a visit goes on after its maker said so last.
 pub const KEPT: Duration = Duration::from_secs(90);
 /// The longest visit.
 pub const LONGEST: Duration = Duration::from_secs(12 * 60 * 60);
+/// A visitor whose browser asks for nothing this long is gone: their visit
+/// ends. (Pages that are open ask every half minute.)
+const ABSENT: Duration = Duration::from_secs(10 * 60);
 /// Visits an account may have at once.
 pub const MOST: usize = 6;
 /// The cookie that keeps a visitor's own sign-in until they are back.
@@ -56,8 +59,7 @@ pub(super) const AGENT: &str = "RAST visit: ";
 
 struct Visit {
     user_id: i64,
-    /// The sign-in of the account that made it: it ends with that one.
-    by: String,
+    by: Maker,
     name: String,
     device: String,
     /// The account's own apps too.
@@ -67,14 +69,36 @@ struct Visit {
     since: Instant,
     since_ms: i64,
     kept: Instant,
+    /// Their browser asked for something last.
+    seen: Instant,
     ticket: Option<(Vec<u8>, Instant)>,
     /// The visitor's session, once they entered.
     session: Option<String>,
 }
 
+/// Who made a visit, keeps it, and ends it. It never outlives them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Maker {
+    /// A sign-in of the account: one of its pages.
+    Session(String),
+    /// An app's server, which the account allowed to let people in while no
+    /// page of its own is open (host API 22, [`window::VISITS`]).
+    App(String),
+}
+
+/// Whether whoever made a visit of this account still may.
+pub async fn goes_on(pool: &sqlx::SqlitePool, user_id: i64, by: &Maker) -> AppResult<bool> {
+    match by {
+        Maker::Session(session) => super::session::goes_on(pool, session).await,
+        Maker::App(app) => window::consented(pool, user_id, app, window::VISITS).await,
+    }
+}
+
 impl Visit {
     fn lives(&self, now: Instant) -> bool {
-        now.duration_since(self.kept) < KEPT && now.duration_since(self.since) < LONGEST
+        now.duration_since(self.kept) < KEPT
+            && now.duration_since(self.since) < LONGEST
+            && (self.session.is_none() || now.duration_since(self.seen) < ABSENT)
     }
 }
 
@@ -129,7 +153,13 @@ fn ended(id: String, visit: Visit) -> Ended {
 }
 
 /// A new visit and its ticket; `None`: the account has [`MOST`] already.
-pub fn open(user: &AuthUser, name: &str, device: &str, full: bool) -> Option<(String, String)> {
+pub fn open(
+    user: &AuthUser,
+    by: Maker,
+    name: &str,
+    device: &str,
+    full: bool,
+) -> Option<(String, String)> {
     let mut all = all();
     let now = Instant::now();
     if all
@@ -145,7 +175,7 @@ pub fn open(user: &AuthUser, name: &str, device: &str, full: bool) -> Option<(St
         id.clone(),
         Visit {
             user_id: user.id,
-            by: user.session_id.clone(),
+            by,
             name: name.to_string(),
             device: device.to_string(),
             full,
@@ -153,6 +183,7 @@ pub fn open(user: &AuthUser, name: &str, device: &str, full: bool) -> Option<(St
             since: now,
             since_ms: crate::db::now_ms(),
             kept: now,
+            seen: now,
             ticket: Some((hash_token(&ticket), now + TICKET)),
             session: None,
         },
@@ -189,6 +220,7 @@ pub fn entered(id: &str, session: &str) -> bool {
         return false;
     };
     visit.session = Some(session.to_string());
+    visit.seen = Instant::now();
     true
 }
 
@@ -225,15 +257,77 @@ fn end_where(over: impl Fn(&Visit) -> bool) -> Vec<Ended> {
 
 /// The visits this sign-in made, or is: it ended.
 pub fn end_with(session: &str) -> Vec<Ended> {
-    end_where(|visit| visit.by == session || visit.session.as_deref() == Some(session))
+    end_where(|visit| {
+        matches!(&visit.by, Maker::Session(by) if by == session)
+            || visit.session.as_deref() == Some(session)
+    })
 }
 
-/// The sign-ins that made the visits there are.
-pub fn makers() -> Vec<String> {
-    let mut makers: Vec<String> = all().values().map(|visit| visit.by.clone()).collect();
+/// The visits an app made: all of them, one, or those of one account.
+pub fn end_of_app(app: &str, id: Option<&str>, user_id: Option<i64>) -> Vec<Ended> {
+    let mut all = all();
+    let ids: Vec<String> = all
+        .iter()
+        .filter(|(of, visit)| {
+            matches!(&visit.by, Maker::App(by) if by == app)
+                && id.is_none_or(|id| id == of.as_str())
+                && user_id.is_none_or(|user_id| user_id == visit.user_id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| all.remove(&id).map(|visit| ended(id, visit)))
+        .collect()
+}
+
+/// A visit as the app that made it sees it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppView {
+    pub id: String,
+    pub user_id: i64,
+    pub entered: bool,
+    #[serde(skip)]
+    pub session: Option<String>,
+}
+
+/// The app says that these go on: all visits it made that do, and the
+/// sessions of those it named.
+pub fn keep_of_app(app: &str, ids: &[String]) -> (Vec<AppView>, Vec<String>) {
+    let (mut all, now) = (all(), Instant::now());
+    let (mut views, mut sessions) = (Vec::new(), Vec::new());
+    for (id, visit) in all.iter_mut() {
+        if !matches!(&visit.by, Maker::App(by) if by == app) || !visit.lives(now) {
+            continue;
+        }
+        if ids.contains(id) {
+            visit.kept = now;
+            sessions.extend(visit.session.clone());
+        }
+        views.push(AppView {
+            id: id.clone(),
+            user_id: visit.user_id,
+            entered: visit.session.is_some(),
+            session: visit.session.clone(),
+        });
+    }
+    (views, sessions)
+}
+
+/// Who made the visits there are, by account.
+pub fn makers() -> Vec<(i64, Maker)> {
+    let mut makers: Vec<(i64, Maker)> = all()
+        .values()
+        .map(|visit| (visit.user_id, visit.by.clone()))
+        .collect();
     makers.sort();
     makers.dedup();
     makers
+}
+
+/// Ends what this one made for the account.
+pub fn end_by(user_id: i64, by: &Maker) -> Vec<Ended> {
+    end_where(|visit| visit.user_id == user_id && visit.by == *by)
 }
 
 /// Visits nobody keeps any more.
@@ -266,15 +360,15 @@ pub fn is_agent(user_agent: &str) -> bool {
     user_agent.starts_with(AGENT)
 }
 
-/// The visit this session belongs to, while it goes on, and the sign-in that
-/// made it. Asked once for each request (`session::validate`): what a
+/// The visit this session belongs to, while it goes on, and who made it. Asked once for each request (`session::validate`): what a
 /// request may do is decided then, also when the visit ends meanwhile.
-pub fn of(session: &str) -> Option<(Arc<Scope>, String)> {
+pub fn of(session: &str) -> Option<(Arc<Scope>, Maker)> {
     let now = Instant::now();
     all()
-        .iter()
+        .iter_mut()
         .find(|(_, visit)| visit.session.as_deref() == Some(session) && visit.lives(now))
         .map(|(id, visit)| {
+            visit.seen = now;
             let scope = Scope {
                 visit: id.clone(),
                 name: visit.name.clone(),
