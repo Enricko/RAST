@@ -28,6 +28,7 @@
 //! `package.changed`).
 
 mod copies;
+mod ending;
 mod exit;
 pub mod host_api;
 pub mod host_engine;
@@ -982,6 +983,11 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
             if state.events.is_shutting_down() {
                 // systemd ends the units with RAST. A start asked for now
                 // would wait until RAST is gone, and RAST for it.
+                continue;
+            }
+            if view.state == "stopped" && ending::soon().await {
+                // systemd stops RAST's apps before RAST itself, and RAST
+                // hears of it once all that is bound to it has stopped.
                 continue;
             }
             if view.state == "stopped" {
