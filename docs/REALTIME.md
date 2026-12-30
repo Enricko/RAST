@@ -196,6 +196,9 @@ For an app this comes by itself, as long as it keeps to the rules above:
 
 * **Fields** are shared as they are typed in, unless they are in an element
   with `data-sync="off"`. The app gets an `input` event for the others' words.
+  A field the app empties itself after its person did something there, as a
+  chat does once the words are sent, is empty for all. What else an app writes
+  into a field by itself, it writes on every page.
 * **Where the app is** (`ctx.saveState`, `ctx.onPlace`) is the same everywhere:
   save what somebody chose, not what the app did by itself.
 * **A text the app keeps itself**, such as a document, is shared with
@@ -204,6 +207,15 @@ For an app this comes by itself, as long as it keeps to the rules above:
   a text that was read anew; and `core/undo.ts` takes back one's own words among
   those of others. `source.before()` says what the file was earlier, so that a
   device which comes back with words for that file finds its place.
+* **A file that several pages may save** goes with the version it began from:
+  `api.upload(folder, file, { overwrite: true, was })`, where `was` is the
+  `modifiedAt` of what the page read or saved last. The server refuses it with
+  `changed` when somebody was faster, and the app keeps both. WordCraft and
+  PdfCraft work so (`core/web-window.ts`): their pages draw a document
+  themselves, so the others see it saved rather than typed.
+* **A page in a frame**, which the desktop does not see into, tells it with
+  `ctx.writing(on)` that somebody writes in it: the others see a frame in that
+  person's color around it.
 * **`ctx.elsewhere`** is true in a window that somebody opened on another page
   just now: what the app starts by itself (a shell, a new document) starts
   there. `ctx.onLive` says whether others are here at all.

@@ -6,7 +6,7 @@
 // none found the run says so and passes, unless RAST_BROWSER_TESTS=1 asks
 // for the browser tests to be required.
 import { build } from "esbuild";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -26,7 +26,8 @@ if (!browser) {
   process.exit(required ? 1 : 0);
 }
 
-const tests = readdirSync(here).filter((name) => name.endsWith(".browser.ts"));
+// (`node run.mjs web` runs those with "web" in their name.)
+const tests = readdirSync(here).filter((name) => name.endsWith(".browser.ts") && name.includes(process.argv[2] ?? ""));
 const out = mkdtempSync(join(tmpdir(), "rast-browser-tests-"));
 let failed = 0;
 try {
@@ -36,6 +37,8 @@ try {
     await build({ entryPoints: [join(here, name)], bundle: true, format: "iife", target: "es2022", outfile: script, logLevel: "warning", loader: { ".css": "text" }, logOverride: { "ignored-bare-import": "silent" } });
     const page = join(out, name.replace(/\.ts$/, ".html"));
     writeFileSync(page, `<!doctype html><meta charset="utf-8"><title>${name}</title><body><script src="${pathToFileURL(script).href}"></script></body>`);
+    // Timers run as fast as the page is done with them, for this much of its time.
+    const time = /\(Virtual time: (\d+) ms\)/.exec(readFileSync(join(here, name), "utf8"))?.[1] ?? "10000";
     const args = [
       "--headless=new",
       "--disable-gpu",
@@ -43,7 +46,7 @@ try {
       "--no-default-browser-check",
       "--allow-file-access-from-files",
       `--user-data-dir=${join(out, "profile")}`,
-      "--virtual-time-budget=10000",
+      `--virtual-time-budget=${time}`,
       // A sandboxed page in a process of its own would not follow that clock.
       "--disable-features=IsolateSandboxedIframes",
       "--dump-dom",

@@ -223,12 +223,15 @@ export class ApiClient {
     handlers: {
       onProgress?: (loaded: number, total: number) => void;
       overwrite?: boolean;
+      /** With `overwrite`: only in the place of the file of this time (`modifiedAt`), else it fails with `changed`. */
+      was?: number;
       signal?: AbortSignal;
       name?: string;
     } = {},
   ): Promise<FileEntry> {
     const params = new URLSearchParams({ dir, name: handlers.name ?? file.name });
     if (handlers.overwrite) params.set("overwrite", "true");
+    if (handlers.was !== undefined) params.set("was", String(handlers.was));
     return this.uploadRaw<FileEntry>(`/api/files/upload?${params.toString()}`, file, { ...handlers, contentType: "application/octet-stream" });
   }
 

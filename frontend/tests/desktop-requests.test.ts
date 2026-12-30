@@ -5,7 +5,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CodedError, conditionMet, readStep, runRequest, takeRequest, type WindowRequest } from "../src/shell/desktop-requests";
 import { PAGE_ID } from "../src/core/page-id";
-import { autosaveOf, fromBase64, numberedName, readDocuments, savesDocument, toBase64, wantedFile } from "../src/core/web-window";
+import { numberedName } from "../src/core/web-documents";
+import { autosaveOf, fromBase64, readDocuments, savesDocument, toBase64, wantedFile } from "../src/core/web-window";
 
 function windowOf(log: string[], fail: Record<string, Error> = {}): WindowRequest {
   return async (app, method, params, window) => {
@@ -149,6 +150,10 @@ test("names of their own and documents handed over", () => {
   assert.equal(numberedName("Report.docx", 2), "Report (2).docx");
   assert.equal(numberedName("Notes", 3), "Notes (3)");
   assert.equal(numberedName(".profile", 2), ".profile (2)");
+  assert.equal(numberedName("Report.docx", "Drafts"), "Report (Drafts).docx");
+  // As long as a disk takes, in whole letters.
+  assert.equal(numberedName(`${"a".repeat(250)}.docx`, 2), `${"a".repeat(246)} (2).docx`);
+  assert.equal(numberedName(`${"文".repeat(83)}.docx`, 2), `${"文".repeat(82)} (2).docx`);
   assert.deepEqual([...new Uint8Array(fromBase64("UEsDBA=="))], [0x50, 0x4b, 0x03, 0x04]);
   assert.equal(fromBase64("not base64!").byteLength, 0);
   assert.equal(toBase64(new Uint8Array([0x50, 0x4b, 0x03, 0x04]).buffer), "UEsDBA==");

@@ -56,6 +56,8 @@ const TYPING_MS = 4_000;
 const USED_MS = 4_000;
 /** A scroll this soon after a click, a key or the wheel is the user's. */
 const GESTURE_MS = 1_200;
+/** A field that the app empties this soon after the user did something is empty because of that. */
+const EMPTIED_MS = 10_000;
 /** And so is one that goes on from the user's (a page that glides on). */
 const GLIDE_MS = 300;
 
@@ -384,6 +386,20 @@ export class ViewTracker {
   typedIn(name: string): boolean {
     const field = this.field(name);
     return field !== null && this.edited.has(field);
+  }
+
+  /**
+   * The app emptied the field `name`, where words were typed, after somebody
+   * did something in the window here: it sent them, say. (One that is made
+   * anew is empty for another reason.)
+   */
+  emptied(name: string): boolean {
+    return Date.now() - this.gestureAt < EMPTIED_MS && this.typedIn(name) && this.read(name) === "";
+  }
+
+  /** The app changed what stands in a field: it is kept as typed. */
+  changed(): void {
+    if (!this.disposed) this.onChange("text");
   }
 
   /** What stands in a field (null: this page has no such field). */

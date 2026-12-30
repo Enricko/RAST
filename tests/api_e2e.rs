@@ -8891,6 +8891,61 @@ async fn host_api_bytes_never_follow_a_swapped_link() {
 /// A new shared folder never takes the folder of a live one: renaming
 /// "Team" to "Old Team" and creating a new "Team" gives the new share its
 /// own, empty folder, so the new members never see the old share's files.
+/// Two screens have one document open, and both save it.
+#[tokio::test]
+async fn a_save_writes_over_nobody_elses() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let save = |words: &'static str, was: Option<i64>| {
+        let (server, alice) = (&server, &alice);
+        async move {
+            let was = was.map(|was| format!("&was={was}")).unwrap_or_default();
+            let (status, bytes) = server
+                .request_raw(
+                    "POST",
+                    &format!("/api/files/upload?dir=/&name=report.txt&overwrite=true{was}"),
+                    words.as_bytes().to_vec(),
+                    "text/plain",
+                    alice.headers_with_csrf(),
+                )
+                .await;
+            // (Two files of one moment would have the same time.)
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let read = || async {
+        let path = "/api/files/download?path=/report.txt";
+        let (status, headers, words) = server.request("GET", path, None, alice.headers()).await;
+        assert_eq!(status, StatusCode::OK);
+        let version = headers["x-rast-modified"].to_str().unwrap();
+        (
+            version.parse::<i64>().unwrap(),
+            words.as_str().unwrap().to_string(),
+        )
+    };
+    let (status, first) = save("as it was", None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (began, words) = read().await;
+    assert_eq!(words, "as it was");
+    assert_eq!(first["modifiedAt"], began);
+
+    let (status, one) = save("one's words", Some(began)).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    let (status, refused) = save("the other's", Some(began)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "changed");
+    let (now, words) = read().await;
+    assert_eq!(words, "one's words");
+    assert_eq!(one["modifiedAt"], now);
+    // Who read it again saves it; who asks for nothing writes over it, as before.
+    let (status, two) = save("both", Some(now)).await;
+    assert_eq!(status, StatusCode::OK, "{two}");
+    let (status, any) = save("whatever is there", None).await;
+    assert_eq!(status, StatusCode::OK, "{any}");
+}
+
 #[tokio::test]
 async fn a_new_share_never_takes_a_live_shares_folder() {
     let server = TestServer::start().await;

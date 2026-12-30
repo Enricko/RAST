@@ -75,6 +75,8 @@ export interface Together {
   closed(key: string): void;
   typed(key: string, field: string, before: string): void;
   entered(key: string, field: string | null): void;
+  /** Somebody writes in a window's page here, which the desktop does not see into, or stopped. */
+  writing(key: string, on: boolean): void;
   composed(key: string, field: string): void;
   text(what: SharedTextNews, key: string, field: string): void;
   /** An app saves such a text; to call once that is over. */
@@ -93,8 +95,13 @@ const ALONE_MS = 25_000;
 /** Places of a window on its way, told in a second. */
 const FRAME_MS = 33;
 const SAID_MS = 8_000;
+/** How often a page looks whether an app emptied a field that others have, too. */
+const LOOK_MS = 250;
 /** What was typed is at the server within this long, or the line is slow. */
 const SENT_MS = 1_500;
+
+/** The whole page of a window, as the field somebody types in (no field is called so). */
+const PAGE_FIELD = "page";
 
 const NAME = "rast.desktop.name";
 const COLOR = "rast.desktop.color";
@@ -141,6 +148,7 @@ export function startTogether(host: TogetherHost): Together {
   /** Puts the first-time note away. */
   let putNoteAway: (() => void) | null = null;
   let aloneTimer: number | undefined;
+  let looking: number | undefined;
   let hiddenTimer: number | undefined;
   /** Another page was there when this one was last looked at. */
   let wanted = false;
@@ -248,6 +256,7 @@ export function startTogether(host: TogetherHost): Together {
       },
       composing: (key, field) => host.view(key)?.composing(field) ?? false,
       source: (key, field) => host.view(key)?.source(field) ?? null,
+      emptied: (key, field) => host.view(key)?.emptied(field) ?? false,
       *sources() {
         for (const { id } of wm.list()) {
           const key = host.keyOf(id);
@@ -274,6 +283,7 @@ export function startTogether(host: TogetherHost): Together {
         people.delete(word.p);
         said.delete(word.p);
         pointers.gone(word.p);
+        writes(word.p, null);
         for (const [key, p] of held) if (p === word.p) letGo(key);
         if (followed === word.p) follow(null);
         peopleChanged();
@@ -286,7 +296,10 @@ export function startTogether(host: TogetherHost): Together {
         return;
       case "in": {
         const slash = word.k?.indexOf("/") ?? -1;
-        pointers.typing(word.p, word.k && slash > 0 ? { window: word.k.slice(0, slash), field: word.k.slice(slash + 1) } : null);
+        const at = word.k && slash > 0 ? { window: word.k.slice(0, slash), field: word.k.slice(slash + 1) } : null;
+        const page = at?.field === PAGE_FIELD;
+        writes(word.p, page ? at.window : null);
+        pointers.typing(word.p, page ? null : at);
         return;
       }
       case "say":
@@ -371,6 +384,7 @@ export function startTogether(host: TogetherHost): Together {
     people.clear();
     said.clear();
     pointers.clear();
+    for (const p of [...writers.keys()]) writes(p, null);
     for (const key of [...held.keys()]) letGo(key);
     follow(null);
     saver.connect(null);
@@ -393,6 +407,7 @@ export function startTogether(host: TogetherHost): Together {
       if (!who.visible) {
         pointers.off(who.p);
         pointers.typing(who.p, null);
+        writes(who.p, null);
       }
     }
     button.hidden = list.length === 0;
@@ -406,6 +421,9 @@ export function startTogether(host: TogetherHost): Together {
     if (beside()) {
       hand.start();
       keyboard.start();
+      looking ??= window.setInterval(() => {
+        for (const [key] of texts.look()) host.view(key)?.changed();
+      }, LOOK_MS);
       tellFocus();
       tellField();
       if (!kept(MET)) {
@@ -421,6 +439,8 @@ export function startTogether(host: TogetherHost): Together {
     } else {
       hand.stop();
       keyboard.stop();
+      window.clearInterval(looking);
+      looking = undefined;
     }
     panel?.refresh();
   }
@@ -467,6 +487,7 @@ export function startTogether(host: TogetherHost): Together {
         setPointers: (on) => {
           keep(POINTERS, on ? "on" : "off");
           layer.hidden = !on;
+          if (!on) for (const p of [...writers.keys()]) writes(p, null);
           if (on) pointers.kick();
         },
       });
@@ -528,6 +549,22 @@ export function startTogether(host: TogetherHost): Together {
     if (typingIn === toldField || !beside()) return;
     toldField = typingIn;
     say({ t: "in", k: typingIn });
+  }
+
+  /** Who writes in the page of a window, and the frame around it that says so. */
+  const writers = new Map<number, { key: string; el: HTMLElement }>();
+  function writes(p: number, key: string | null): void {
+    const now = writers.get(p);
+    if ((now?.key ?? null) === key) return;
+    now?.el.remove();
+    writers.delete(p);
+    if (layer.hidden) return;
+    const id = key === null ? null : host.idOf(key);
+    const around = id ? wm.element(id)?.querySelector("iframe")?.parentElement : null;
+    if (key === null || !around) return;
+    const el = h("div", { class: "together-writer", ariaHidden: true, dataset: { color: String(people.get(p)?.color ?? 0) } });
+    around.append(el);
+    writers.set(p, { key, el });
   }
 
   // ------------------------------------------------- windows on their way
@@ -686,6 +723,12 @@ export function startTogether(host: TogetherHost): Together {
       typingIn = field === null ? null : textKey(key, field);
       tellField();
     },
+    writing(key, on) {
+      const page = textKey(key, PAGE_FIELD);
+      if (on) typingIn = page;
+      else if (typingIn === page) typingIn = null;
+      tellField();
+    },
     composed: (key, field) => texts.composed(key, field),
     text: (what, key, field) => texts[what](key, field),
     saving: (key, field) => texts.saving(key, field),
@@ -714,6 +757,7 @@ export function startTogether(host: TogetherHost): Together {
       pointers.dispose();
       texts.clear();
       for (const timer of [aloneTimer, hiddenTimer, frameTimer]) window.clearTimeout(timer);
+      window.clearInterval(looking);
       if (animation) window.cancelAnimationFrame(animation);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onOnline);

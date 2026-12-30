@@ -24,7 +24,7 @@ Responses use this error shape and never leak internals:
 | 401 | not authenticated / session expired |
 | 403 | authenticated but not allowed (or CSRF mismatch) |
 | 404 | object not found **or** not visible to this user |
-| 409 | conflict (name exists, job cancelled) |
+| 409 | conflict (name exists, job cancelled); `changed`: the file is no longer the one a save began from |
 | 413 | upload too large |
 | 429 | rate limited / name locked from this address (`Retry-After` header) |
 | 503 | subsystem unavailable (e.g. Docker worker down) |
@@ -114,12 +114,12 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 | GET | `/api/files/roots` | `[{name:"Home", path:"/", kind:"home"}, {name:"team", path:"/shared/team", kind:"share", perms:"read|write|admin"}, {name:"Server", path:"/server", kind:"server", perms:"root"}]` (Server: administrators and accounts allowed `server-files`, once the root helper serves files) |
 | GET | `/api/files/stat?path=` | single entry |
 | POST | `/api/files/mkdir` | `{path}` (parent + name) |
-| POST | `/api/files/upload?dir=/&name=file.bin&overwrite=false` | **raw stream** body; `Content-Length` required; returns entry |
+| POST | `/api/files/upload?dir=/&name=file.bin&overwrite=false` | **raw stream** body; `Content-Length` required; returns entry; with `overwrite=true`, `&was=<modifiedAt>` replaces the file only while it is still the one of that time, else 409 `changed` and it stays as it is (one that is gone is written again) |
 | POST | `/api/files/upload/init` | chunked upload: `{"dir":"/","name":"file.bin","size":N,"overwrite":false}` → `{uploadId, chunkSize, offset, size, expiresAt}`; quota is reserved at init |
 | POST | `/api/files/upload/chunk?uploadId=&offset=` | raw chunk body (max `chunkSize`, normally 64 MiB); offsets must be sequential; returns `{uploadId, received, size, offset}` |
 | POST | `/api/files/upload/complete?uploadId=` | finalize chunked upload → file entry |
 | DELETE | `/api/files/upload?uploadId=` | cancel chunked upload and release its quota reservation |
-| GET | `/api/files/download?path=` | streamed, `Content-Disposition: attachment`, supports `Range`; with `&drag=<id>` (also for the zip below) the account's pages get `file.dragged` |
+| GET | `/api/files/download?path=` | streamed, `Content-Disposition: attachment`, supports `Range`; `X-Rast-Modified` is the `modifiedAt` of the file the bytes are of; with `&drag=<id>` (also for the zip below) the account's pages get `file.dragged` |
 | GET/HEAD | `/api/files/archive?path=&path=…` | one zip of up to 100 files and folders, streamed as it is made (`application/zip`, no `Content-Length`); one folder is `<name>.zip`, several items `files.zip`; links, devices and temporary upload files are left out; at most 200,000 entries; Server folders: 400 |
 | POST | `/api/files/extract` | `{path}` of a `.zip`, `.tar`, `.tar.gz`/`.tgz` or `.tar.xz`/`.txz` → `{jobId}`; the job unpacks next to the archive (one top-level item keeps its name, otherwise a folder named after the archive; a taken name gets " (2)"), and its result is `{path, files, folders, skipped, bytes}`; links and devices in the archive are skipped, names with `..` or absolute paths fail the job, and quota and a 64 GiB / 200,000-entry cap apply; Server folders: 400 |
 | POST | `/api/files/compress` | `{paths:[]}` (up to 500) → `{jobId}`; the job packs them into a new `.zip` in the folder of the first one, which must be writable; it is named after the one item, or after the folder for several, a taken name gets " (2)"; the result is `{path, name, files, bytes}`; links and devices are left out, and an archive that outgrows the free quota is stopped and removed; Server folders: 400 |
@@ -1163,7 +1163,7 @@ JSON objects named by `t`:
 | `whole {k, n}` | `whole {k, n, v, text, of, saved, has}` answers (`v` is `null` without such a text; `saved`: it is the file as of `of`) |
 | `end {k, v?, of}` | the text was saved as it was at `v`, as the file of the time `of`; the others hear `saved {k, of}` if that is new. Without `v` it goes on under another name |
 | `forget {k}` | the changes of the text are given up: all pages, this one too, hear `forget {p, k}` |
-| `in {k}` | the field it types in |
+| `in {k}` | the field it types in (`<window>/page`: that window's page, which is a frame) |
 | `me {name?, visible?, focus?, follow?}` | the others hear `who {who}` |
 | `say {text}` | a few words beside its pointer (at most 280 letters) |
 | `all` | `all {v, session}` answers |

@@ -531,6 +531,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
             callback(othersHere);
             return stop;
           },
+          writing: (on: boolean) => withKey(windowId, (key) => together?.writing(key, on)),
           shareText: (name: string, field: HTMLTextAreaElement, source: TextSource): TextShare => {
             const own = view.share(name, field, source);
             const tell = (what: SharedTextNews): void => withKey(windowId, (key) => together?.text(what, key, own.name));

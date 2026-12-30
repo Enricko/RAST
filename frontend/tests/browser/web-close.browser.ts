@@ -27,6 +27,15 @@ const page = `data:text/html,${encodeURIComponent(`<script>
   say({ kind: "ready" });
 </script>`)}`;
 
+/** A file with its bytes at hand: the browser's own takes real time to be read, which the test's clock runs ahead of. */
+class SentFile {
+  constructor(
+    readonly parts: ArrayBuffer[],
+    readonly name: string,
+  ) {}
+}
+globalThis.File = SentFile as unknown as typeof File;
+
 const wm = new WindowManager(layer);
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -41,6 +50,8 @@ async function run(): Promise<void> {
       params: { path: "/Docs/letter.txt" },
       onDispose: mount.onDispose,
       onReopen: () => undefined,
+      onPlace: () => undefined,
+      events: { on: () => () => undefined, onResync: () => () => undefined },
       onRequest: () => undefined,
       saveState: () => undefined,
       setTitle: (next: string) => (title = next),
@@ -51,7 +62,7 @@ async function run(): Promise<void> {
         get: async () => ({ items: {} }),
         post: async (_url: string, body: unknown) => void settings.push(body),
         downloadUrl: () => "data:text/plain,as%20it%20was",
-        upload: async (folder: string, file: File) => void stored.push(`${folder}/${file.name}: ${await file.text()}`),
+        upload: async (folder: string, file: SentFile) => void stored.push(`${folder}/${file.name}: ${new TextDecoder().decode(file.parts[0])}`),
       },
     } as unknown as AppContext;
     const app = mountWebPage(ctx, { appId: "wordcraft", name: "WordCraft", opens: ["txt"] }, page);

@@ -674,7 +674,7 @@ impl Storage {
         }
         let (logical, target, in_home, old_size) =
             self.refresh_target(pool, user, &session).await?;
-        finalize_temp_file(&session.temp_path, &target).await?;
+        finalize_temp_file(&session.temp_path, &target, session.overwrite).await?;
         self.take_session(upload_id, user.id);
         if in_home {
             let used_delta = i64::try_from(session.declared).unwrap_or(i64::MAX) - old_size;
@@ -709,13 +709,17 @@ impl Storage {
 /// Flush and fsync the temporary file, then move it into place. Falls back to
 /// copy + rename when the data and storage directories are on different
 /// filesystems (the configured layout allows that).
-async fn finalize_temp_file(temp: &Path, target: &Path) -> AppResult<()> {
+async fn finalize_temp_file(temp: &Path, target: &Path, overwrite: bool) -> AppResult<()> {
     let file = tokio::fs::OpenOptions::new().write(true).open(temp).await?;
     file.sync_all().await?;
     drop(file);
+    let turn = ops::replacing(target).await;
+    ops::free_or(overwrite, target).await?;
     match tokio::fs::rename(temp, target).await {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(EXDEV) => {
+            // (Nobody waits for the copy.)
+            drop(turn);
             let staging = target.with_file_name(format!("{TEMP_PREFIX}{}", Uuid::new_v4()));
             if let Err(copy_error) = tokio::fs::copy(temp, &staging).await {
                 let _ = tokio::fs::remove_file(&staging).await;
@@ -727,9 +731,16 @@ async fn finalize_temp_file(temp: &Path, target: &Path) -> AppResult<()> {
                 .await?;
             staged.sync_all().await?;
             drop(staged);
-            if let Err(rename_error) = tokio::fs::rename(&staging, target).await {
+            let _turn = ops::replacing(target).await;
+            let moved = match ops::free_or(overwrite, target).await {
+                Ok(()) => tokio::fs::rename(&staging, target)
+                    .await
+                    .map_err(AppError::from),
+                Err(taken) => Err(taken),
+            };
+            if let Err(error) = moved {
                 let _ = tokio::fs::remove_file(&staging).await;
-                return Err(rename_error.into());
+                return Err(error);
             }
             let _ = tokio::fs::remove_file(temp).await;
             Ok(())

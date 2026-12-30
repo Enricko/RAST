@@ -59,13 +59,21 @@ class Page {
   /** No line: what is typed waits for it. */
   away = false;
 
-  constructor(readonly disk: Disk) {
+  /** `plain`: a field like any other, whose text the app does not keep. */
+  constructor(
+    readonly disk: Disk,
+    private readonly plain = false,
+  ) {
     this.text = this.saved = disk.text;
     this.at = this.fileAt = disk.at;
     this.texts = this.share();
   }
 
+  /** Its person did something in the window just now. */
+  acted = true;
+
   private share(): SharedTexts {
+    const { plain } = this;
     const source = {
       start: () => this.saved,
       of: () => this.fileAt,
@@ -90,10 +98,11 @@ class Page {
         read: () => (this.open ? this.text : null),
         write: (_window, _field, splice) => (this.text = applySplice(this.text, splice)),
         composing: () => false,
-        source: () => (this.open ? source : null),
+        source: () => (this.open && !this.plain ? source : null),
         *sources() {
-          yield ["w", "+f"] as const;
+          if (!plain) yield ["w", "+f"] as const;
         },
+        emptied: () => this.acted && this.text === "",
       },
       this,
       (act) => this.later.push(act),
@@ -116,9 +125,10 @@ class Page {
   }
 
   type(at: number, del: number, ins: string): void {
+    const before = this.text;
     this.text = applySplice(this.text, { at, del, ins });
     if (this.origin) this.origin = { ...this.origin, all: false };
-    this.texts.typed("w", "+f", "");
+    this.texts.typed("w", "+f", before);
   }
 
   /** `slow`: somebody may type before the page hears that the file is written. */
@@ -316,6 +326,37 @@ const settle = (pages: Page[], server: Server): void => {
     quiet = any ? 0 : quiet + 1;
   }
 };
+
+test("a field that an app empties once its words are sent is empty for all", () => {
+  const disk = { text: "", at: 1 };
+  const all = [new Page(disk, true), new Page(disk, true)];
+  const [a, b] = all as [Page, Page];
+  const server = new Server(all);
+  a.type(0, 0, "Send this");
+  settle(all, server);
+  assert.equal(b.text, "Send this");
+  // It is sent, while the other one types on.
+  a.text = "";
+  b.type(9, 0, ", and more");
+  assert.deepEqual(a.texts.look(), [["w", "+f"]]);
+  assert.deepEqual(a.texts.look(), []);
+  settle(all, server);
+  assert.deepEqual([a.text, b.text], [", and more", ", and more"]);
+  // Both send at once: it is empty, and stays so.
+  a.text = b.text = "";
+  for (const page of all) page.texts.look();
+  settle(all, server);
+  for (const page of all) assert.deepEqual(page.texts.look(), []);
+  assert.deepEqual([a.text, b.text], ["", ""]);
+  // One that is empty for another reason (the app built its page again) takes nothing from the other.
+  a.type(0, 0, "Next");
+  settle(all, server);
+  b.acted = false;
+  b.text = "";
+  assert.deepEqual(b.texts.look(), []);
+  settle(all, server);
+  assert.equal(a.text, "Next");
+});
 
 test("a page that comes later gets the words that are not saved yet", () => {
   const disk = { text: "saved", at: 1 };

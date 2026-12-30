@@ -913,6 +913,25 @@ pre {
   }
 }
 
+/* Over the page while the document here has a file of its own (see web-window.ts). */
+.package-web-note {
+  display: flex;
+  align-items: center;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning-strong);
+  font-size: var(--font-size-sm);
+}
+
+.package-web-note-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
 .package-web-frame {
   display: block;
   flex: 1;
