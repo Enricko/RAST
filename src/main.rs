@@ -1263,9 +1263,12 @@ async fn serve(
         None => None,
     };
 
-    let events = state.events.clone();
+    let (events, db) = (state.events.clone(), state.db.clone());
     let stop = async move {
         shutdown_signal().await;
+        if let Err(error) = rast::auth::session::end_visits(&db).await {
+            tracing::warn!(%error, "visits could not be ended");
+        }
         // Graceful shutdown waits for open connections; SSE streams never end
         // on their own, so tell them to finish (clients reconnect + resync).
         tracing::info!("shutdown requested; closing live event streams");
@@ -1277,6 +1280,8 @@ async fn serve(
     }
 
     state.together.flush(&state.db).await;
+    // (Somebody may have come in while RAST finished its last answers.)
+    let _ = rast::auth::session::end_visits(&state.db).await;
     tracing::info!("shutting down; ending browser sessions");
     state.sessions.shutdown().await;
     tracing::info!("shutting down; ending hardware leases");

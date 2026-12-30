@@ -150,6 +150,21 @@ pub async fn create_visit(
     Ok(NewSession { expires_at, ..made })
 }
 
+/// Revoke every visitor's session: visits end with the RAST they are in. (An
+/// older one, started in its place, would take them for ordinary sign-ins.)
+pub async fn end_visits(pool: &SqlitePool) -> AppResult<u64> {
+    let ended = sqlx::query(
+        "UPDATE sessions SET revoked_at = ?
+         WHERE revoked_at IS NULL AND substr(user_agent, 1, ?) = ?",
+    )
+    .bind(db::now_ms())
+    .bind(super::visit::AGENT.len() as i64)
+    .bind(super::visit::AGENT)
+    .execute(pool)
+    .await?;
+    Ok(ended.rows_affected())
+}
+
 /// A visitor's own sign-in is not used while they visit: it lasts at least
 /// `until`, within its longest age.
 pub async fn outlast(pool: &SqlitePool, record: &SessionRecord, until: i64) -> AppResult<()> {

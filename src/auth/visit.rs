@@ -52,7 +52,7 @@ pub const MOST: usize = 6;
 /// The cookie that keeps a visitor's own sign-in until they are back.
 pub const HOME_COOKIE: &str = "rast_session_home";
 /// How the user agent of a visit's session begins.
-const AGENT: &str = "RAST visit: ";
+pub(super) const AGENT: &str = "RAST visit: ";
 
 struct Visit {
     user_id: i64,

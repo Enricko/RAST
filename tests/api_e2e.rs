@@ -16272,6 +16272,19 @@ async fn a_visit_ends_with_the_sign_in_that_made_it() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // RAST stops: visits end in its database too, and nobody else's sign-in.
+    let ended = rast::auth::session::end_visits(&server.state.db).await;
+    assert_eq!(ended.expect("visits"), 1);
+    let (status, _, _) = server
+        .request("GET", "/api/auth/me", None, with_cookie(&visitor))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = server
+        .request("GET", "/api/auth/me", None, host.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let visitor = enter(true).await;
+
     // The host's own browser cannot visit itself.
     let (_, _, made) = server
         .request(
