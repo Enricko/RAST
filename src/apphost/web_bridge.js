@@ -21,6 +21,8 @@
 //   place of the browser's file dialogs and downloads;
 // - pointers: while somebody else is on the same desktop, the page's pointer
 //   is told to RAST, which shows it to them;
+// - helpers: an app in RAST's page that shows or works the whole desktop (RAST
+//   Remote) runs a module of its own in here (`run`), with a port to speak over;
 // - its page command API (`window.<app>.request`) answers RAST's requests,
 //   so other apps (RAST AI) can work in it (RAST opens the page with
 //   `?control`, which turns it on in the apps that wait for it).
@@ -674,6 +676,17 @@
     }
   };
 
+  // A helper of an app in RAST's page works in here: a module whose default
+  // export gets the port it speaks over. It has this page's rights and no more.
+  const run = (code, port) => {
+    if (typeof code !== "string" || !port) return;
+    const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+    import(url)
+      .then((helper) => helper.default(port))
+      .catch((error) => console.warn("RAST: a helper could not run in this page", error))
+      .finally(() => URL.revokeObjectURL(url));
+  };
+
   addEventListener("message", (event) => {
     if (event.source !== parent || event.origin !== rast) return;
     const message = event.data;
@@ -690,6 +703,8 @@
       fontAnswer(message);
     } else if (message.kind === "pointers") {
       pointers(message.on === true);
+    } else if (message.kind === "run") {
+      run(message.code, event.ports[0]);
     } else if (!canvas) {
       // The rest is for an app that follows the contract.
     } else if (message.kind === "open") {
