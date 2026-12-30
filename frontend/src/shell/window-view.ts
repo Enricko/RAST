@@ -23,6 +23,7 @@
 // choice counts, on every page. A box that does something right away (it
 // sends a request, or asks first) is left alone: the others hear of what it did.
 
+import { byPerson } from "../core/dom";
 import type { LookSource, TextSource } from "../core/app";
 import { changesSent, onChangeSent } from "../core/requests";
 import { SETTING, findSetting, isFormSetting, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
@@ -327,10 +328,10 @@ export class ViewTracker {
       else gesture(event);
     });
     listen("beforeinput", (event) => {
-      if (event.isTrusted && syncableField(event.target)) this.before.set(event.target, event.target.value);
+      if (byPerson(event) && syncableField(event.target)) this.before.set(event.target, event.target.value);
     });
     listen("input", (event) => {
-      if (!event.isTrusted) return;
+      if (!byPerson(event)) return;
       const own = this.ownName(event.target);
       if (own !== null && this.texts?.live()) this.texts.typed(own, "");
       if (!syncableField(event.target)) return;
@@ -351,14 +352,14 @@ export class ViewTracker {
     });
     // What is set without typing. A click on a part that folds, a tab or a
     // choice is looked at once its app has dealt with it.
-    listen("change", (event) => event.isTrusted && this.sets(event.target));
+    listen("change", (event) => byPerson(event) && this.sets(event.target));
     this.cleanup.push(onChangeSent(() => this.wasSaved()));
     listen("click", (event) => {
-      if (!event.isTrusted) return;
+      if (!byPerson(event)) return;
       this.setNow();
       if (!(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) this.sets(event.target);
     });
-    const arrows = (event: Event): boolean => event.isTrusted && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
+    const arrows = (event: Event): boolean => byPerson(event) && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
     listen("keydown", (event) => {
       const el = arrows(event) ? settingAt(event.target, root) : null;
       if (el && this.beforeKey?.el !== el) this.beforeKey = { el, value: readSetting(el) };

@@ -279,3 +279,21 @@ export function errorState(title: string, detail?: string, retry?: () => void): 
     retry ? button("Retry", () => retry()) : null,
   );
 }
+
+/** Events an app carries out for a person who sits at another screen. */
+const carried = new WeakSet<Event>();
+
+/**
+ * Sends `event` to `target` for a person who is not at this page (a visitor on
+ * the desktop): the desktop treats it like their own click, key or text, so
+ * that the account's other devices follow. Returns what `dispatchEvent` does.
+ */
+export function carryOut(target: EventTarget, event: Event): boolean {
+  carried.add(event);
+  return target.dispatchEvent(event);
+}
+
+/** Whether a person did this, here or through `carryOut`, and not a program by itself. */
+export function byPerson(event: Event): boolean {
+  return event.isTrusted || carried.has(event);
+}

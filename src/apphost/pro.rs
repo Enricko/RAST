@@ -80,31 +80,43 @@ pub async fn require_license(state: &AppState, asked: &ProApp) -> AppResult<()> 
 }
 
 pub async fn require(state: &AppState, asked: &ProApp) -> AppResult<()> {
-    let unavailable = || AppError::unavailable(asked.unavailable);
+    match ask(state, asked.endpoint).await {
+        Some(true) => Ok(()),
+        Some(false) => Err(AppError::Forbidden(asked.locked)),
+        None => Err(AppError::unavailable(asked.unavailable)),
+    }
+}
+
+/// What RAST Pro answers; `None` when nobody could tell.
+async fn ask(state: &AppState, endpoint: &str) -> Option<bool> {
     // AppHost registers only official packages. Bind both identities: the
     // API prefix or an app named `pro` alone is not an authority.
     let app = state
         .apps
         .get("pro")
-        .filter(|a| a.package_id == "rast-pro" && a.api_prefix() == Some("/api/pro"))
-        .ok_or_else(unavailable)?;
-    let result = timeout(DEADLINE, decision(&app, asked.endpoint))
+        .filter(|a| a.package_id == "rast-pro" && a.api_prefix() == Some("/api/pro"))?;
+    let result = timeout(DEADLINE, decision(&app, endpoint))
         .await
         .ok()
-        .flatten()
-        .ok_or_else(unavailable)?;
-    if !state
+        .flatten()?;
+    let same = state
         .apps
         .get("pro")
-        .is_some_and(|now| Arc::ptr_eq(&app, &now))
-        || !state.apps.known()
-    {
-        return Err(unavailable());
+        .is_some_and(|now| Arc::ptr_eq(&app, &now));
+    (same && state.apps.known()).then_some(result.allowed)
+}
+
+/// Whether RAST Pro opens the package app `app_id` on this server (`GET
+/// /v1/pro/license` of the host API). The app's own server enforces it: RAST
+/// only passes the question on.
+pub async fn opens_package_app(state: &AppState, app_id: &str) -> AppResult<bool> {
+    if state.apps.known() && state.apps.get("pro").is_none() {
+        return Ok(false);
     }
-    if !result.allowed {
-        return Err(AppError::Forbidden(asked.locked));
-    }
-    Ok(())
+    // An app id is letters, digits and dashes (`packages::manifest`).
+    ask(state, &format!("/api/pro/entitlements/{app_id}"))
+        .await
+        .ok_or_else(|| AppError::unavailable("RAST Pro could not verify this app's license."))
 }
 
 #[cfg(test)]
@@ -141,9 +153,10 @@ pub(crate) mod tests {
                 let mut line = String::new();
                 io.read_line(&mut line).await.unwrap();
                 assert!(
-                    [&CIRCUIT_STUDIO, &RAST_CODE]
-                        .iter()
-                        .any(|app| line == format!("GET {} HTTP/1.1\r\n", app.endpoint)),
+                    line == "GET /api/pro/entitlements/shop HTTP/1.1\r\n"
+                        || [&CIRCUIT_STUDIO, &RAST_CODE]
+                            .iter()
+                            .any(|app| line == format!("GET {} HTTP/1.1\r\n", app.endpoint)),
                     "{line}"
                 );
                 let mut token = false;
@@ -183,6 +196,25 @@ pub(crate) mod tests {
             "server": {"executable":"bin/pro","hostApi":11,"apiPrefix":"/api/pro","eventPrefix":"pro."}
         })).unwrap();
         App::for_tests_in_package("pro", package, spec, state.config.apps_dir().join("pro"))
+    }
+
+    #[tokio::test]
+    async fn a_package_app_hears_whether_a_license_opens_it() {
+        use crate::api::apps::access_test_support::TestServer;
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestServer::start_with_docker(&dir.path().join("worker.sock")).await;
+        let state = &server.state;
+        let pro = fixture(state, true);
+        assert!(opens_package_app(state, "shop").await.unwrap());
+        pro.send(false).unwrap();
+        assert!(!opens_package_app(state, "shop").await.unwrap());
+        // RAST Pro is there and says nothing: neither yes nor no.
+        drop(pro);
+        silent(state);
+        assert!(matches!(
+            opens_package_app(state, "shop").await,
+            Err(AppError::Unavailable(_))
+        ));
     }
 
     #[tokio::test]

@@ -7,7 +7,8 @@
 //! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
 //! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*, 14 those
 //! marked *14*, 15 those marked *15*, 16 those marked *16*, 17 those marked
-//! *17*, 18 those marked *18*, 19 those marked *19*):
+//! *17*, 18 those marked *18*, 19 those marked *19*,
+//! 20 those marked *20*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -47,6 +48,7 @@
 //! | DELETE | `/v1/hardware/leases/{leaseId}` | *12* `{ended}`: ends a lease of this app (404 `unknown_lease` for any other) |
 //! | GET, POST | `/v1/webapps…` | *14* the server's web apps: list and read them, deploy one as Deploy does, follow a deploy, and a fingerprint of an app's folder; only for an app whose manifest declares `app.server.webApps` and that an administrator allowed (see [`super::host_webapps`]). *15* hand over the files of an app from a repository, and make previews |
 //! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; *19* adds the Web App Catalog (`/v1/engine/catalog`, `/v1/engine/catalog/{id}`, `POST /v1/engine/apps/{id}/releases/{n}/template`); only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
+//! | GET | `/v1/pro/license` | *20* `{open}`: whether a RAST Pro license opens the asking app on this server; 503 `unavailable` when RAST Pro does not answer |
 //! | GET | `/v1/alerts?after=` | *18* `{epoch, seq, enabled, active, events}`: RAST's own alerts (Control Panel → Alerts: disks, CPU, memory, containers). `active`: those on now (`{key, title, severity, since, notified}`); `events`: those that started or ended since the event numbered `after` (all RAST keeps, the last 200, without it), each `{seq, key, kind: "firing" \| "resolved", severity, title, body, at}`; `seq`: the newest number. The numbers start over when RAST starts again, and `epoch` (RAST's start, ms) then changes. For a package that passes them on, such as to a chat |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
 //!
@@ -165,6 +167,7 @@ fn serve_on(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/info", get(info))
+        .route("/v1/pro/license", get(pro_license))
         .route("/v1/users", get(users))
         .route("/v1/users/{id}", get(user))
         .route("/v1/users/{id}/apps/{app_id}", get(user_app))
@@ -281,7 +284,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 19,
+        "hostApi": 20,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,
@@ -294,6 +297,15 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
         "homesRoot": state.storage.homes_root,
         "privatePaths": private_paths(config),
     }))
+}
+
+/// Whether a RAST Pro license opens the asking app on this server.
+async fn pro_license(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+) -> AppResult<Json<Value>> {
+    let open = super::pro::opens_package_app(&state, &app.app_id).await?;
+    Ok(Json(json!({ "open": open })))
 }
 
 /// RAST's own address on this server: where it listens (its loopback

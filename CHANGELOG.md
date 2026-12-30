@@ -11,6 +11,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **For makers of apps: host API 20 and events for a visitor.** An app of RAST Pro
+  asks `GET /v1/pro/license` whether a license opens it, and `dom.carryOut` in the
+  window SDK carries out what a person at another screen does, so that the
+  account's other devices follow. RAST Remote, a RAST Pro app that lets a
+  colleague onto your desktop, is built on both.
 - **Several people on one desktop, live.** Open your desktop on a second device,
   or let a colleague open it on theirs, and both work on the same screen at the
   same time, as in Figma. You see each other's pointers with their names,
