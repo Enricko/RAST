@@ -296,6 +296,8 @@ pub(crate) fn app_default_allowed(app_id: &str) -> bool {
     matches!(
         app_id,
         "files" | "monitor" | "logs" | "controlpanel" | "mail"
+        // RAST Remote: everybody may ask, and whoever is asked decides.
+        | "remote"
     ) || (package_app(app_id).is_some_and(|app| app.window_only)
         // VS Code's window opens code-server, which runs the account's code
         // (its terminal, tasks, extensions), RAST Code has terminals too, and
@@ -1606,6 +1608,7 @@ mod tests {
             let expected = matches!(*app, "files" | "monitor" | "logs" | "controlpanel" | "mail");
             assert_eq!(app_default_allowed(app), expected, "default for {app}");
         }
+        assert!(app_default_allowed("remote"));
         assert!(app_always_allowed("controlpanel"));
         assert!(!app_always_allowed("files"));
         assert!(!APP_IDS.contains(&"admin"));

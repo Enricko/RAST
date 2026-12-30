@@ -2866,7 +2866,13 @@ async fn effective_access_matches_api_decisions_for_every_account() {
     assert_eq!(page["folders"][0]["shareName"], "Projects");
     assert_eq!(page["folders"][0]["level"], "write");
     assert_eq!(
-        page["apps"].as_array().unwrap().len(),
+        page["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            // (A package's app that another test beside this one made known.)
+            .filter(|app| app["appId"] != "remote")
+            .count(),
         11,
         "apps always complete (Mail is the tenth, Server folders the eleventh)"
     );
@@ -10551,7 +10557,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 21);
+    assert_eq!(info["hostApi"], 22);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -12460,7 +12466,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 21);
+    assert_eq!(info["hostApi"], 22);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13820,7 +13826,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 21);
+    assert_eq!(info["hostApi"], 22);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -15975,6 +15981,168 @@ fn with_cookie(cookie: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().expect("cookie"));
     headers
+}
+
+/// An app lets people in while no page of the account is open: with the
+/// account's consent (its password), for as long as the app says so.
+#[tokio::test]
+async fn an_app_brings_visitors_in_with_the_accounts_consent() {
+    let server = TestServer::start().await;
+    server
+        .create_user("faraway", USER_PASSWORD, Role::User)
+        .await;
+    let mut host = server.login("faraway", USER_PASSWORD).await;
+    let app = |package: &str| {
+        let window = json!({"id": "remote", "window": {"entry": "index.js", "sdk": 1},
+            "guests": {"entry": "guest/page.js", "webSocket": "/api/remote/guest"}});
+        let spec = serde_json::from_value(window).unwrap();
+        let folder = server.state.config.data_dir.join("apps/remote");
+        rast::apphost::App::for_tests_in_package("remote", package, spec, folder)
+    };
+    // (One list for all tests of this program: no other one looks at it.)
+    rast::access::set_package_apps(vec![rast::access::PackageApp {
+        id: "remote".into(),
+        name: "RAST Remote".into(),
+        description: "Somebody on your desktop".into(),
+        window_only: false,
+    }]);
+    let remote = app("rast-remote");
+    server.state.apps.insert_for_tests(remote.clone());
+    let ask = |method: &'static str, path: String, body: Value, by: std::sync::Arc<_>| {
+        let routes = rast::apphost::host_api::routes().with_state(server.state.clone());
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension::<std::sync::Arc<rast::apphost::App>>(by)
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        async move {
+            let answer = routes.oneshot(request).await.expect("answer");
+            let status = answer.status();
+            let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+    let visits = format!("/v1/users/{}/visits", host.user_id);
+    let budi = json!({"name": "Budi", "device": "Infinix", "full": true});
+    let make = |by: &std::sync::Arc<rast::apphost::App>| {
+        ask("POST", visits.clone(), budi.clone(), by.clone())
+    };
+
+    // Another package's app never does; this one does once the account said so with its password.
+    let (status, body) = make(&app("some-package")).await;
+    assert_eq!(body["error"]["code"], "not_granted", "{status} {body}");
+    let (status, body) = make(&remote).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+    let allowed = || ask("GET", visits.clone(), Value::Null, remote.clone());
+    assert_eq!(allowed().await.1["allowed"], false);
+    let (status, _) = allow_window(
+        &server,
+        &host,
+        "remote",
+        "visits",
+        "Not-the-password-1!",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = allow_window(&server, &host, "remote", "visits", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(allowed().await.1["allowed"], true);
+    let (_, _, list) = server
+        .request("GET", "/api/visits", None, host.headers())
+        .await;
+    assert_eq!(list["apps"], json!(["remote"]), "{list}");
+
+    // The account signs out everywhere: the visit goes on.
+    let enter = |ticket: Value| {
+        let body = Some(json!({ "ticket": ticket }));
+        server.request("POST", "/api/visit/enter", body, HeaderMap::new())
+    };
+    let me = |cookie: String| {
+        let server = &server;
+        async move {
+            let headers = with_cookie(&cookie);
+            server.request("GET", "/api/auth/me", None, headers).await
+        }
+    };
+    let (status, made) = make(&remote).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let (status, headers, body) = enter(made["ticket"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let visitor = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    let out = server
+        .request("POST", "/api/auth/logout", None, host.headers_with_csrf())
+        .await;
+    assert!(out.0.is_success());
+    let (status, _, seen) = me(visitor.clone()).await;
+    assert_eq!(
+        (status, &seen["visit"]["name"]),
+        (StatusCode::OK, &json!("Budi"))
+    );
+
+    // It hears which of its visits there are, and ends one at once.
+    let keep = |ids: Value| {
+        let body = json!({ "ids": ids });
+        ask("POST", "/v1/visits/keep".into(), body, remote.clone())
+    };
+    let (_, there) = keep(json!([made["id"], "another"])).await;
+    let is = json!([{"id": made["id"], "userId": host.user_id, "entered": true}]);
+    assert_eq!(there["visits"], is);
+    let one = format!("/v1/visits/{}", made["id"].as_str().unwrap());
+    let end = || ask("DELETE", one.clone(), Value::Null, remote.clone());
+    assert_eq!(end().await.1["ended"], true);
+    assert_eq!(end().await.1["ended"], false);
+    assert_eq!(me(visitor).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(keep(json!([])).await.1["visits"], json!([]));
+
+    // Somebody by a link: only while an administrator allows links, and out once they are off.
+    let by_link = json!({"name": "Dewi", "guest": true});
+    let guest = || ask("POST", visits.clone(), by_link.clone(), remote.clone());
+    assert_eq!(guest().await.1["error"]["code"], "guests_off");
+    server
+        .create_user("chief", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let chief = server.login("chief", ADMIN_PASSWORD).await;
+    let links = |on: bool| {
+        let (body, headers) = (Some(json!({ "allowed": on })), chief.headers_with_csrf());
+        server.request("PUT", "/api/appguests/remote", body, headers)
+    };
+    assert_eq!(links(true).await.0, StatusCode::OK);
+    let (_, made) = guest().await;
+    let (_, headers, _) = enter(made["ticket"].clone()).await;
+    let visitor = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    assert_eq!(me(visitor.clone()).await.0, StatusCode::OK);
+    assert_eq!(links(false).await.0, StatusCode::OK);
+    assert_eq!(me(visitor).await.0, StatusCode::UNAUTHORIZED);
+
+    // Taking the consent back signs out whoever came by it, and so does a new password.
+    host = server.login("faraway", USER_PASSWORD).await;
+    for by_password in [false, true] {
+        assert_eq!(allowed().await.1["allowed"], true);
+        let (_, made) = make(&remote).await;
+        let (_, headers, _) = enter(made["ticket"].clone()).await;
+        let visitor = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+        assert_eq!(me(visitor.clone()).await.0, StatusCode::OK);
+        let (method, path, body) = if by_password {
+            let body = json!({"currentPassword": USER_PASSWORD, "newPassword": ADMIN_PASSWORD});
+            ("POST", "/api/auth/password", Some(body))
+        } else {
+            ("DELETE", "/api/auth/window-consents/remote/visits", None)
+        };
+        let headers = host.headers_with_csrf();
+        let (status, _, body) = server.request(method, path, body, headers).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(me(visitor).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(make(&remote).await.0, StatusCode::FORBIDDEN);
+        if !by_password {
+            let again = allow_window(&server, &host, "remote", "visits", USER_PASSWORD, "").await;
+            assert_eq!(again.0, StatusCode::OK);
+        }
+    }
 }
 
 /// A visit: a ticket of the account signs another browser in to its desktop,

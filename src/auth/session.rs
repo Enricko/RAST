@@ -243,7 +243,8 @@ pub async fn validate(
             return Ok(None);
         };
         record.visit = Some(scope);
-        return Ok(goes_on(pool, &by).await?.then_some(record));
+        let goes_on = super::visit::goes_on(pool, record.user_id, &by).await?;
+        return Ok(goes_on.then_some(record));
     }
 
     // Sliding expiry: extend on activity, capped by the absolute lifetime.

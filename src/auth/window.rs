@@ -97,6 +97,10 @@ pub fn allows(app: &str, method: &Method, path: &str) -> bool {
     }
 }
 
+/// In the place of an app: the account allowed `caller` to let people onto its
+/// desktop while no page of its own is open ([`super::visit`]).
+pub const VISITS: &str = "visits";
+
 /// Whether the account allowed `caller` to open `app` windows as it.
 pub async fn consented(
     pool: &SqlitePool,

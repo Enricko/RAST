@@ -8,7 +8,7 @@
 //! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*, 14 those
 //! marked *14*, 15 those marked *15*, 16 those marked *16*, 17 those marked
 //! *17*, 18 those marked *18*, 19 those marked *19*,
-//! 20 those marked *20*):
+//! 20 those marked *20*, 22 those marked *22*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -50,6 +50,9 @@
 //! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; *19* adds the Web App Catalog (`/v1/engine/catalog`, `/v1/engine/catalog/{id}`, `POST /v1/engine/apps/{id}/releases/{n}/template`); only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
 //! | GET | `/v1/pro/license` | *20* `{open}`: whether a RAST Pro license opens the asking app on this server; 503 `unavailable` when RAST Pro does not answer |
 //! | GET | `/v1/alerts?after=` | *18* `{epoch, seq, enabled, active, events}`: RAST's own alerts (Control Panel → Alerts: disks, CPU, memory, containers). `active`: those on now (`{key, title, severity, since, notified}`); `events`: those that started or ended since the event numbered `after` (all RAST keeps, the last 200, without it), each `{seq, key, kind: "firing" \| "resolved", severity, title, body, at}`; `seq`: the newest number. The numbers start over when RAST starts again, and `epoch` (RAST's start, ms) then changes. For a package that passes them on, such as to a chat |
+//! | GET, POST | `/v1/users/{id}/visits` | *22* GET `{allowed}`: whether the account lets this app bring people onto its desktop while no page of its own is open; POST `{name, device?, full?, guest?}` → `{id, ticket}`: a visit (docs/API.md, *Visits*), whose ticket signs one browser in within a minute. `guest`: somebody who came by the app's page for people without an account; while that is off, 403 `guests_off`, and turning it off ends these visits. 403 `consent_required` until the account allowed it (`POST /api/auth/window-consents` with `app: "visits"`, its password and 2FA code), 409 with 6 visits there already. RAST Remote only |
+//! | POST | `/v1/visits/keep` | *22* `{ids}` → `{visits: [{id, userId, entered}]}`: those named go on (without this for 90 seconds a visit ends); the answer has all visits the app made that are not over |
+//! | DELETE | `/v1/visits/{id}` | *22* `{ended}`: signs that visitor out at once |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
 //!
 //! File and command routes act as the account `userId`, with its rights.
@@ -101,6 +104,16 @@ pub const PRIVILEGED_HOST_APPS: &[(&str, &str)] = &[("agent", "ai-agent")];
 /// Whether `app` may use the command and session routes.
 pub fn is_privileged(app: &App) -> bool {
     PRIVILEGED_HOST_APPS
+        .iter()
+        .any(|(app_id, package_id)| app.app_id == *app_id && app.package_id == *package_id)
+}
+
+/// Apps that may let people onto an account's desktop (`auth::visit`), for
+/// the accounts that allowed it. As above: the package of the signed install.
+const VISIT_HOST_APPS: &[(&str, &str)] = &[("remote", "rast-remote")];
+
+pub fn may_let_in(app: &App) -> bool {
+    VISIT_HOST_APPS
         .iter()
         .any(|(app_id, package_id)| app.app_id == *app_id && app.package_id == *package_id)
 }
@@ -201,6 +214,7 @@ pub fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_BYTES + 64 * 1024)),
         )
         .merge(privileged_routes())
+        .merge(visit_routes())
         .merge(crate::api::webstorage::host_routes())
         .merge(super::host_hardware::routes())
         .merge(super::host_sessions::routes())
@@ -227,19 +241,118 @@ fn privileged_routes() -> Router<AppState> {
         .route_layer(middleware::from_fn(require_grant))
 }
 
+/// Visits to an account's desktop, for [`VISIT_HOST_APPS`] only.
+fn visit_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/users/{id}/visits",
+            get(visits_allowed).post(visit_make),
+        )
+        .route("/v1/visits/keep", post(visits_keep))
+        .route("/v1/visits/{id}", axum::routing::delete(visit_end))
+        .route_layer(middleware::from_fn(require_visits))
+}
+
+async fn require_visits(request: Request, next: Next) -> Response {
+    let app = request.extensions().get::<Arc<App>>().cloned();
+    if !app.is_some_and(|app| may_let_in(&app)) {
+        return not_granted("this app lets nobody onto a desktop");
+    }
+    next.run(request).await
+}
+
+/// Whether the account lets this app bring people in: it said so, it is
+/// active, and it may open the app.
+async fn lets_in(state: &AppState, user: &AuthUser, app: &Arc<App>) -> AppResult<bool> {
+    use crate::auth::window;
+    Ok(super::proxy::may_open(state, user, app).await?
+        && window::consented(&state.db, user.id, &app.app_id, window::VISITS).await?)
+}
+
+async fn visits_allowed(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    let user = acting_user(&state, id).await?;
+    Ok(Json(
+        json!({ "allowed": lets_in(&state, &user, &app).await? }),
+    ))
+}
+
+async fn visit_make(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<i64>,
+    Json(asked): Json<crate::api::visits::Open>,
+) -> AppResult<Response> {
+    let user = acting_user(&state, id).await?;
+    if !lets_in(&state, &user, &app).await? {
+        let message = "the account lets this app bring nobody in";
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "consent_required", "message": message}})),
+        )
+            .into_response());
+    }
+    if asked.guest && super::guests::allowed_since(&state, &app).await?.is_none() {
+        let message = "links for people without an account are off on this server";
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "guests_off", "message": message}})),
+        )
+            .into_response());
+    }
+    let by = crate::auth::visit::Maker::App(app.app_id.clone());
+    let made = crate::api::visits::make(&state, &user, by, &asked);
+    // (Turned off while it was made: it is among those that end.)
+    if asked.guest && super::guests::allowed_since(&state, &app).await?.is_none() {
+        super::guests::end_visits(&state, &app).await;
+    }
+    made
+}
+
+#[derive(Deserialize)]
+struct KeepVisits {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+async fn visits_keep(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Json(body): Json<KeepVisits>,
+) -> AppResult<Json<Value>> {
+    let (visits, sessions) = crate::auth::visit::keep_of_app(&app.app_id, &body.ids);
+    crate::api::visits::prolong(&state, &sessions).await?;
+    Ok(Json(json!({ "visits": visits })))
+}
+
+async fn visit_end(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let ended = crate::auth::visit::end_of_app(&app.app_id, Some(&id), None);
+    let any = !ended.is_empty();
+    crate::api::visits::over(&state, ended, "ended by the account").await;
+    Ok(Json(json!({ "ended": any })))
+}
+
+fn not_granted(message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": {"code": "not_granted", "message": message}})),
+    )
+        .into_response()
+}
+
 async fn require_grant(request: Request, next: Next) -> Response {
     let Some(app) = request.extensions().get::<Arc<App>>().cloned() else {
         return AppError::Unauthorized("no app").into_response();
     };
     if !is_privileged(&app) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": {
-                "code": "not_granted",
-                "message": "this app may not run commands or open window sessions on the server",
-            }})),
-        )
-            .into_response();
+        return not_granted("this app may not run commands or open window sessions on the server");
     }
     next.run(request).await
 }
@@ -284,7 +397,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 21,
+        "hostApi": 22,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,

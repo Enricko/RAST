@@ -55,6 +55,8 @@ export interface PeopleHost {
   others(): Who[];
   following(): number | null;
   follow(p: number | null): void;
+  /** Signs a visitor out; null: only the account itself can. */
+  end: ((who: Who) => void) | null;
   /** What a window is called (null: it is not open here). */
   title(window: string): string | null;
   rename(name: string): void;
@@ -135,6 +137,7 @@ export function buildPeoplePanel(host: PeopleHost): PeoplePanel {
         button.dataset.person = String(who.p);
         button.disabled = !who.visible;
         button.addEventListener("click", () => host.follow(follows ? null : who.p));
+        const end = who.visit && host.end ? h("button", { class: "btn btn-sm btn-danger", type: "button", ariaLabel: `End the visit of ${label}`, onClick: () => host.end?.(who) }, "End") : null;
         return h(
           "li",
           { class: "together-person" },
@@ -146,6 +149,7 @@ export function buildPeoplePanel(host: PeopleHost): PeoplePanel {
             h("span", { class: "small muted" }, said ? `“${said}”` : !who.visible ? "Away" : works ? `In ${works}` : "On the desktop"),
           ),
           button,
+          end,
         );
       }),
     );

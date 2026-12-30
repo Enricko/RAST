@@ -173,6 +173,9 @@ pub struct Who {
     pub follow: Option<u32>,
     /// Pages of one browser have the same number.
     pub browser: u32,
+    /// Somebody the account let in: their visit, which it can end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visit: Option<String>,
 }
 
 /// What a page says about itself when it connects.
@@ -584,6 +587,7 @@ impl Room {
             focus: None,
             follow: None,
             browser,
+            visit: arrival.visitor.as_ref().map(|scope| scope.visit.clone()),
         };
         let out = Arc::new(Outbox::default());
         inside.tell(To::Everyone, None, &json!({"t": "who", "who": who}));

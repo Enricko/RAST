@@ -20,6 +20,13 @@ this file by `scripts/changelog-section.sh`.
   accounts, settings, Docker, backups and the server's own files stay closed, on
   an administrator's desktop also Terminal and RAST AI. A visit ends by itself when your page is gone for 90 seconds, and Activity Logs
   name the visitor.
+- **Your desktop can stay open to people you chose, with your browser closed.**
+  You allow RAST Remote to let them in once, with your password; a new password,
+  or a click in Control Panel → Profile, takes it back and signs them out. A
+  visit ends by itself when the visitor is gone for 10 minutes, and the list
+  behind the circles has an **End** button for each visitor. Every account may
+  open RAST Remote now (an administrator can still close it to some), and a link
+  to nowhere shows a plain 404 (host API 22).
 - **For makers of apps: a page for people without an account (host API 21).** An
   app may have one page that opens without a sign-in, for people somebody
   invited (`app.guests` in its manifest). It is off until an administrator allows

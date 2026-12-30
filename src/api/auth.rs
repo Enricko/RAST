@@ -1192,7 +1192,11 @@ async fn window_consent_view(state: &AppState, user: &AuthUser) -> AppResult<ser
                 "caller": caller,
                 "callerName": app_label(&caller),
                 "app": app,
-                "appName": app_label(&app),
+                "appName": if app == auth::window::VISITS {
+                    "Your desktop, for people you let in".to_string()
+                } else {
+                    app_label(&app)
+                },
                 "createdAt": created_at,
             })
         })
@@ -1239,21 +1243,27 @@ async fn allow_window(
     user: AuthUser,
     Json(body): Json<AllowWindowRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if let Some(refusal) = auth::window::refusal(&body.app) {
-        return Err(AppError::BadRequest(refusal));
-    }
     let caller = state
         .apps
         .get(&body.caller)
         .ok_or_else(|| AppError::bad_request("no such app opens windows on this server"))?;
+    let visits = body.app == auth::window::VISITS;
+    if visits {
+        if !crate::apphost::host_api::may_let_in(&caller) {
+            return Err(AppError::bad_request("this app lets nobody in"));
+        }
+    } else if let Some(refusal) = auth::window::refusal(&body.app) {
+        return Err(AppError::BadRequest(refusal));
+    }
     if !crate::apphost::proxy::may_open(&state, &user, &caller).await? {
         return Err(AppError::Forbidden(
             "you may not open the app that would open the windows",
         ));
     }
-    if !access::app_access(&state.db, &user, &body.app)
-        .await?
-        .allowed
+    if !visits
+        && !access::app_access(&state.db, &user, &body.app)
+            .await?
+            .allowed
     {
         return Err(AppError::Forbidden("you may not open that app"));
     }
@@ -1262,6 +1272,7 @@ async fn allow_window(
     if body.password.is_empty() {
         return Err(AppError::Forbidden("enter your current password"));
     }
+    let hash = users::password_hash(&state.db, user.id).await?;
     if !current_password(&state, &user, &body.password).await? {
         audit::record_with_events(
             &state.db,
@@ -1297,15 +1308,22 @@ async fn allow_window(
             return Err(AppError::Forbidden("invalid 6-digit code or recovery code"));
         }
     }
+    // (Only while the password is the one that was given: a new one takes back
+    // what was allowed with it.)
     sqlx::query(
-        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at)
+         SELECT id, ?, ?, ? FROM users WHERE id = ? AND password_hash = ?",
     )
-    .bind(user.id)
     .bind(&caller.app_id)
     .bind(&body.app)
     .bind(db::now_ms())
+    .bind(user.id)
+    .bind(&hash)
     .execute(&state.db)
     .await?;
+    if !auth::window::consented(&state.db, user.id, &caller.app_id, &body.app).await? {
+        return Err(AppError::Forbidden("your password changed meanwhile"));
+    }
     // Other open Profile pages of the account show it (session.changed).
     sessions_changed(&state, user.id);
     audit::record_with_events(
@@ -1314,11 +1332,18 @@ async fn allow_window(
         AuditLog::new("auth.window_consent")
             .actor(&user)
             .success()
-            .detail(format!(
-                "{} may open {} windows",
-                app_label(&caller.app_id),
-                app_label(&body.app)
-            )),
+            .detail(if visits {
+                format!(
+                    "{} may let people onto the desktop",
+                    app_label(&caller.app_id)
+                )
+            } else {
+                format!(
+                    "{} may open {} windows",
+                    app_label(&caller.app_id),
+                    app_label(&body.app)
+                )
+            }),
     )
     .await;
     Ok(Json(window_consent_view(&state, &user).await?))
@@ -1338,6 +1363,10 @@ async fn withdraw_window(
         .execute(&state.db)
         .await?;
     let ended = auth::window::end_sessions(&state.db, user.id, &caller, &app).await?;
+    if app == auth::window::VISITS {
+        let visits = auth::visit::end_of_app(&caller, None, Some(user.id));
+        super::visits::over(&state, visits, "the account withdrew its consent").await;
+    }
     sessions_changed(&state, user.id);
     audit::record_with_events(
         &state.db,

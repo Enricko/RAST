@@ -165,11 +165,11 @@ fn page_of(status: StatusCode, title: &str, head: &str, body: &str) -> Response 
 fn nothing_here() -> Response {
     page_of(
         StatusCode::NOT_FOUND,
-        "This link does not work",
+        "404",
         "",
-        "<main style=\"max-width:26rem;margin:20vh auto;padding:0 1rem;font:16px/1.5 system-ui,sans-serif\">\
-         <h1 style=\"font-size:1.25rem\">This link does not work</h1>\
-         <p>It may have ended. Ask the person who sent it for a new one.</p></main>",
+        "<main style=\"margin:0;min-height:100vh;display:grid;place-content:center;text-align:center;\
+         font:16px/1.5 system-ui,sans-serif;color-scheme:light dark\"><h1 style=\"margin:0;font-size:3rem\">404</h1>\
+         <p style=\"margin:0;opacity:.65\">Not found</p></main>",
     )
 }
 
@@ -204,7 +204,8 @@ pub async fn page(
         "{styles}<script type=\"module\" src=\"{base}/{}\"></script>\n",
         guests.entry
     );
-    page_of(StatusCode::OK, &app.name, &head, "")
+    // (The page says what it is once it knows that its link leads somewhere.)
+    page_of(StatusCode::OK, "", &head, "")
 }
 
 /// GET /guest/{app}/files/{version}/{revision}/{*path} — a file of the page.
@@ -250,6 +251,13 @@ pub async fn live(
         Ok(None) => missing(),
         Err(_) => AppError::unavailable("try again in a moment").into_response(),
     }
+}
+
+/// Signs out whoever came by this app's page and works on a desktop itself.
+pub(super) async fn end_visits(state: &AppState, app: &App) {
+    let ended = auth::visit::end_guests_of(&app.app_id);
+    let why = "links for people without an account were turned off";
+    crate::api::visits::over(state, ended, why).await;
 }
 
 // ---------------------------------------------------------- who decides it
@@ -327,5 +335,8 @@ pub async fn put(
     )
     .await;
     state.events.publish(EVENT, json!({ "app": app.app_id }));
+    if !change.allowed {
+        end_visits(&state, &app).await;
+    }
     Ok(Json(view(&state, &app).await?))
 }

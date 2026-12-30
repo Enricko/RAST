@@ -458,6 +458,14 @@ pub async fn set_password(
 ) -> AppResult<()> {
     let hash = hash_password_async(new_password.to_string()).await?;
     let now = db::now_ms();
+    // Nobody comes onto the desktop by what was allowed with the old one:
+    // both change together.
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND app_id = ?")
+        .bind(id)
+        .bind(crate::auth::window::VISITS)
+        .execute(&mut *tx)
+        .await?;
     let res = sqlx::query(
         "UPDATE users SET password_hash = ?, must_change_password = ?, failed_attempts = 0,
                 locked_until = 0, updated_at = ? WHERE id = ?",
@@ -466,8 +474,9 @@ pub async fn set_password(
     .bind(must_change)
     .bind(now)
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound("user not found"));
     }
