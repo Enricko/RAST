@@ -241,6 +241,16 @@ pub(super) fn insert_identity(headers: &mut HeaderMap, app: &App, user: &AuthUse
     insert(headers, "x-rast-client-ip", ip);
 }
 
+/// The same for somebody without an account (`super::guests`): the app hears
+/// that it is a guest, and no account's name. `since`: when an administrator
+/// allowed guests.
+pub(super) fn insert_guest(headers: &mut HeaderMap, app: &App, ip: &str, since: i64) {
+    insert(headers, "x-rast-token", &app.token);
+    insert(headers, "x-rast-guest", "1");
+    insert(headers, "x-rast-guests-since", &since.to_string());
+    insert(headers, "x-rast-client-ip", ip);
+}
+
 fn insert(headers: &mut HeaderMap, name: &'static str, value: &str) {
     if let Ok(value) = HeaderValue::from_str(value) {
         headers.insert(HeaderName::from_static(name), value);
@@ -656,10 +666,30 @@ pub async fn files(
     if !may_open(&state, &user, &app).await? {
         return Err(AppError::NotFound("app file not found"));
     }
-    let relative = std::path::Path::new(&path);
+    if app.spec.window.is_web() {
+        // A web page's files are served only sandboxed (`/api/appweb`).
+        return Err(AppError::NotFound("app file not found"));
+    }
     let folder = std::path::Path::new(&app.spec.window.entry)
         .parent()
         .unwrap_or(std::path::Path::new(""));
+    let mut response = file_in(&state, &app, folder, &path, &request_headers).await?;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok(response)
+}
+
+/// A file of the installed version, `path` in it, when it lies in `folder`.
+pub(super) async fn file_in(
+    state: &AppState,
+    app: &App,
+    folder: &std::path::Path,
+    path: &str,
+    request_headers: &HeaderMap,
+) -> AppResult<Response> {
+    let relative = std::path::Path::new(path);
     let safe = relative
         .components()
         .all(|c| matches!(c, Component::Normal(_)))
@@ -676,25 +706,17 @@ pub async fn files(
     if !file.starts_with(&root) {
         return Err(AppError::NotFound("app file not found"));
     }
-    if app.spec.window.is_web() {
-        // A web page's files are served only sandboxed (`/api/appweb`).
-        return Err(AppError::NotFound("app file not found"));
-    }
     let meta = tokio::fs::metadata(&file)
         .await
         .ok()
         .filter(std::fs::Metadata::is_file)
         .ok_or(AppError::NotFound("app file not found"))?;
     let mime = media_type(&file);
-    let mut response = file_response(&state, &app, &file, &meta, &request_headers)
+    let mut response = file_response(state, app, &file, &meta, request_headers)
         .await
         .map_err(|_| AppError::NotFound("app file not found"))?;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),

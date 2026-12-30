@@ -11,6 +11,12 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **For makers of apps: a page for people without an account (host API 21).** An
+  app may have one page that opens without a sign-in, for people somebody
+  invited (`app.guests` in its manifest). It is off until an administrator allows
+  it for that app, has no session and no part of RAST's API, and its connections
+  have limits of their own, so that they never take the place of an account's.
+  RAST Remote invites somebody to a desktop by a link this way.
 - **For makers of apps: host API 20 and events for a visitor.** An app of RAST Pro
   asks `GET /v1/pro/license` whether a license opens it, and `dom.carryOut` in the
   window SDK carries out what a person at another screen does, so that the

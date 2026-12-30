@@ -135,6 +135,10 @@ mod tests {
             "/api/appsites",
             "asks about the app; changing it is for administrators",
         ),
+        (
+            "/api/appguests",
+            "asks about the app; changing it is for administrators",
+        ),
         ("/api/appweb", "public: the key in the address"),
         ("/api/auth", "the account's own sign-in"),
         ("/api/bootstrap", "public: the sign-in page"),

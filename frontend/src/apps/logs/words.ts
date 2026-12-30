@@ -123,6 +123,7 @@ const PHRASES: Record<string, string> = {
   "app.restart": "restart %/restart a container app",
   "app.delete": "delete the container app %",
   "app.site": "change the addresses of %/change an app's addresses",
+  "app.guests": "change who opens the page of %/change who opens an app's page",
   "docker.container.exec": "open a terminal in the container %/open a terminal in a container",
   "docker.container.remove": "delete the container %",
   "docker.image.pull": "download the image %",

@@ -284,7 +284,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 20,
+        "hostApi": 21,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,

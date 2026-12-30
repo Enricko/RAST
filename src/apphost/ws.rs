@@ -58,7 +58,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::{
     net::UnixStream,
-    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
 use tokio_tungstenite::{
@@ -121,6 +121,25 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const DEAD_AFTER: Duration = Duration::from_secs(90);
 /// The session and the account's access are checked this often.
 const RECHECK_EVERY: Duration = Duration::from_secs(60);
+/// People without an account (`super::guests`) have places and bytes of their
+/// own, so that they never take an account's. A connection is a stranger's
+/// until the app says that it knows them ([`GUEST_KNOWN`]): within
+/// [`STRANGER`], or it ends. Strangers have [`STRANGERS`]
+/// places and never one of the [`GUESTS_INSIDE`] of those the app took in.
+/// One address has [`GUESTS_PER_ADDRESS`] of both. Then the bytes in flight
+/// for one socket, one address, and all of them; their pages send at most
+/// [`GUEST_FROM_PAGE`] in one message, and get at most [`GUEST_FROM_APP`].
+/// Counted as above, they hold 16 MiB + 16 x 2 x 1.5 MiB + 48 x 2 x 0.5 MiB =
+/// 112 MiB at most.
+const GUESTS_PER_ADDRESS: usize = 8;
+const GUESTS_INSIDE: usize = 16;
+const STRANGERS: usize = 48;
+const STRANGER: Duration = Duration::from_secs(8);
+const GUEST_SOCKET_BYTES: usize = 4 * 1024 * 1024;
+const GUEST_ADDRESS_BYTES: usize = 8 * 1024 * 1024;
+const GUEST_BYTES: usize = 16 * 1024 * 1024;
+const GUEST_FROM_PAGE: usize = 512 * 1024;
+const GUEST_FROM_APP: usize = 1024 * 1024;
 /// How long a closing socket may take to finish its closing handshake.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Open sockets for one account and app, for one app and for the server.
@@ -134,6 +153,8 @@ const RECHECK_KINDS: &[&str] = &[
     "user.changed",
     "access.changed",
     "package.changed",
+    // An administrator allows an app's page for people without an account.
+    super::guests::EVENT,
     // The mandatory 2FA policy is a setting.
     "settings.changed",
     // An app's server changed state: after a sync replaced the `App`, the
@@ -145,6 +166,7 @@ const SESSION_ENDED: (u16, &str) = (4401, "session ended");
 const ACCESS_LOST: (u16, &str) = (4403, "access removed");
 const APP_RESTARTED: (u16, &str) = (1011, "the app was restarted");
 const TOO_SLOW: (u16, &str) = (1008, "too slow");
+const TOO_MANY_GUESTS: (u16, &str) = (1013, "too many guests are here");
 
 #[cfg(test)]
 static START_TIMEOUT_MS_FOR_TESTS: AtomicU64 = AtomicU64::new(10_000);
@@ -156,19 +178,54 @@ fn start_timeout() -> Duration {
     START_TIMEOUT
 }
 
+#[cfg(test)]
+static STRANGER_MS_FOR_TESTS: AtomicU64 = AtomicU64::new(STRANGER.as_millis() as u64);
+
+fn stranger() -> Duration {
+    #[cfg(test)]
+    return Duration::from_millis(STRANGER_MS_FOR_TESTS.load(Ordering::SeqCst));
+    #[cfg(not(test))]
+    STRANGER
+}
+
 // ---- socket counts ----------------------------------------------------------
 
 /// What all apps' sockets share: their number and the server's byte budget
 /// ([`SERVER_BYTES`]).
 pub struct Shared {
     open: std::sync::atomic::AtomicUsize,
+    most: usize,
     bytes: Arc<Semaphore>,
+}
+
+/// The same for people without an account.
+#[derive(Clone)]
+pub struct GuestShared {
+    all: Arc<Shared>,
+    /// Places of those the app does not know yet, and of those it does.
+    strangers: Arc<Semaphore>,
+    inside: Arc<Semaphore>,
+}
+
+impl Default for GuestShared {
+    fn default() -> Self {
+        Self {
+            all: Arc::new(Shared {
+                open: Default::default(),
+                most: STRANGERS + GUESTS_INSIDE,
+                bytes: Arc::new(Semaphore::new(GUEST_BYTES)),
+            }),
+            strangers: Arc::new(Semaphore::new(STRANGERS)),
+            inside: Arc::new(Semaphore::new(GUESTS_INSIDE)),
+        }
+    }
 }
 
 impl Default for Shared {
     fn default() -> Self {
         Self {
             open: Default::default(),
+            most: PER_SERVER,
             bytes: Arc::new(Semaphore::new(SERVER_BYTES)),
         }
     }
@@ -178,7 +235,7 @@ impl Shared {
     fn take(&self) -> bool {
         let mut now = self.open.load(Ordering::SeqCst);
         loop {
-            if now >= PER_SERVER {
+            if now >= self.most {
                 return false;
             }
             match self
@@ -201,6 +258,8 @@ pub struct Sockets {
     counts: Mutex<Counts>,
     /// What is left of the app's byte budget ([`APP_BYTES`]).
     bytes: Arc<Semaphore>,
+    /// One account's share of it ([`ACCOUNT_BYTES`]).
+    share: usize,
     /// [`WRITE_STALL`], in milliseconds (a test shortens it).
     stall_ms: AtomicU64,
 }
@@ -210,6 +269,7 @@ impl Default for Sockets {
         Self {
             counts: Mutex::default(),
             bytes: Arc::new(Semaphore::new(APP_BYTES)),
+            share: ACCOUNT_BYTES,
             stall_ms: AtomicU64::new(WRITE_STALL.as_millis() as u64),
         }
     }
@@ -230,6 +290,9 @@ struct SocketGuard {
     app: Arc<App>,
     shared: Arc<Shared>,
     account: i64,
+    /// The place of somebody without an account; `account` is their address
+    /// then.
+    seat: Option<OwnedSemaphorePermit>,
 }
 
 impl SocketGuard {
@@ -245,18 +308,63 @@ impl SocketGuard {
             app: app.clone(),
             shared: shared.clone(),
             account,
+            seat: None,
         })
+    }
+
+    fn take_guest(shared: &GuestShared, app: &Arc<App>, address: i64) -> Option<Self> {
+        let seat = shared.strangers.clone().try_acquire_owned().ok()?;
+        if !shared.all.take() {
+            return None;
+        }
+        if !app
+            .guest_sockets
+            .take(address, GUESTS_PER_ADDRESS, STRANGERS + GUESTS_INSIDE)
+        {
+            shared.all.release();
+            return None;
+        }
+        Some(Self {
+            app: app.clone(),
+            shared: shared.all.clone(),
+            account: address,
+            seat: Some(seat),
+        })
+    }
+
+    /// The app knows this stranger: they give their place to the next one.
+    fn come_in(&mut self, shared: &GuestShared) -> bool {
+        match shared.inside.clone().try_acquire_owned() {
+            Ok(seat) => {
+                self.seat = Some(seat);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        self.app.sockets.release(self.account);
+        let sockets = match self.seat.is_some() {
+            true => &self.app.guest_sockets,
+            false => &self.app.sockets,
+        };
+        sockets.release(self.account);
         self.shared.release();
     }
 }
 
 impl Sockets {
+    /// Those of people without an account, counted by address.
+    pub(super) fn for_guests() -> Self {
+        Self {
+            bytes: Arc::new(Semaphore::new(GUEST_BYTES)),
+            share: GUEST_ADDRESS_BYTES,
+            ..Self::default()
+        }
+    }
+
     /// Count one more socket for `account` unless a limit is reached.
     fn take(&self, account: i64, per_account: usize, per_app: usize) -> bool {
         let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,7 +376,7 @@ impl Sockets {
         counts
             .account_bytes
             .entry(account)
-            .or_insert_with(|| Arc::new(Semaphore::new(ACCOUNT_BYTES)));
+            .or_insert_with(|| Arc::new(Semaphore::new(self.share)));
         counts.total += 1;
         true
     }
@@ -289,7 +397,7 @@ impl Sockets {
         counts
             .account_bytes
             .entry(account)
-            .or_insert_with(|| Arc::new(Semaphore::new(ACCOUNT_BYTES)))
+            .or_insert_with(|| Arc::new(Semaphore::new(self.share)))
             .clone()
     }
 
@@ -371,13 +479,61 @@ pub(super) async fn open(
     let ctx = Ctx {
         state: state.clone(),
         app: app.clone(),
-        user: user.clone(),
+        who: Who::Account(user.clone()),
         ip,
         path: parts.uri.path().to_string(),
     };
     upgrade
         .max_message_size(FROM_PAGE_MAX)
         .max_frame_size(FROM_PAGE_MAX)
+        .on_upgrade(move |socket| run(socket, ctx, guard))
+}
+
+/// The same for the page of somebody without an account: no session, no CSRF
+/// token and no name, on limits of their own. (The administrator's yes was
+/// looked at before, see [`super::guests::live`].)
+pub(super) async fn open_guest(
+    state: &AppState,
+    app: &Arc<App>,
+    ip: IpAddr,
+    since: i64,
+    request: Request,
+) -> Response {
+    let Some(guests) = &app.spec.guests else {
+        return AppError::NotFound("app not found").into_response();
+    };
+    let (mut parts, _body) = request.into_parts();
+    if !same_origin(&parts.headers, &state.config) {
+        return AppError::Forbidden("WebSockets open only from the page itself").into_response();
+    }
+    if parts.uri.query().is_some() {
+        return AppError::bad_request("a WebSocket address takes no query string").into_response();
+    }
+    if app.status().state != "running" {
+        return AppError::unavailable(format!(
+            "{} is not running; try again in a moment",
+            app.name
+        ))
+        .into_response();
+    }
+    let address = super::guests::neighborhood(ip);
+    let Some(guard) = SocketGuard::take_guest(&state.apps.guest_ws, app, address) else {
+        return too_many_sockets();
+    };
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, state).await {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let ctx = Ctx {
+        state: state.clone(),
+        app: app.clone(),
+        who: Who::Guest { address, since },
+        ip,
+        path: guests.web_socket.clone(),
+    };
+    upgrade
+        .max_message_size(GUEST_FROM_PAGE)
+        .max_frame_size(GUEST_FROM_PAGE)
         .on_upgrade(move |socket| run(socket, ctx, guard))
 }
 
@@ -399,13 +555,55 @@ fn too_many_sockets() -> Response {
 
 // ---- after the upgrade --------------------------------------------------------
 
+/// Whose page it is.
+enum Who {
+    Account(AuthUser),
+    /// Somebody without an account.
+    Guest {
+        /// As limits count it ([`super::guests::neighborhood`]).
+        address: i64,
+        /// When an administrator allowed guests.
+        since: i64,
+    },
+}
+
 struct Ctx {
     state: AppState,
     app: Arc<App>,
-    user: AuthUser,
+    who: Who,
     ip: IpAddr,
     /// The declared path (it has no query string).
     path: String,
+}
+
+impl Ctx {
+    /// The account's id for the log; 0 for somebody without one.
+    fn account(&self) -> i64 {
+        match &self.who {
+            Who::Account(user) => user.id,
+            Who::Guest { .. } => 0,
+        }
+    }
+
+    /// The byte budgets of one direction of this socket.
+    fn budgets(&self) -> Budgets {
+        let apps = &self.state.apps;
+        let (sockets, who, own, server) = match &self.who {
+            Who::Account(user) => (&self.app.sockets, user.id, SOCKET_BYTES, &apps.ws),
+            Who::Guest { address, .. } => (
+                &self.app.guest_sockets,
+                *address,
+                GUEST_SOCKET_BYTES,
+                &apps.guest_ws.all,
+            ),
+        };
+        Budgets {
+            socket: Arc::new(Semaphore::new(own)),
+            account: sockets.account_bytes(who),
+            app: sockets.bytes.clone(),
+            server: server.bytes.clone(),
+        }
+    }
 }
 
 /// Why a socket is refused before it is ready: the `rast.error` the page
@@ -442,13 +640,19 @@ const TOO_BIG: Refusal = Refusal {
     message: "The message is larger than the limit.",
 };
 
-async fn run(mut page: WebSocket, ctx: Ctx, guard: SocketGuard) {
-    let _guard = guard;
+async fn run(mut page: WebSocket, ctx: Ctx, mut guard: SocketGuard) {
     let started = Instant::now();
     // Subscribed before anything else, so no change is missed.
     let events = ctx.state.events.subscribe();
-    let code = match prepare(&mut page, &ctx).await {
-        Ok(app_socket) => relay(page, app_socket, &ctx, events).await,
+    let until = guard.seat.is_some().then(|| started + stranger());
+    let prepared = match until {
+        Some(until) => tokio::time::timeout_at(until.into(), prepare(&mut page, &ctx))
+            .await
+            .unwrap_or(Err(NO_START)),
+        None => prepare(&mut page, &ctx).await,
+    };
+    let code = match prepared {
+        Ok(app_socket) => relay(page, app_socket, &ctx, events, &mut guard, until).await,
         Err(refusal) => {
             let error = json!({
                 "type": "rast.error", "code": refusal.code, "message": refusal.message
@@ -460,7 +664,7 @@ async fn run(mut page: WebSocket, ctx: Ctx, guard: SocketGuard) {
     };
     tracing::info!(
         app = %ctx.app.app_id,
-        account = ctx.user.id,
+        account = ctx.account(),
         code,
         seconds = started.elapsed().as_secs(),
         "web socket closed"
@@ -484,11 +688,21 @@ async fn prepare(page: &mut WebSocket, ctx: &Ctx) -> Result<WebSocketStream<Unix
         Ok(Some(Err(error))) if is_too_big(&error) => return Err(TOO_BIG),
         Ok(_) => return Err(BAD_START),
     };
-    let Some(token) = parse_start(text.as_str()) else {
-        return Err(BAD_START);
-    };
-    if !csrf::verify_token(&token, &ctx.state.secrets, &ctx.user.session_id) {
-        return Err(BAD_CSRF);
+    match &ctx.who {
+        Who::Account(user) => {
+            let Some(token) = parse_start(text.as_str()) else {
+                return Err(BAD_START);
+            };
+            if !csrf::verify_token(&token, &ctx.state.secrets, &user.session_id) {
+                return Err(BAD_CSRF);
+            }
+        }
+        // There is no session to misuse.
+        Who::Guest { .. } => {
+            if text.as_str() != GUEST_START {
+                return Err(BAD_START);
+            }
+        }
     }
     let app_socket = match tokio::time::timeout(CONNECT_TIMEOUT, connect_app(ctx)).await {
         Ok(Ok(socket)) => socket,
@@ -520,6 +734,11 @@ async fn prepare(page: &mut WebSocket, ctx: &Ctx) -> Result<WebSocketStream<Unix
     Ok(app_socket)
 }
 
+/// The app knows the guest on this connection: their secret was right.
+const GUEST_KNOWN: &str = r#"{"type":"rast.guest"}"#;
+/// The first message of a page without an account.
+const GUEST_START: &str = r#"{"type":"rast.start"}"#;
+
 /// The page's first message: `{"type":"rast.start","csrf":"…"}`, nothing
 /// else. The token it carries.
 fn parse_start(text: &str) -> Option<String> {
@@ -542,15 +761,20 @@ async fn connect_app(ctx: &Ctx) -> Result<WebSocketStream<UnixStream>, ()> {
     let mut request = format!("ws://rast-app{}", ctx.path)
         .into_client_request()
         .map_err(|_| ())?;
-    proxy::insert_identity(
-        request.headers_mut(),
-        &ctx.app,
-        &ctx.user,
-        &ctx.ip.to_string(),
-    );
+    let (headers, ip) = (request.headers_mut(), ctx.ip.to_string());
+    let most = match &ctx.who {
+        Who::Account(user) => {
+            proxy::insert_identity(headers, &ctx.app, user, &ip);
+            FROM_APP_MAX
+        }
+        Who::Guest { since, .. } => {
+            proxy::insert_guest(headers, &ctx.app, &ip, *since);
+            GUEST_FROM_APP
+        }
+    };
     let config = WebSocketConfig::default()
-        .max_message_size(Some(FROM_APP_MAX))
-        .max_frame_size(Some(FROM_APP_MAX));
+        .max_message_size(Some(most))
+        .max_frame_size(Some(most));
     client_async_with_config(request, stream, Some(config))
         .await
         .map(|(socket, _response)| socket)
@@ -564,14 +788,25 @@ async fn connect_app(ctx: &Ctx) -> Result<WebSocketStream<UnixStream>, ()> {
 /// change or 2FA enrollment (`require_auth` refuses those accounts every
 /// other route). A database error ends nothing.
 async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
+    let user = match &ctx.who {
+        Who::Account(user) => user,
+        // (Closed and allowed again is another time.)
+        Who::Guest { since, .. } => {
+            return match super::guests::allowed_since(&ctx.state, &ctx.app).await {
+                Ok(now) if now != Some(*since) => Some(ACCESS_LOST),
+                // A database error ends nothing.
+                _ => replaced(ctx),
+            };
+        }
+    };
     let row = sqlx::query_as::<_, (String, String, String, i64, i64)>(
         "SELECT u.username, u.display_name, u.role, u.quota_bytes, u.must_change_password
          FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
            AND u.active = 1",
     )
-    .bind(&ctx.user.session_id)
-    .bind(ctx.user.id)
+    .bind(&user.session_id)
+    .bind(user.id)
     .bind(db::now_ms())
     .fetch_optional(&ctx.state.db)
     .await;
@@ -581,17 +816,17 @@ async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
         Err(_) => return None,
     };
     let current = AuthUser {
-        id: ctx.user.id,
+        id: user.id,
         username,
         display_name,
         role: Role::parse(&role).unwrap_or(Role::User),
-        session_id: ctx.user.session_id.clone(),
+        session_id: user.session_id.clone(),
         quota_bytes,
         must_change_password: must_change != 0,
     };
-    if current.username != ctx.user.username
-        || current.display_name != ctx.user.display_name
-        || current.role != ctx.user.role
+    if current.username != user.username
+        || current.display_name != user.display_name
+        || current.role != user.role
         || current.must_change_password
     {
         return Some(ACCESS_LOST);
@@ -605,6 +840,11 @@ async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
     if let Ok(false) = proxy::may_open(&ctx.state, &current, &ctx.app).await {
         return Some(ACCESS_LOST);
     }
+    replaced(ctx)
+}
+
+/// Whether another version of the app took this one's place.
+fn replaced(ctx: &Ctx) -> Option<(u16, &'static str)> {
     let same = ctx
         .state
         .apps
@@ -798,6 +1038,9 @@ struct Lane {
     budgets: Budgets,
     /// How often a reader that waits shows it is alive.
     refresh: Duration,
+    /// Told when the app knows a guest. ([`GUEST_KNOWN`] is for RAST and goes
+    /// no further.)
+    known: Option<Arc<Notify>>,
 }
 
 /// Reads one side until it ends. Messages go to the other side's queue once
@@ -807,7 +1050,7 @@ struct Lane {
 async fn read_side<S, M, E>(
     mut stream: S,
     side: Side,
-    to: Lane,
+    mut to: Lane,
     notes: mpsc::UnboundedSender<Note>,
     seen: Arc<AtomicU64>,
     since: Instant,
@@ -827,6 +1070,12 @@ async fn read_side<S, M, E>(
             In::Alive => {}
             In::Data(out) => {
                 if !forwarding {
+                    continue;
+                }
+                if to.known.is_some() && matches!(&out, Out::Text(text) if text == GUEST_KNOWN) {
+                    if let Some(known) = to.known.take() {
+                        known.notify_one();
+                    }
                     continue;
                 }
                 let forwarded = alive_while(
@@ -913,6 +1162,13 @@ async fn write_side<S, M>(
     }
 }
 
+async fn until(when: Option<Instant>) {
+    match when {
+        Some(when) => tokio::time::sleep_until(when.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Passes messages both ways until a side closes or a check fails. The close
 /// code that ended it.
 async fn relay(
@@ -920,27 +1176,24 @@ async fn relay(
     app_socket: WebSocketStream<UnixStream>,
     ctx: &Ctx,
     mut events: tokio::sync::broadcast::Receiver<crate::events::Event>,
+    guard: &mut SocketGuard,
+    mut stranger_until: Option<Instant>,
 ) -> u16 {
-    tracing::info!(app = %ctx.app.app_id, account = ctx.user.id, "web socket open");
+    tracing::info!(app = %ctx.app.app_id, account = ctx.account(), "web socket open");
     let (page_sink, page_stream) = page.split();
     let (app_sink, app_stream) = app_socket.split();
     let (to_app_queue, app_data) = mpsc::channel(IN_FLIGHT);
     let (to_page_queue, page_data) = mpsc::channel(IN_FLIGHT);
     let stall = ctx.app.sockets.write_stall();
-    let budgets = |socket: Arc<Semaphore>| Budgets {
-        socket,
-        account: ctx.app.sockets.account_bytes(ctx.user.id),
-        app: ctx.app.sockets.bytes.clone(),
-        server: ctx.state.apps.ws.bytes.clone(),
-    };
-    let page_budgets = budgets(Arc::new(Semaphore::new(SOCKET_BYTES)));
-    let app_budgets = budgets(Arc::new(Semaphore::new(SOCKET_BYTES)));
+    let (page_budgets, app_budgets) = (ctx.budgets(), ctx.budgets());
     let (app_control, app_control_rx) = mpsc::unbounded_channel();
     let (page_control, page_control_rx) = mpsc::unbounded_channel();
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
     let since = Instant::now();
     let seen_page = Arc::new(AtomicU64::new(0));
     let seen_app = Arc::new(AtomicU64::new(0));
+
+    let known = Arc::new(Notify::new());
 
     let mut tasks = JoinSet::new();
     tasks.spawn(write_side(
@@ -968,6 +1221,7 @@ async fn relay(
             queue: to_app_queue.clone(),
             budgets: page_budgets,
             refresh: WAIT_REFRESH,
+            known: None,
         },
         notes_tx.clone(),
         seen_page.clone(),
@@ -981,6 +1235,7 @@ async fn relay(
             queue: to_page_queue.clone(),
             budgets: app_budgets,
             refresh: WAIT_REFRESH,
+            known: stranger_until.map(|_| known.clone()),
         },
         notes_tx,
         seen_app.clone(),
@@ -1048,6 +1303,17 @@ async fn relay(
                 let _ = page_control.send(Out::Ping);
                 let _ = app_control.send(Out::Ping);
             }
+            () = known.notified(), if stranger_until.is_some() => {
+                stranger_until = None;
+                if !guard.come_in(&ctx.state.apps.guest_ws) {
+                    both(TOO_MANY_GUESTS.0, TOO_MANY_GUESTS.1);
+                    break TOO_MANY_GUESTS.0;
+                }
+            }
+            () = until(stranger_until), if stranger_until.is_some() => {
+                both(NO_START.close, "no answer");
+                break NO_START.close;
+            }
             _ = recheck.tick() => {
                 if let Some((code, reason)) = check(ctx).await {
                     both(code, reason);
@@ -1095,6 +1361,7 @@ mod tests {
     };
     use futures::{SinkExt, StreamExt};
     use http_body_util::BodyExt;
+    use serde_json::Value;
     use tokio::net::{TcpStream, UnixListener};
     use tokio_tungstenite::tungstenite::{
         client::IntoClientRequest, protocol::frame::coding::CloseCode, protocol::CloseFrame,
@@ -1176,7 +1443,9 @@ mod tests {
             let spec = serde_json::from_value(json!({
                 "id": "agent", "window": {"entry": "index.js", "sdk": 1},
                 "server": {"executable": "bin/x", "hostApi": 1, "apiPrefix": "/api/ai",
-                           "eventPrefix": "ai.", "webSockets": [WS]}
+                           "eventPrefix": "ai.", "webSockets": [WS]},
+                "guests": {"entry": "guest/page.js", "styles": ["guest/page.css"],
+                           "webSocket": "/api/ai/guest"}
             }))
             .unwrap();
             let app = App::for_tests("agent", spec, app_dir.path().to_path_buf());
@@ -1280,6 +1549,286 @@ mod tests {
         fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
             self.seen.lock().unwrap()
         }
+    }
+
+    // ---- people without an account (`super::super::guests`)
+
+    /// A plain request, as the administrator or as nobody.
+    async fn ask(rig: &Rig, method: &str, path: &str, admin: bool, body: Value) -> (u16, String) {
+        let mut request = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if admin {
+            request = request
+                .header(header::COOKIE, &rig.admin.0)
+                .header("x-csrf-token", &rig.admin.1);
+        }
+        let response = api::router(rig.state.clone())
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let policy = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .map(|policy| policy.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            format!("{policy}\n{}", String::from_utf8_lossy(&body)),
+        )
+    }
+
+    async fn let_guests_in(rig: &Rig, allowed: bool) {
+        let (status, said) = ask(
+            rig,
+            "PUT",
+            "/api/appguests/agent",
+            true,
+            json!({ "allowed": allowed }),
+        )
+        .await;
+        assert_eq!(status, 200, "{said}");
+    }
+
+    async fn guest(rig: &Rig) -> Client {
+        let mut socket = rig
+            .connect("/guest/agent/live", None, Some("https://rast.test"))
+            .await
+            .expect("upgrade");
+        socket.send(Msg::Text(GUEST_START.into())).await.unwrap();
+        assert_eq!(next_text(&mut socket).await, r#"{"type":"rast.ready"}"#);
+        socket
+    }
+
+    /// One the app knows: it answered.
+    async fn known_guest(rig: &Rig) -> Client {
+        let mut socket = guest(rig).await;
+        // (The app in these tests says what it hears.)
+        for said in [GUEST_KNOWN, "hello"] {
+            socket.send(Msg::Text(said.into())).await.unwrap();
+        }
+        assert_eq!(next_text(&mut socket).await, "hello");
+        socket
+    }
+
+    #[tokio::test]
+    async fn an_apps_page_opens_for_people_without_an_account_once_allowed() {
+        let rig = Rig::start().await;
+        let (status, said) = ask(&rig, "GET", "/guest/agent", false, json!({})).await;
+        assert!(status == 404 && !said.contains("page.js"), "{said}");
+        let refused = rig
+            .connect("/guest/agent/live", None, Some("https://rast.test"))
+            .await;
+        assert_eq!(status_of(refused).0, StatusCode::NOT_FOUND);
+        // Nobody but an administrator says yes.
+        let yes = json!({"allowed": true});
+        let (status, _) = ask(&rig, "PUT", "/api/appguests/agent", false, yes).await;
+        assert_eq!(status, 401);
+
+        let_guests_in(&rig, true).await;
+        let (_, said) = ask(&rig, "GET", "/api/appguests/agent", true, json!({})).await;
+        assert!(
+            said.contains(r#""allowed":true"#) && said.contains("https://rast.test"),
+            "{said}"
+        );
+        let (status, said) = ask(&rig, "GET", "/guest/agent", false, json!({})).await;
+        assert_eq!(status, 200);
+        assert!(said.contains(r#"src="/guest/agent/files/1.0.0/1/guest/page.js""#));
+        assert!(said.contains(r#"href="/guest/agent/files/1.0.0/1/guest/page.css""#));
+        assert!(said.contains("frame-ancestors 'none'") && said.contains("script-src 'self';"));
+        // Files outside its folder, and other apps, are not there.
+        for path in [
+            "/guest/agent/files/1.0.0/1/index.js",
+            "/guest/agent/files/1.0.0/1/guest/../index.js",
+            "/guest/docker",
+        ] {
+            let (status, _) = ask(&rig, "GET", path, false, json!({})).await;
+            assert_eq!(status, 404, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guests_connection_has_no_account_and_ends_when_it_is_closed() {
+        let rig = Rig::start().await;
+        let_guests_in(&rig, true).await;
+        let foreign = rig
+            .connect("/guest/agent/live", None, Some("https://evil.test"))
+            .await;
+        assert_eq!(status_of(foreign).0, StatusCode::FORBIDDEN);
+
+        // Signed in or not makes no difference: the app hears of a guest.
+        let mut socket = rig
+            .connect(
+                "/guest/agent/live",
+                Some(&rig.admin),
+                Some("https://rast.test"),
+            )
+            .await
+            .expect("upgrade");
+        socket.send(Msg::Text(GUEST_START.into())).await.unwrap();
+        assert_eq!(next_text(&mut socket).await, r#"{"type":"rast.ready"}"#);
+        socket.send(Msg::Text("hello".into())).await.unwrap();
+        assert_eq!(next_text(&mut socket).await, "hello");
+        let head = rig.seen().heads.last().unwrap().to_lowercase();
+        assert!(head.starts_with("get /api/ai/guest "), "{head}");
+        assert!(head.contains("x-rast-guest: 1") && head.contains("x-rast-token: "));
+        let since = head.split("x-rast-guests-since: ").nth(1).unwrap();
+        let since: i64 = since.lines().next().unwrap().trim().parse().unwrap();
+        assert!((db::now_ms() - since).abs() < 60_000, "{since}");
+        for never in ["x-rast-user", "cookie", "boss"] {
+            assert!(!head.contains(never), "{never}: {head}");
+        }
+
+        let_guests_in(&rig, false).await;
+        assert_eq!(close_code(&mut socket).await, 4403);
+        // An account's start message is none for a guest.
+        let_guests_in(&rig, true).await;
+        let mut socket = rig
+            .connect("/guest/agent/live", None, Some("https://rast.test"))
+            .await
+            .expect("upgrade");
+        send_start(&mut socket, "x").await;
+        assert_eq!(close_code(&mut socket).await, 4403);
+    }
+
+    #[tokio::test]
+    async fn guests_never_take_an_accounts_place() {
+        let rig = Rig::start().await;
+        let_guests_in(&rig, true).await;
+        let mut inside = Vec::new();
+        for _ in 0..GUESTS_PER_ADDRESS {
+            inside.push(known_guest(&rig).await);
+        }
+        let more = rig
+            .connect("/guest/agent/live", None, Some("https://rast.test"))
+            .await;
+        assert_eq!(status_of(more).0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rig.app.sockets.open(), 0);
+        let mut account = rig.ready().await;
+        account.send(Msg::Text("still".into())).await.unwrap();
+        assert_eq!(next_text(&mut account).await, "still");
+        // Larger than a guest may send.
+        let big = vec![1u8; GUEST_FROM_PAGE + 1];
+        inside[0].send(Msg::Binary(big.into())).await.unwrap();
+        assert_eq!(close_code(&mut inside[0]).await, 1009);
+        drop(inside);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while rig.app.guest_sockets.open() != 0
+                || rig.app.guest_sockets.bytes.available_permits() != GUEST_BYTES
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("every place and byte comes back");
+    }
+
+    #[tokio::test]
+    async fn strangers_have_seconds_and_never_a_guests_place() {
+        let rig = Rig::start().await;
+        let_guests_in(&rig, true).await;
+        let shared = &rig.state.apps.guest_ws;
+        let places = || {
+            (
+                shared.strangers.available_permits(),
+                shared.inside.available_permits(),
+            )
+        };
+        // Whatever the app says to a stranger, their time runs out.
+        STRANGER_MS_FOR_TESTS.store(400, Ordering::SeqCst);
+        let mut silent = guest(&rig).await;
+        silent.send(Msg::Text("wrong".into())).await.unwrap();
+        assert_eq!(next_text(&mut silent).await, "wrong");
+        assert_eq!(places(), (STRANGERS - 1, GUESTS_INSIDE));
+        let from = Instant::now();
+        assert_eq!(close_code(&mut silent).await, 4408);
+        assert!(from.elapsed() < Duration::from_secs(3));
+        // Neither does one who never starts wait longer.
+        let mut mute = rig
+            .connect("/guest/agent/live", None, Some("https://rast.test"))
+            .await
+            .expect("upgrade");
+        assert_eq!(close_code(&mut mute).await, 4408);
+        // One the app knows stays, on a place of the other kind.
+        let mut known = known_guest(&rig).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while places() != (STRANGERS, GUESTS_INSIDE - 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a place inside");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        known.send(Msg::Text("still".into())).await.unwrap();
+        assert_eq!(next_text(&mut known).await, "still");
+        STRANGER_MS_FOR_TESTS.store(8_000, Ordering::SeqCst);
+        // Every place of a stranger taken: the guest who is inside stays, and
+        // every place inside taken: a stranger the app knows is told.
+        let all = shared.inside.clone();
+        let taken = all
+            .try_acquire_many_owned(GUESTS_INSIDE as u32 - 1)
+            .unwrap();
+        let mut late = guest(&rig).await;
+        late.send(Msg::Text(GUEST_KNOWN.into())).await.unwrap();
+        assert_eq!(close_code(&mut late).await, 1013);
+        drop(taken);
+        drop(known);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while places() != (STRANGERS, GUESTS_INSIDE) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("every place comes back");
+    }
+
+    #[tokio::test]
+    async fn allowing_guests_again_is_another_time() {
+        let rig = Rig::start().await;
+        let_guests_in(&rig, true).await;
+        let since = || super::super::guests::allowed_since(&rig.state, &rig.app);
+        let first = since().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let_guests_in(&rig, true).await;
+        assert_eq!(since().await.unwrap(), Some(first), "said twice");
+        let mut socket = known_guest(&rig).await;
+        // Closed and allowed again before anybody looked.
+        db::set_setting(&rig.state.db, "apps.guests.agent", &(first + 1).to_string())
+            .await
+            .unwrap();
+        rig.state
+            .events
+            .publish(super::super::guests::EVENT, json!({}));
+        assert_eq!(close_code(&mut socket).await, 4403);
+        super::super::guests::forget(&rig.state.db, "agent").await;
+        assert_eq!(since().await.unwrap(), None, "removed with its app");
+
+        // A database that does not answer sends nobody away, and lets nobody in.
+        let_guests_in(&rig, true).await;
+        let mut inside = known_guest(&rig).await;
+        rig.state.db.close().await;
+        rig.state
+            .events
+            .publish(super::super::guests::EVENT, json!({}));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        inside.send(Msg::Text("still".into())).await.unwrap();
+        assert_eq!(next_text(&mut inside).await, "still");
+        let new = rig
+            .connect("/guest/agent/live", None, Some("https://rast.test"))
+            .await;
+        assert_eq!(status_of(new).0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn guests_are_counted_by_household() {
+        let at = |ip: &str| super::super::guests::neighborhood(ip.parse().unwrap());
+        assert_eq!(at("2001:db8:1:2::1"), at("2001:db8:1:2:ffff::9"));
+        assert_ne!(at("2001:db8:1:2::1"), at("2001:db8:1:3::1"));
+        assert_eq!(at("::ffff:192.0.2.7"), at("192.0.2.7"));
+        assert_ne!(at("192.0.2.7"), at("192.0.2.8"));
     }
 
     async fn send_start(socket: &mut Client, csrf: &str) {
@@ -1884,6 +2433,7 @@ mod tests {
                 queue: to,
                 budgets,
                 refresh: WAIT_REFRESH,
+                known: None,
             },
             notes,
             Arc::new(AtomicU64::new(0)),
@@ -2062,6 +2612,7 @@ mod tests {
                 queue: to,
                 budgets: budgets(&socket, &app),
                 refresh: Duration::from_millis(10),
+                known: None,
             },
             notes,
             seen.clone(),

@@ -2642,6 +2642,8 @@ impl PackageManager {
         }
         // Like a phone: an uninstalled app's widgets leave every desktop.
         for app_id in app_ids {
+            // Installed again, its page for people without an account is closed.
+            crate::apphost::guests::forget(&self.db, app_id).await;
             crate::appearance::app_install_changed(&self.db, &self.events, app_id, false, &[])
                 .await;
         }
