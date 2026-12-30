@@ -64,6 +64,8 @@ struct Visit {
     device: String,
     /// The account's own apps too.
     full: bool,
+    /// Came by an app's page for people without an account.
+    guest: bool,
     /// It is an administrator's desktop.
     admin: bool,
     since: Instant,
@@ -159,6 +161,7 @@ pub fn open(
     name: &str,
     device: &str,
     full: bool,
+    guest: bool,
 ) -> Option<(String, String)> {
     let mut all = all();
     let now = Instant::now();
@@ -179,6 +182,7 @@ pub fn open(
             name: name.to_string(),
             device: device.to_string(),
             full,
+            guest,
             admin: user.role == super::Role::Admin,
             since: now,
             since_ms: crate::db::now_ms(),
@@ -278,6 +282,12 @@ pub fn end_of_app(app: &str, id: Option<&str>, user_id: Option<i64>) -> Vec<Ende
     ids.into_iter()
         .filter_map(|id| all.remove(&id).map(|visit| ended(id, visit)))
         .collect()
+}
+
+/// Those that came by this app's page for people without an account: it is
+/// closed now.
+pub fn end_guests_of(app: &str) -> Vec<Ended> {
+    end_where(|visit| visit.guest && matches!(&visit.by, Maker::App(by) if by == app))
 }
 
 /// A visit as the app that made it sees it.

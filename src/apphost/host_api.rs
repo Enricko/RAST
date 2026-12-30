@@ -50,7 +50,7 @@
 //! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; *19* adds the Web App Catalog (`/v1/engine/catalog`, `/v1/engine/catalog/{id}`, `POST /v1/engine/apps/{id}/releases/{n}/template`); only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
 //! | GET | `/v1/pro/license` | *20* `{open}`: whether a RAST Pro license opens the asking app on this server; 503 `unavailable` when RAST Pro does not answer |
 //! | GET | `/v1/alerts?after=` | *18* `{epoch, seq, enabled, active, events}`: RAST's own alerts (Control Panel → Alerts: disks, CPU, memory, containers). `active`: those on now (`{key, title, severity, since, notified}`); `events`: those that started or ended since the event numbered `after` (all RAST keeps, the last 200, without it), each `{seq, key, kind: "firing" \| "resolved", severity, title, body, at}`; `seq`: the newest number. The numbers start over when RAST starts again, and `epoch` (RAST's start, ms) then changes. For a package that passes them on, such as to a chat |
-//! | GET, POST | `/v1/users/{id}/visits` | *22* GET `{allowed}`: whether the account lets this app bring people onto its desktop while no page of its own is open; POST `{name, device?, full?}` → `{id, ticket}`: a visit (docs/API.md, *Visits*), whose ticket signs one browser in within a minute. 403 `consent_required` until the account allowed it (`POST /api/auth/window-consents` with `app: "visits"`, its password and 2FA code), 409 with 6 visits there already. RAST Remote only |
+//! | GET, POST | `/v1/users/{id}/visits` | *22* GET `{allowed}`: whether the account lets this app bring people onto its desktop while no page of its own is open; POST `{name, device?, full?, guest?}` → `{id, ticket}`: a visit (docs/API.md, *Visits*), whose ticket signs one browser in within a minute. `guest`: somebody who came by the app's page for people without an account; while that is off, 403 `guests_off`, and turning it off ends these visits. 403 `consent_required` until the account allowed it (`POST /api/auth/window-consents` with `app: "visits"`, its password and 2FA code), 409 with 6 visits there already. RAST Remote only |
 //! | POST | `/v1/visits/keep` | *22* `{ids}` → `{visits: [{id, userId, entered}]}`: those named go on (without this for 90 seconds a visit ends); the answer has all visits the app made that are not over |
 //! | DELETE | `/v1/visits/{id}` | *22* `{ended}`: signs that visitor out at once |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
@@ -295,8 +295,21 @@ async fn visit_make(
         )
             .into_response());
     }
+    if asked.guest && super::guests::allowed_since(&state, &app).await?.is_none() {
+        let message = "links for people without an account are off on this server";
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "guests_off", "message": message}})),
+        )
+            .into_response());
+    }
     let by = crate::auth::visit::Maker::App(app.app_id.clone());
-    crate::api::visits::make(&state, &user, by, &asked)
+    let made = crate::api::visits::make(&state, &user, by, &asked);
+    // (Turned off while it was made: it is among those that end.)
+    if asked.guest && super::guests::allowed_since(&state, &app).await?.is_none() {
+        super::guests::end_visits(&state, &app).await;
+    }
+    made
 }
 
 #[derive(Deserialize)]

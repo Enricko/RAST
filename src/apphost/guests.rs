@@ -253,6 +253,13 @@ pub async fn live(
     }
 }
 
+/// Signs out whoever came by this app's page and works on a desktop itself.
+pub(super) async fn end_visits(state: &AppState, app: &App) {
+    let ended = auth::visit::end_guests_of(&app.app_id);
+    let why = "links for people without an account were turned off";
+    crate::api::visits::over(state, ended, why).await;
+}
+
 // ---------------------------------------------------------- who decides it
 
 async fn the_app(state: &AppState, user: &AuthUser, app_id: &str) -> AppResult<Arc<App>> {
@@ -328,5 +335,8 @@ pub async fn put(
     )
     .await;
     state.events.publish(EVENT, json!({ "app": app.app_id }));
+    if !change.allowed {
+        end_visits(&state, &app).await;
+    }
     Ok(Json(view(&state, &app).await?))
 }

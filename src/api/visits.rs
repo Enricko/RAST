@@ -151,6 +151,9 @@ pub(crate) struct Open {
     device: String,
     #[serde(default)]
     full: bool,
+    /// Somebody without an account, who came by an app's page for them.
+    #[serde(default)]
+    pub(crate) guest: bool,
 }
 
 /// One line of ordinary letters: it stands in lists and logs.
@@ -184,7 +187,7 @@ pub(crate) fn make(
     if name.is_empty() {
         return Err(AppError::bad_request("a visitor needs a name"));
     }
-    let (id, ticket) = visit::open(user, by, &name, &device, asked.full)
+    let (id, ticket) = visit::open(user, by, &name, &device, asked.full, asked.guest)
         .ok_or(AppError::conflict("too many visitors are here already"))?;
     let mut response = Json(json!({ "id": id, "ticket": ticket })).into_response();
     response

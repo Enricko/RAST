@@ -15993,7 +15993,8 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
         .await;
     let mut host = server.login("faraway", USER_PASSWORD).await;
     let app = |package: &str| {
-        let window = json!({"id": "remote", "window": {"entry": "index.js", "sdk": 1}});
+        let window = json!({"id": "remote", "window": {"entry": "index.js", "sdk": 1},
+            "guests": {"entry": "guest/page.js", "webSocket": "/api/remote/guest"}});
         let spec = serde_json::from_value(window).unwrap();
         let folder = server.state.config.data_dir.join("apps/remote");
         rast::apphost::App::for_tests_in_package("remote", package, spec, folder)
@@ -16097,6 +16098,26 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
     assert_eq!(end().await.1["ended"], false);
     assert_eq!(me(visitor).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(keep(json!([])).await.1["visits"], json!([]));
+
+    // Somebody by a link: only while an administrator allows links, and out once they are off.
+    let by_link = json!({"name": "Dewi", "guest": true});
+    let guest = || ask("POST", visits.clone(), by_link.clone(), remote.clone());
+    assert_eq!(guest().await.1["error"]["code"], "guests_off");
+    server
+        .create_user("chief", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let chief = server.login("chief", ADMIN_PASSWORD).await;
+    let links = |on: bool| {
+        let (body, headers) = (Some(json!({ "allowed": on })), chief.headers_with_csrf());
+        server.request("PUT", "/api/appguests/remote", body, headers)
+    };
+    assert_eq!(links(true).await.0, StatusCode::OK);
+    let (_, made) = guest().await;
+    let (_, headers, _) = enter(made["ticket"].clone()).await;
+    let visitor = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    assert_eq!(me(visitor.clone()).await.0, StatusCode::OK);
+    assert_eq!(links(false).await.0, StatusCode::OK);
+    assert_eq!(me(visitor).await.0, StatusCode::UNAUTHORIZED);
 
     // Taking the consent back signs out whoever came by it, and so does a new password.
     host = server.login("faraway", USER_PASSWORD).await;
