@@ -1,6 +1,7 @@
 // What somebody sets without typing (a box, an entry of a list, a tab, a part
 // that folds) and what an app shows by choice, in a real browser: another
 // page gets it by the same names, and an app hears of it as from a person.
+import { carryOut } from "../../src/core/dom";
 import { changesSent, countChanges } from "../../src/core/requests";
 import { findSetting, isFormSetting, readSetting, settingAt, settingName, writeSetting } from "../../src/shell/window-settings";
 import { ViewTracker, type WindowView } from "../../src/shell/window-view";
@@ -94,6 +95,16 @@ async function run(): Promise<void> {
   view.setNow();
   await fetch("data:text/plain,", { method: "POST" }).catch(() => undefined);
   check("a change that is sent counts", changesSent() === before + 1);
+  // A button of the app's that brings another tab to the front.
+  const go = document.createElement("button");
+  go.textContent = "Unlock";
+  go.addEventListener("click", () => at(late, '[role="tab"]').click());
+  late.root.append(go);
+  at(late, '[role="tab"]:last-child').click();
+  await wait(300);
+  carryOut(go, new MouseEvent("click", { bubbles: true, cancelable: true }));
+  await wait(400);
+  check("a tab a button brings to the front", words().includes("One"), words());
   check("a box that was saved is kept no longer, a fold is", !words().includes("#box|") && words().includes("#open|"), words());
   view.dispose();
 }

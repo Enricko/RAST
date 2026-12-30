@@ -6,6 +6,7 @@
 const OWN = /^\/api\/(desktop|prefs|events)\b/;
 
 let sent = 0;
+let held = false;
 const listeners = new Set<() => void>();
 
 /** Requests that change something, sent by this page so far. */
@@ -15,6 +16,19 @@ export const changesSent = (): number => sent;
 export function onChangeSent(heard: () => void): () => void {
   listeners.add(heard);
   return () => void listeners.delete(heard);
+}
+
+/**
+ * Run `show`, which only shows something: a request of its own that would
+ * change something is refused.
+ */
+export function withoutChanges(show: () => void): void {
+  held = true;
+  try {
+    show();
+  } finally {
+    held = false;
+  }
 }
 
 export function isChange(method: string | undefined, address: string): boolean {
@@ -34,6 +48,7 @@ export function countChanges(target: Window & typeof globalThis = window): void 
   target.fetch = function counted(this: unknown, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const request = typeof Request !== "undefined" && input instanceof Request ? input : null;
     if (isChange(init?.method ?? request?.method, request?.url ?? String(input))) {
+      if (held) return Promise.reject(new TypeError("this page only shows what another one opened"));
       sent += 1;
       for (const heard of [...listeners]) heard();
     }

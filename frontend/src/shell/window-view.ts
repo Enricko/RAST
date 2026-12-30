@@ -357,6 +357,7 @@ export class ViewTracker {
     listen("click", (event) => {
       if (!byPerson(event)) return;
       this.setNow();
+      this.turns(event.target);
       if (!(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) this.sets(event.target);
     });
     const arrows = (event: Event): boolean => byPerson(event) && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
@@ -504,6 +505,33 @@ export class ViewTracker {
         this.onChange("look");
       }, SET_MS);
     }, 0);
+  }
+
+  /** A button may bring another tab to the front ("Unlock" its page of licenses): the others follow that. */
+  private turns(target: EventTarget | null): void {
+    if (settingAt(target, this.root)) return;
+    const tabs = (): Map<string, { el: Element; value: string | null; of: string }> => {
+      const all = new Map<string, { el: Element; value: string | null; of: string }>();
+      for (const el of this.root.querySelectorAll('[role="tablist"]')) {
+        const name = el.closest('[data-sync="off"], [data-looks="own"]') ? null : settingName(el, this.root);
+        if (name) all.set(name, { el, value: readSetting(el), of: [...el.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent).join("|") });
+      }
+      return all;
+    };
+    const before = tabs();
+    if (!before.size) return;
+    const [sent, asked] = [changesSent(), dialogsOpen()];
+    window.setTimeout(() => {
+      if (this.disposed || changesSent() !== sent || dialogsOpen() !== asked) return;
+      for (const [name, { el, value, of }] of tabs()) {
+        const was = before.get(name);
+        if (!was || was.of !== of || was.value === value || value === null) continue;
+        this.pendingFields.delete(name);
+        this.elsewhereFields.delete(name);
+        this.settings.set(name, el);
+        this.onChange("look");
+      }
+    }, SET_MS);
   }
 
   /** What the window has for a look (null: nothing, or no longer). */

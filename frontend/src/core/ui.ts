@@ -97,9 +97,20 @@ export function withSession(session: ModalSession, open: () => void): void {
   }
 }
 
+/** A session for the dialog of a window's app that gave it none (null: it stays on this page). */
+let sessionFor: ((owner: HTMLElement) => ModalSession | null) | null = null;
+export function sessionsFor(find: (owner: HTMLElement) => ModalSession | null): void {
+  sessionFor = find;
+}
+
 export function modal(given: ModalOptions): () => void {
-  const options = given.session || !sessionToCome ? given : { ...given, session: sessionToCome };
+  let session = given.session ?? sessionToCome;
   sessionToCome = null;
+  if (!session) {
+    const window = ownerWindow(given.within);
+    if (window) session = sessionFor?.(window) ?? null;
+  }
+  const options = session && !given.session ? { ...given, session } : given;
   const dismissible = options.dismissible !== false;
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const owner = ownerWindow(options.within ?? options.session?.host);
