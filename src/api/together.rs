@@ -59,8 +59,8 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
     together::{
-        changes::SessionChanges, Arrival, Frame, Pointer, Seat, Update, Words, MAX_BROUGHT,
-        PAGES_EVENT,
+        changes::SessionChanges, closed::window_of, Arrival, Frame, Pointer, Seat, Update, Words,
+        MAX_BROUGHT, PAGES_EVENT,
     },
 };
 
@@ -172,6 +172,21 @@ enum Word {
     Hi,
 }
 
+impl Word {
+    /// The window this is about.
+    fn window(&self) -> Option<&str> {
+        match self {
+            Self::Grab { w } | Self::Move { w, .. } | Self::Drop { w } => Some(w),
+            Self::Text { k, .. }
+            | Self::Whole { k, .. }
+            | Self::End { k, .. }
+            | Self::Forget { k }
+            | Self::In { k: Some(k) } => Some(window_of(k)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Start {
@@ -232,13 +247,14 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
         page: start.page,
         session: user.session_id.clone(),
         // A visitor goes by the name the account let in.
-        name: match visit {
-            Some(visit) => visit.name,
+        name: match &visit {
+            Some(visit) => visit.name.clone(),
             None => label(&start.name, MAX_LABEL),
         },
         device: label(&start.device, MAX_LABEL),
         color: start.color,
         visible: start.visible,
+        visitor: visit,
     };
     let Some(seat) = state.together.enter(user.id, arrival) else {
         return close(socket, "full").await;
@@ -346,6 +362,10 @@ async fn take(state: &AppState, seat: &Seat, visitor: bool, word: Word) {
     let p = seat.p;
     if !room.is_here(p) {
         // The page connected anew: what it said here last does not count.
+        return;
+    }
+    // What concerns a window that is closed to a visitor does not count.
+    if visitor && word.window().is_some_and(|w| room.is_closed_to(p, w)) {
         return;
     }
     let window = |w: &str| !w.is_empty() && w.len() <= MAX_WINDOW;

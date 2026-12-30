@@ -11,6 +11,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Somebody can work on your real desktop from their own browser.** With RAST
+  Remote, a person you give control is signed in to your desktop itself for the
+  visit, so everything is as fast and as sharp as on your own second device. You
+  see their pointer and what they do, and one click ends it. Your password, other
+  accounts, security, settings and licenses stay closed to them; Terminal,
+  Docker, backups, RAST AI and server folders are closed unless you open them. A
+  visit ends by itself when your page is gone for 90 seconds, and Activity Logs
+  name the visitor.
 - **For makers of apps: a page for people without an account (host API 21).** An
   app may have one page that opens without a sign-in, for people somebody
   invited (`app.guests` in its manifest). It is off until an administrator allows
@@ -189,6 +197,8 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Signing out ends open connections at once.** A shell in Terminal, VS Code and
+  RAST Code stayed connected for up to a minute after their session ended.
 - **Restarting RAST is quicker with a graphics card.** The apps stop first when
   RAST restarts. While the graphics card's meter took its time to stop, RAST
   started them again and then waited three seconds for them.

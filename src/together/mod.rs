@@ -18,11 +18,12 @@
 //! A page alone on its desktop is not connected and costs nothing here.
 
 pub mod changes;
+pub mod closed;
 pub mod shells;
 pub mod text;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -35,6 +36,7 @@ use tokio::sync::{Mutex as Turn, Notify};
 
 use crate::{
     api::desktop::{DesktopSession, SESSION_EVENT},
+    auth::visit::Scope,
     db,
     error::{AppError, AppResult},
     state::AppState,
@@ -184,6 +186,8 @@ pub struct Arrival {
     /// The color it had before.
     pub color: Option<u8>,
     pub visible: bool,
+    /// Somebody who visits this desktop.
+    pub visitor: Option<Scope>,
 }
 
 /// What a page changes about itself.
@@ -289,6 +293,9 @@ struct Person {
     who: Who,
     session: String,
     out: Arc<Outbox>,
+    /// Somebody who visits this desktop, and the windows closed to them.
+    visitor: Option<Scope>,
+    closed: HashSet<String>,
 }
 
 struct Shared {
@@ -353,15 +360,53 @@ enum To {
 impl Inside {
     fn tell(&self, to: To, slot: Option<Slot>, message: &Value) {
         let mut text: Option<Utf8Bytes> = None;
+        let window = message
+            .get("w")
+            .or_else(|| message.get("k"))
+            .and_then(Value::as_str)
+            .map(closed::window_of);
         for person in &self.people {
             let hears = match to {
                 To::Everyone => true,
                 To::Others(from) => person.who.p != from,
                 To::Watching(from) => person.who.p != from && person.who.visible,
             };
-            if hears {
+            let shut = window.is_some_and(|window| person.closed.contains(window));
+            if hears && !shut {
                 let text = text.get_or_insert_with(|| message.to_string().into());
                 person.out.push(slot.clone(), text.clone());
+            }
+        }
+    }
+
+    /// The session changed: which windows are closed to those who visit.
+    fn close_windows(&mut self, session: Option<&DesktopSession>) {
+        for person in &mut self.people {
+            if let Some(scope) = &person.visitor {
+                person.closed = closed::keys(session, scope);
+            }
+        }
+    }
+
+    /// Tells about changes of the session: a visitor hears of the windows
+    /// that are open to them.
+    fn tell_changes(&self, to: To, mut message: Value, changes: &SessionChanges) {
+        message["changes"] = json!(changes);
+        let mut text: Option<Utf8Bytes> = None;
+        for person in &self.people {
+            if matches!(to, To::Others(from) if person.who.p == from) {
+                continue;
+            }
+            match &person.visitor {
+                None => {
+                    let text = text.get_or_insert_with(|| message.to_string().into());
+                    person.out.push(None, text.clone());
+                }
+                Some(scope) => {
+                    let mut own = message.clone();
+                    own["changes"] = json!(closed::changes_for(changes, &person.closed, scope));
+                    person.out.push(None, own.to_string().into());
+                }
             }
         }
     }
@@ -476,6 +521,8 @@ impl Room {
             who: who.clone(),
             session: arrival.session,
             out: out.clone(),
+            visitor: arrival.visitor,
+            closed: HashSet::new(),
         });
         Some((who.p, out))
     }
@@ -769,8 +816,27 @@ impl Room {
         }
     }
 
-    fn tell_all(&self, message: &Value) {
-        lock(&self.inside).tell(To::Everyone, None, message);
+    /// Everybody gets the whole session.
+    fn tell_session(&self, version: i64, session: &DesktopSession) {
+        let mut inside = lock(&self.inside);
+        inside.close_windows(Some(session));
+        for person in &inside.people {
+            let own = person
+                .visitor
+                .as_ref()
+                .and_then(|scope| closed::session_for(Some(session), scope));
+            let session = own.as_ref().unwrap_or(session);
+            let message = json!({"t": "all", "v": version, "session": session});
+            person.out.push(None, message.to_string().into());
+        }
+    }
+
+    /// Whether this window is closed to the page: somebody visits from it.
+    pub fn is_closed_to(&self, p: u32, window: &str) -> bool {
+        lock(&self.inside)
+            .people
+            .iter()
+            .any(|person| person.who.p == p && person.closed.contains(window))
     }
 }
 
@@ -896,6 +962,8 @@ pub struct Seat {
     /// The page's number in the room.
     pub p: u32,
     pub out: Arc<Outbox>,
+    /// Somebody who visits this desktop.
+    visitor: Option<Scope>,
     /// The session stays off the shelf while somebody is in the room.
     doc: Arc<Turn<Doc>>,
 }
@@ -949,11 +1017,16 @@ impl Together {
         state: &AppState,
         user_id: i64,
         origin: Option<&str>,
+        visitor: Option<&Scope>,
         changes: &SessionChanges,
     ) -> AppResult<Changed> {
         let held = self.hold(user_id);
         let mut doc = held.doc.lock().await;
         doc.load(&state.db, user_id).await?;
+        let own = visitor.map(|scope| {
+            closed::changes_for(changes, &closed::keys(doc.session.as_ref(), scope), scope)
+        });
+        let changes = own.as_ref().unwrap_or(changes);
         let session = changes
             .merged(doc.session.as_ref())
             .map_err(AppError::bad_request)?;
@@ -963,9 +1036,10 @@ impl Together {
         doc.unsaved = false;
         if let Some(room) = self.room(user_id) {
             room.forget(&changes.closed);
-            room.tell_all(
-                &json!({"t": "set", "b": before, "v": version, "changes": changes, "page": origin}),
-            );
+            let mut inside = lock(&room.inside);
+            inside.close_windows(Some(&session));
+            let news = json!({"t": "set", "b": before, "v": version, "page": origin});
+            inside.tell_changes(To::Everyone, news, changes);
         }
         publish(state, user_id, &session, version, origin);
         Ok(Changed {
@@ -995,7 +1069,7 @@ impl Together {
         write(&state.db, user_id, &session, version).await?;
         doc.unsaved = false;
         if let Some(room) = self.room(user_id) {
-            room.tell_all(&json!({"t": "all", "v": version, "session": session}));
+            room.tell_session(version, &session);
         }
         publish(state, user_id, &session, version, origin);
         Ok(Some(version))
@@ -1004,6 +1078,7 @@ impl Together {
     /// A page of the account connects (`None`: the room is full).
     pub fn enter(self: &Arc<Self>, user_id: i64, arrival: Arrival) -> Option<Seat> {
         let doc = lock(&self.docs).entry(user_id).or_default().clone();
+        let visitor = arrival.visitor.clone();
         let mut rooms = lock(&self.rooms);
         let room = rooms
             .entry(user_id)
@@ -1018,6 +1093,7 @@ impl Together {
             room,
             p,
             out,
+            visitor,
             doc,
         })
     }
@@ -1068,8 +1144,12 @@ impl Seat {
         doc.load(db, self.user_id).await?;
         let mut hello = json!({"t": "hello", "you": self.p, "people": self.room.people(),
                                "v": doc.version});
-        if doc.version != version {
-            hello["session"] = json!(doc.session);
+        // (A visitor's page always gets it: what it had may be another's.)
+        if doc.version != version || self.visitor.is_some() {
+            hello["session"] = self.session_of(&doc);
+        }
+        if self.visitor.is_some() {
+            lock(&self.room.inside).close_windows(doc.session.as_ref());
         }
         let held: Vec<(String, u32)> = lock(&self.room.inside)
             .held
@@ -1086,7 +1166,12 @@ impl Seat {
     /// once, and they are written soon.
     pub async fn change(&self, state: &AppState, id: u32, changes: &SessionChanges) {
         let mut doc = self.doc.lock().await;
-        let merged = match doc.load(&state.db, self.user_id).await {
+        let loaded = doc.load(&state.db, self.user_id).await;
+        let own = self.visitor.as_ref().map(|scope| {
+            closed::changes_for(changes, &closed::keys(doc.session.as_ref(), scope), scope)
+        });
+        let changes = own.as_ref().unwrap_or(changes);
+        let merged = match loaded {
             Ok(()) => changes.merged(doc.session.as_ref()),
             Err(error) => Err(error.public_message()),
         };
@@ -1095,19 +1180,28 @@ impl Seat {
             Ok(session) => {
                 let version = doc.put(session);
                 self.room.forget(&changes.closed);
-                lock(&self.room.inside).tell(
-                    To::Others(self.p),
-                    None,
-                    &json!({"t": "set", "p": self.p, "b": before, "v": version, "changes": changes}),
-                );
+                {
+                    let mut inside = lock(&self.room.inside);
+                    inside.close_windows(doc.session.as_ref());
+                    let news = json!({"t": "set", "p": self.p, "b": before, "v": version});
+                    inside.tell_changes(To::Others(self.p), news, changes);
+                }
                 self.out
                     .say(&json!({"t": "ok", "id": id, "b": before, "v": version}));
                 self.save_soon(state, &mut doc);
             }
             // The page goes back to what the others have.
             Err(error) => self.out.say(
-                &json!({"t": "no", "id": id, "error": error, "v": before, "session": doc.session}),
+                &json!({"t": "no", "id": id, "error": error, "v": before, "session": self.session_of(&doc)}),
             ),
+        }
+    }
+
+    /// The session as this page gets it.
+    fn session_of(&self, doc: &Doc) -> Value {
+        match &self.visitor {
+            Some(scope) => json!(closed::session_for(doc.session.as_ref(), scope)),
+            None => json!(doc.session),
         }
     }
 
@@ -1116,7 +1210,7 @@ impl Seat {
         let mut doc = self.doc.lock().await;
         if doc.load(db, self.user_id).await.is_ok() {
             self.out
-                .say(&json!({"t": "all", "v": doc.version, "session": doc.session}));
+                .say(&json!({"t": "all", "v": doc.version, "session": self.session_of(&doc)}));
         }
     }
 
@@ -1299,6 +1393,42 @@ mod tests {
         }
         assert_eq!(room.people().len(), MAX_PEOPLE);
         assert!(room.enter(arrival("p-more")).is_none());
+    }
+
+    /// Somebody who visits hears nothing of a window that is closed to them.
+    #[tokio::test]
+    async fn a_visitor_hears_nothing_of_closed_windows() {
+        let room = Room::new();
+        let (a, _) = room.enter(arrival("p-a")).unwrap();
+        let mut visits = arrival("p-b");
+        visits.visitor = Some(Scope {
+            visit: "v".into(),
+            name: "Budi".into(),
+            full: false,
+        });
+        let (b, out) = room.enter(visits).unwrap();
+        let window = |key: &str, app: &str| json!({"key": key, "appId": app, "state": "normal"});
+        let session: DesktopSession = serde_json::from_value(json!({
+            "version": 1, "windows": [window("w-cp", "controlpanel"), window("w-fs", "files")],
+        }))
+        .unwrap();
+        room.tell_session(1, &session);
+        assert!(room.is_closed_to(b, "w-cp") && !room.is_closed_to(b, "w-fs"));
+        assert!(!room.is_closed_to(a, "w-cp"));
+        let typed = Splice {
+            at: 0,
+            del: 0,
+            ins: "R".into(),
+        };
+        for key in ["w-cp/input|Name|0", "w-fs/input|Name|0"] {
+            room.edit(a, key, words(None, typed.clone(), Some(""), 0));
+            room.typing(a, Some(key));
+        }
+        room.grab(a, "w-cp".into());
+        let got = heard(&out).await;
+        assert_eq!(kinds(&got), ["all", "text", "in"]);
+        assert_eq!(got[0]["session"]["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(got[1]["k"], "w-fs/input|Name|0");
     }
 
     #[tokio::test]

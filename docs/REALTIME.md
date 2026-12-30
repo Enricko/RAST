@@ -73,6 +73,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `desktop.session` | User | `{session, updatedAt, origin}` after the account's windows changed on one of its pages |
 | `prefs.changed` | User | `{set, remove, origin}`: small choices of the account that one of its pages changed (`GET /api/prefs`) |
 | `desktop.pages` | User | `{open}` when several of the account's desktops are open and some are not connected with each other yet (see *The live desktop*) |
+| `visits.changed` | User | `{}` when somebody who visits the account's desktop comes or goes (`GET /api/visits`) |
 | `file.quota` | owner | `{usedBytes, quotaBytes, trashBytes, userId}` |
 | `file.marks` | owner | `{what:"tags"\|"recents"}`: color tags or recently opened files changed; they also go along with `rename`, `move`, `delete` and `restore` |
 | `file.dragged` | owner | `{id}` when the browser asks for a file or zip dragged out of a page, which named the drag in the address (`&drag=<id>`) |

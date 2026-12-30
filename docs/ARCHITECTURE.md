@@ -516,6 +516,12 @@ page. Each screen keeps what belongs to its own person: the window they work in
 stays in front, windows behind it take no focus, and a phone chooses its own
 window.
 
+Somebody who **visits** (`src/auth/visit.rs`, docs/API.md) is one more page of
+the account, with a session of their own that reaches less. Because the
+account's pages repeat what the others do, `src/together/closed.rs` keeps the
+windows of apps that are closed to a visitor apart: nothing about them is taken
+from the visitor, and nothing is told to them.
+
 ## The desktop loads in parts
 
 The first script is the desktop: windows, taskbar, start menu, the shared

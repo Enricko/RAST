@@ -339,8 +339,16 @@ pub fn allows(scope: &Scope, method: &Method, path: &str) -> bool {
     {
         return true;
     }
-    // RAST's own update, and mail's settings for the whole server.
-    if path.starts_with("/api/system/update") || path.starts_with("/api/mail/admin") {
+    // RAST's own update, mail's settings for the whole server, and what apps
+    // ask of the account's own pages.
+    if path.starts_with("/api/system/update")
+        || path.starts_with("/api/mail/admin")
+        || path.starts_with("/api/desktop/requests")
+    {
+        return false;
+    }
+    // The whole session at once: with it, windows a visitor does not see.
+    if *method == Method::PUT && path == "/api/desktop/session" {
         return false;
     }
     if let Some(app) = access::middleware::app_for_path(path) {
@@ -456,6 +464,7 @@ mod tests {
                 "/api/visit/enter",
                 "/api/remote/live",
                 "/api/pro/licenses",
+                "/api/desktop/requests/1/claim",
             ] {
                 assert!(!allows(&budi, &get, path), "GET {path}");
                 assert!(!allows(&budi, &post, path), "POST {path}");

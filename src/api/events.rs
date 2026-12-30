@@ -314,7 +314,17 @@ async fn deliverable(
     // inventory and the GPUs' identity per connection with the account's
     // *current* role and Applications access (cached, generation-aware), so a revocation applies to the very
     // next sample without reconnecting.
-    let payload = if event.kind == "monitor" {
+    // Somebody who visits the desktop hears of the windows open to them, and
+    // carries out nothing that apps ask of the account's pages.
+    let visitor = auth::visit::of(&user.session_id);
+    if visitor.is_some() && event.kind == "desktop.request" {
+        return None;
+    }
+    let payload = if let (Some(scope), "desktop.session") = (&visitor, event.kind.as_str()) {
+        let mut data = event.data.clone();
+        crate::together::closed::cut(&mut data["session"], scope);
+        data
+    } else if event.kind == "monitor" {
         let containers = user.is_admin()
             || access::app_access(db, user, "applications")
                 .await

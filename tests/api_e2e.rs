@@ -16066,6 +16066,52 @@ async fn a_visitor_works_on_the_desktop_until_the_account_ends_it() {
     let (status, _, _) = open(writes.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a visitor lets nobody in");
 
+    // Windows of closed apps are out of reach: the account's own page would
+    // open and use them with its rights.
+    let window = |key: &str, app: &str| json!({"key": key, "appId": app, "place": {"rect": null, "state": "normal", "minimized": false}});
+    let change = |changes: Value, headers| {
+        server.request(
+            "POST",
+            "/api/desktop/session/changes",
+            Some(json!({"changes": changes})),
+            headers,
+        )
+    };
+    let (status, _, body) = change(
+        json!({"windows": [window("w-cp", "controlpanel")]}),
+        host.headers_with_csrf(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = change(
+        json!({"windows": [window("w-fs", "files"), window("w-x", "terminal"), {"key": "w-cp", "params": {"tab": "users"}}],
+               "closed": ["w-cp"]}),
+        writes.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let keys = |session: &Value| -> Vec<String> {
+        let windows = session["session"]["windows"].as_array().unwrap().iter();
+        windows
+            .map(|window| window["key"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(keys(&body), ["w-fs"], "what a visitor sees");
+    let (_, _, all) = get("/api/desktop/session", host.cookie.clone()).await;
+    assert_eq!(keys(&all), ["w-cp", "w-fs"]);
+    assert!(all["session"]["windows"][0]["params"].is_null());
+    let (_, _, seen) = get("/api/desktop/session", visitor.clone()).await;
+    assert_eq!(keys(&seen), ["w-fs"]);
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            "/api/desktop/session",
+            Some(json!({"version": 1, "windows": []})),
+            writes.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // The account sees who is there; a neighbour can neither keep nor end it.
     let (_, _, list) = get("/api/visits", host.cookie.clone()).await;
     assert_eq!(list["visits"][0]["name"], "Budi");
