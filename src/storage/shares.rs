@@ -235,6 +235,7 @@ pub async fn member_ids(pool: &SqlitePool, share_id: &str) -> AppResult<Vec<i64>
             session_id: String::new(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         };
         let allowed = crate::access::folder_access_by_id(pool, &candidate, share_id)
             .await
@@ -584,6 +585,7 @@ mod tests {
             session_id: "test-session".into(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         }
     }
 

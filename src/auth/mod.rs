@@ -8,6 +8,7 @@ pub mod password;
 pub mod rate_limit;
 pub mod session;
 pub mod totp;
+pub mod visit;
 pub mod window;
 
 use std::net::IpAddr;
@@ -60,10 +61,40 @@ pub struct AuthUser {
     pub session_id: String,
     pub quota_bytes: i64,
     pub must_change_password: bool,
+    /// Somebody who works on this account's desktop from their browser
+    /// ([`visit`]). Read once, with the session of the request.
+    #[serde(skip)]
+    pub visit: Option<std::sync::Arc<visit::Scope>>,
 }
 
 impl AuthUser {
+    /// Administrator rights. Nobody has them who visits: neither on an
+    /// administrator's desktop.
     pub fn is_admin(&self) -> bool {
+        self.role == Role::Admin && self.visit.is_none()
+    }
+
+    /// Who did something, for Activity Logs and jobs: somebody who visits the
+    /// account's desktop is named beside it.
+    pub fn known_as(&self) -> String {
+        match &self.visit {
+            Some(visit) => format!("{} ({} visiting)", self.username, visit.name),
+            None => self.username.clone(),
+        }
+    }
+
+    /// The role as apps with a server of their own hear it: a visitor's.
+    pub fn acts_as(&self) -> &'static str {
+        if self.visit.is_some() {
+            Role::User.as_str()
+        } else {
+            self.role.as_str()
+        }
+    }
+
+    /// The files a visitor reaches are the account's: an administrator's are
+    /// in every shared folder.
+    pub fn has_every_folder(&self) -> bool {
         self.role == Role::Admin
     }
 

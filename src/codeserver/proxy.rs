@@ -537,8 +537,9 @@ pub(super) const SESSION_CHECK: std::time::Duration =
 async fn watch_session(state: &AppState, program: &Program, user: &AuthUser) {
     let mut ticker = tokio::time::interval(SESSION_CHECK);
     ticker.tick().await;
+    let mut events = state.events.subscribe();
     loop {
-        ticker.tick().await;
+        crate::auth::session::check_due(&mut ticker, &mut events, user.id).await;
         let row = sqlx::query_as::<_, (String,)>(
             "SELECT u.role FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?

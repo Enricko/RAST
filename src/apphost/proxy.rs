@@ -233,7 +233,7 @@ pub(super) fn insert_identity(headers: &mut HeaderMap, app: &App, user: &AuthUse
         "id": user.id,
         "username": user.username,
         "displayName": user.display_name,
-        "role": user.role.as_str(),
+        "role": user.acts_as(),
         "admin": user.is_admin(),
     });
     insert(headers, "x-rast-token", &app.token);

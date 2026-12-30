@@ -122,6 +122,7 @@ pub async fn allowed(db: &sqlx::SqlitePool, user_id: i64) -> bool {
         session_id: String::new(),
         quota_bytes: record.quota_bytes,
         must_change_password: record.must_change_password,
+        visit: None,
     };
     crate::access::app_access(db, &user, APP_ID)
         .await
@@ -271,6 +272,7 @@ mod tests {
             session_id: String::new(),
             quota_bytes: quota,
             must_change_password: false,
+            visit: None,
         };
         let (free, limited) = (user(1, "free", 0), user(2, "limited", 1000));
         for account in [&free, &limited] {

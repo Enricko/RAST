@@ -665,6 +665,7 @@ async fn shared_folders_follow_rast_s_access_and_stop_a_workspace_that_lost_one(
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     let boss = account(boss_id, "boss", Role::Admin);
     let alice = account(alice_id, "alice", Role::User);
@@ -836,6 +837,7 @@ fn signed_in(id: i64, name: &str, role: Role) -> AuthUser {
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     }
 }
 

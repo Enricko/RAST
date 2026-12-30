@@ -66,6 +66,7 @@ const KNOWN_EVENTS = [
   "desktop.session",
   "prefs.changed",
   "desktop.pages",
+  "visits.changed",
   "desktop.request",
   "group.changed",
   "access.changed",

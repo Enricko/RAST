@@ -311,6 +311,7 @@ mod tests {
             session_id: String::new(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         };
         let shown = connection(&user);
         assert_eq!(

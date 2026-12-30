@@ -210,6 +210,12 @@ function withoutTexts(changes: SessionChanges): SessionChanges | null {
   return Object.keys(left).length ? left : null;
 }
 
+/** What a page agrees on with the server when it starts: all it shows, but for the windows opened here before that. */
+export function agreedWithout(shown: SavedSession, early: string[], focused: string | null): SavedSession {
+  if (!early.length) return shown;
+  return { ...shown, windows: shown.windows.filter(({ key }) => !early.includes(key)), focused };
+}
+
 const keysOf = (session: SavedSession): string[] => session.windows.map((window) => window.key);
 
 /** Whether the session's windows that `stack` names lie on each other in its order. */

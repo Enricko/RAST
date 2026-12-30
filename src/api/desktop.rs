@@ -40,7 +40,7 @@ use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
     state::AppState,
-    together::changes::SessionChanges,
+    together::{changes::SessionChanges, closed},
 };
 
 /// More windows than the desktop opens at once (it restores at most 8).
@@ -395,7 +395,10 @@ impl DesktopSession {
 /// GET /api/desktop/session — `{session, updatedAt}`; `session` is null
 /// until the account's desktop saved one.
 pub async fn get_session(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
-    let (session, updated_at) = state.together.session(&state.db, user.id).await?;
+    let (mut session, updated_at) = state.together.session(&state.db, user.id).await?;
+    if let Some(visitor) = &user.visit {
+        session = closed::session_for(session.as_ref(), visitor);
+    }
     Ok(Json(json!({"session": session, "updatedAt": updated_at})))
 }
 
@@ -444,13 +447,27 @@ pub async fn change_session(
     headers: HeaderMap,
     Json(body): Json<ChangeBody>,
 ) -> AppResult<Json<Value>> {
+    let visitor = user.visit.clone();
+    // (A visitor's page speaks for itself, never for one of the account's.)
+    let origin = origin(&headers).filter(|page| {
+        visitor.is_none() || state.together.is_page_of(user.id, page, &user.session_id)
+    });
     let changed = state
         .together
-        .change(&state, user.id, origin(&headers).as_deref(), &body.changes)
+        .change(
+            &state,
+            user.id,
+            origin.as_deref(),
+            visitor.as_deref(),
+            &body.changes,
+        )
         .await?;
     let mut answer = json!({"updatedAt": changed.version});
     if body.base != changed.before {
-        answer["session"] = json!(changed.session);
+        answer["session"] = match &visitor {
+            Some(scope) => json!(closed::session_for(Some(&changed.session), scope)),
+            None => json!(changed.session),
+        };
     }
     Ok(Json(answer))
 }

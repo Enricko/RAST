@@ -153,6 +153,7 @@ pub async fn sender_address(state: &AppState) -> Result<(AuthUser, mail::Address
         session_id: String::new(),
         quota_bytes: 0,
         must_change_password: false,
+        visit: None,
     };
     Ok((user, address))
 }

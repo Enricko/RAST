@@ -1552,7 +1552,7 @@ body.app-ready #boot-splash {
   right: 12px;
   left: auto;
   width: min(390px, calc(100vw - 24px));
-  max-height: min(540px, calc(100vh - var(--taskbar-total) - 36px));
+  max-height: min(540px, calc(100 * var(--vh, 1vh) - var(--taskbar-total) - var(--corner-h, 0px) - 36px));
   display: flex; flex-direction: column; padding: 0; overflow: hidden;
 }
 .notif-panel-header {

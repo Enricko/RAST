@@ -1,0 +1,86 @@
+/* Somebody visits this desktop from their browser (shell/visit.ts). */
+.visit-panel {
+  position: absolute;
+  z-index: 690;
+  right: calc(var(--desk-right, 0px) + 12px);
+  bottom: calc(var(--desk-bottom, var(--taskbar-total)) + 12px);
+  width: min(260px, calc(100% - 24px));
+  overflow: hidden;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--surface-solid);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+}
+
+.visit-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.visit-head span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.visit-head[aria-expanded="false"] svg:last-child {
+  transform: rotate(180deg);
+}
+
+.visit-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+.visit-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px 12px;
+}
+
+.visit-body[hidden] {
+  display: none;
+}
+
+.visit-body p {
+  min-width: 0;
+  margin: 0;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.visit-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  padding: 24px;
+  background: var(--surface-solid);
+  color: var(--text);
+  text-align: center;
+}
+
+.visit-cover p {
+  margin: 0;
+  font-size: 15px;
+}

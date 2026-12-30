@@ -23,6 +23,8 @@ export interface SessionSnapshot {
 
 export interface DesktopController {
   snapshot(): SessionSnapshot;
+  /** Save what is not at the server yet. */
+  flush(): Promise<void>;
   dispose(): void;
 }
 

@@ -379,6 +379,15 @@ pub struct MeResponse {
     /// The one app a window session opens (host API 8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_app: Option<String>,
+    /// Somebody who visits this account's desktop (`auth::visit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visit: Option<VisitDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VisitDto {
+    /// The visitor's name.
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -390,6 +399,10 @@ pub struct AppPermissionDto {
     /// False when the app was uninstalled in App Center (then `allowed`
     /// is false for everyone, administrators included).
     pub installed: bool,
+    /// Closed to whoever visits this desktop (`auth::visit`), also when the
+    /// account is an administrator's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -444,6 +457,7 @@ pub async fn me(
                 read_only: grant.read_only,
                 label: app_label(&app_id),
                 installed: grant.fallback != "not-installed",
+                closed: user.visit.is_some() && !grant.allowed,
             },
         );
     }
@@ -451,6 +465,11 @@ pub async fn me(
     let groups = access::group_refs_for_user(&state.db, user.id).await?;
     let policy = totp::enforcement_policy(&state.db).await;
     let must_setup_two_factor = policy.applies_to(record.role) && !record.two_factor_enabled;
+    let mut shown = UserDto::from(record);
+    if user.visit.is_some() {
+        // The page offers a visitor what they have.
+        shown.role = auth::Role::User;
+    }
     Ok(Json(MeResponse {
         csrf_token: csrf::token(&state.secrets, &user.session_id),
         session_expires_at: expires_at,
@@ -471,9 +490,12 @@ pub async fn me(
         } else {
             crate::security::policy::current().idle_logout_minutes
         },
-        user: UserDto::from(record),
+        user: shown,
         window,
         window_app: scope.map(|scope| scope.app),
+        visit: user.visit.as_ref().map(|visit| VisitDto {
+            name: visit.name.clone(),
+        }),
     }))
 }
 
@@ -502,14 +524,25 @@ pub(crate) fn account_noted(state: &AppState, user_id: i64, event: &str, to_user
 }
 
 pub async fn logout(State(state): State<AppState>, user: AuthUser) -> AppResult<Response> {
+    // A visitor who signs out leaves (their own sign-in is back with
+    // `/api/visit/leave`); an account that does ends its visits.
+    let visitor = user.visit.is_some();
+    let why = if visitor {
+        "left"
+    } else {
+        "the account signed out"
+    };
+    super::visits::over(&state, auth::visit::end_with(&user.session_id), why).await;
     session::revoke(&state.db, &user.session_id).await?;
     sessions_changed(&state, user.id);
-    audit::record_with_events(
-        &state.db,
-        &state.events,
-        AuditLog::new("auth.logout").actor(&user).success(),
-    )
-    .await;
+    if !visitor {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.logout").actor(&user).success(),
+        )
+        .await;
+    }
     let mut response = Json(serde_json::json!({"ok": true})).into_response();
     for cookie in auth::clear_cookies(state.config.secure_cookies) {
         if let Ok(value) = HeaderValue::from_str(&cookie) {

@@ -448,6 +448,7 @@ mod tests {
                 session_id: "test".into(),
                 quota_bytes: 1_000_000,
                 must_change_password: false,
+                visit: None,
             });
         }
         let path = "/test.pzw";

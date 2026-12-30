@@ -71,6 +71,56 @@ and `/api/appfiles`; every other route answers `403 this window's session
 reaches only its own app`. It lasts 12 hours from its start and is never
 extended.
 
+### Visits
+
+An account can let somebody work on its own desktop from their browser, for as
+long as its page says so (`src/auth/visit.rs`). RAST Remote uses this when
+somebody gets control.
+
+| Method | Path | Body / Notes |
+| --- | --- | --- |
+| GET | `/api/visits` | `{visits:[{id, name, device, full, since, entered}]}`; somebody who visits gets `{you:{name, host}}` |
+| POST | `/api/visits` | `{name, device?, full?}` → `{id, ticket}`; at most 6 visits at a time (409) |
+| POST | `/api/visits/{id}/keep` | the visit goes on; without it for 90 seconds it ends |
+| DELETE | `/api/visits/{id}` | ends it at once |
+| POST | `/api/visit/enter` | `{ticket}`, no session needed: signs this browser in to the desktop → `{host}`. A ticket works once, within a minute (403); 409 on the account's own browser |
+| POST | `/api/visit/leave` | ends the visit of this browser → `{home}`: whether its own sign-in is back |
+
+The browser gets a session of the visit. Its own sign-in waits in the cookie
+`rast_session_home`, which only the two routes above see. The session ends with
+the visit: ended by the account, 90 seconds after the account's page said last
+that it goes on, together with the sign-in that made it, after 12 hours, or
+when RAST restarts.
+
+A visitor reaches the account's files, with File Station, Notepad, WordCraft
+and PdfCraft, and the Resource Monitor. A `full` visit also opens the
+account's other apps; on an administrator's desktop these are Mail, VS Code,
+RAST Code, RAST Circuit Studio and RAST Browser. VS Code and RAST Code have a
+terminal: it runs in the account's own container, with its files and network,
+and programs started there go on after the visit. So make a visit `full` only
+for somebody trusted with that.
+
+What a visitor copies, moves, packs or deletes in File Station stops with the
+visit. They see their own jobs only.
+
+Nobody is an administrator during a visit, also on an administrator's desktop.
+Closed to every visitor: the account's sign-in, users, groups, shares, share
+links, settings, security, network, updates, App Center, Docker, backups,
+Server folders, tickets for domains, notifications, RAST Remote, RAST Pro and
+RAST Deploy. What a visitor sends about a window of a closed app, or one that
+shows the server's own files, is left out, and they hear nothing of it: the
+account's pages would repeat it with the account's rights. Of events they get
+those of the desktop, of files and of open apps (`visit::hears`).
+`GET /api/auth/me` has `visit: {name}`, and `closed: true` for each closed app.
+Activity Logs name both: `ani (Budi visiting)`.
+
+A page that takes somebody to a desktop posts the ticket and opens `/`. Two
+notes in the tab's `sessionStorage` belong to it, and one in `localStorage`
+(`rast.visit.at`, written empty before the ticket is posted: with it, RAST's
+page finds the way home however early the visit ends): `rast.visit.back` (written
+before: the page under `/guest/` to come back to, instead of `/`) and
+`rast.visit.end` (there afterwards: `left` or `ended`).
+
 While `mustChangePassword` is set (administrator reset or temporary password),
 every protected endpoint except `/api/auth/me`, `/api/auth/password`,
 `/api/auth/logout` and `/api/events` answers `403 password change required

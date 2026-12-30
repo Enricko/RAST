@@ -6,6 +6,7 @@ import { ApiError, type ApiClient } from "../src/core/api";
 import { merged, type SessionChanges } from "../src/shell/together/changes";
 import {
   NO_SESSION,
+  agreedWithout,
   createSessionSaver,
   newWindowKey,
   placementOf,
@@ -120,6 +121,23 @@ test("saves each change once and never repeats an unchanged session", async () =
     windows: [{ key: "w-1", appId: "monitor", place: { rect: { x: 10, y: 10, w: 800, h: 500 }, state: "normal", minimized: false } }],
     focused: "w-1",
   });
+  saver.stop();
+});
+
+test("a window opened before the saved ones arrived is saved, and theirs are not sent again", async () => {
+  fakePage();
+  const fake = fakeApi();
+  // "w-0" and "w-1" are the account's; somebody opened "w-2" while they were on their way.
+  const current = session(["files", "monitor", "notepad"]);
+  const saver = createSessionSaver(fake.api, () => current);
+  const theirs = session(["files", "monitor"]);
+  saver.started({ session: theirs, version: 7, agreed: agreedWithout(current, ["w-2"], theirs.focused) });
+  await saver.flush();
+  assert.equal(fake.sent.length, 1);
+  const [sent] = fake.sent;
+  assert.deepEqual(sent?.changes?.windows?.map(({ key, appId }) => [key, appId]), [["w-2", "notepad"]]);
+  assert.equal(sent?.changes?.focused, "w-2");
+  assert.equal(agreedWithout(current, [], null), current);
   saver.stop();
 });
 

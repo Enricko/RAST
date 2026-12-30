@@ -69,6 +69,7 @@ import { bridgeFileDrops } from "./file-bridge";
 import { watchDragsOut } from "../apps/files/drag-out";
 import { createWidgetLayer, type WidgetLayer } from "./widgets";
 import {
+  agreedWithout,
   MAX_SESSION_WINDOWS,
   createSessionSaver,
   loadSession,
@@ -992,17 +993,25 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       meetPages(pagesOpen);
       return;
     }
+    // (On a slow line somebody opened windows already: they are not saved yet.)
+    const early = captureSession().windows.map(({ key }) => key);
     const twice = loaded?.session ? restoreSession(loaded.session) : [];
     sessionReady = true;
     sessionSaver.started({
       session: loaded?.session ?? null,
       version: loaded ? loaded.updatedAt : null,
       // Windows saved twice (an app that has only one) are closed.
-      ...(twice.length
-        ? { agreed: merged(captureSession(), { windows: twice.map(({ key, appId }) => ({ key, appId })) }) }
+      ...(twice.length || early.length
+        ? {
+            agreed: agreedWithout(
+              merged(captureSession(), { windows: twice.map(({ key, appId }) => ({ key, appId })) }),
+              early,
+              loaded?.session?.focused ?? null,
+            ),
+          }
         : {}),
     });
-    if (!loaded || twice.length) sessionSaver.schedule();
+    if (!loaded || twice.length || early.length) sessionSaver.schedule();
     meetPages(pagesOpen);
   }
 
@@ -3032,5 +3041,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     desktop.remove();
   }
 
-  return { snapshot, dispose };
+  /** What is not at the server yet goes there; waits a little, never for long. */
+  async function flush(): Promise<void> {
+    if (!sessionReady) return;
+    const saved = sessionSaver.flush().catch(() => undefined);
+    await Promise.race([saved, new Promise((done) => setTimeout(done, 3000))]);
+  }
+
+  return { snapshot, flush, dispose };
 }

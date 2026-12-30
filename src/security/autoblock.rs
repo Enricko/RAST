@@ -517,6 +517,7 @@ mod tests {
             session_id: "s".into(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         };
         let me: IpAddr = "198.51.100.9".parse().unwrap();
         let bad: IpAddr = "203.0.113.77".parse().unwrap();

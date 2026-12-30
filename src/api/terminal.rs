@@ -374,6 +374,7 @@ async fn bridge(
     });
     let mut session_check = tokio::time::interval(SESSION_CHECK);
     session_check.tick().await;
+    let mut events = state.events.subscribe();
 
     loop {
         tokio::select! {
@@ -412,7 +413,7 @@ async fn bridge(
                     break;
                 }
             },
-            _ = session_check.tick() => {
+            () = crate::auth::session::check_due(&mut session_check, &mut events, user.id) => {
                 if !still_admin(state, user).await {
                     refuse(&mut socket, "Your session ended, so the terminal was closed.").await;
                     break;

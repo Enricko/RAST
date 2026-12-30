@@ -37,7 +37,7 @@ impl AuditLog {
 
     pub fn actor(mut self, user: &AuthUser) -> Self {
         self.user_id = Some(user.id);
-        self.username = user.username.clone();
+        self.username = user.known_as();
         self
     }
 
@@ -196,6 +196,7 @@ mod tests {
             session_id: "s".into(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         };
         record(
             &pool,

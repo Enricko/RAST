@@ -464,6 +464,7 @@ pub async fn acting_user(state: &AppState, id: i64) -> AppResult<AuthUser> {
         session_id: String::new(),
         quota_bytes: row.get("quota_bytes"),
         must_change_password: false,
+        visit: None,
     })
 }
 
@@ -477,6 +478,7 @@ fn host_user(id: i64, row: &sqlx::sqlite::SqliteRow) -> AuthUser {
         session_id: String::new(),
         quota_bytes: row.get("quota_bytes"),
         must_change_password: false,
+        visit: None,
     }
 }
 

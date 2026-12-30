@@ -50,6 +50,7 @@ pub mod terminal;
 pub mod together;
 pub mod update;
 pub mod users;
+pub mod visits;
 pub mod webstorage;
 
 /// Build the complete application router (API + embedded frontend).
@@ -78,6 +79,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(desktop::routes())
         .merge(desktop_requests::routes())
         .merge(together::routes())
+        .merge(visits::routes())
         .merge(apps::routes())
         .merge(docker::routes())
         .merge(terminal::routes())
@@ -232,6 +234,7 @@ fn public_routes() -> Router<AppState> {
             get(crate::apphost::guests::files),
         )
         .route("/guest/{app_id}/live", get(crate::apphost::guests::live))
+        .merge(visits::public_routes())
         .merge(studio::public_routes())
         .merge(links::public_routes())
         .merge(mail::public_routes())

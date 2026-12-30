@@ -473,6 +473,7 @@ pub async fn group_deletion_impact(pool: &SqlitePool, group_id: i64) -> AppResul
                     session_id: String::new(),
                     quota_bytes: row.get("quota_bytes"),
                     must_change_password: row.get("must_change_password"),
+                    visit: None,
                 },
                 row.get::<bool, _>("active"),
             )

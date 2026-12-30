@@ -92,6 +92,8 @@ pub struct SessionRecord {
     pub user_agent: String,
     /// For an app window's session (host API 8): what it is bound to.
     pub window: Option<super::window::WindowScope>,
+    /// For a visitor's session: what it reaches.
+    pub visit: Option<std::sync::Arc<super::visit::Scope>>,
 }
 
 /// Create a window session of `user_id` for `app`'s window, opened by
@@ -130,6 +132,51 @@ pub async fn create_window(
     })
 }
 
+/// Create a visitor's session of `user_id` (see [`super::visit`]): its page
+/// keeps it, using it extends nothing.
+pub async fn create_visit(
+    pool: &SqlitePool,
+    user_id: i64,
+    ip: &str,
+    user_agent: &str,
+) -> AppResult<NewSession> {
+    let made = create(pool, user_id, 1, ip, user_agent).await?;
+    let expires_at = db::now_ms() + super::visit::KEPT.as_millis() as i64;
+    sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ?")
+        .bind(expires_at)
+        .bind(&made.session_id)
+        .execute(pool)
+        .await?;
+    Ok(NewSession { expires_at, ..made })
+}
+
+/// Revoke every visitor's session: visits end with the RAST they are in. (An
+/// older one, started in its place, would take them for ordinary sign-ins.)
+pub async fn end_visits(pool: &SqlitePool) -> AppResult<u64> {
+    let ended = sqlx::query(
+        "UPDATE sessions SET revoked_at = ?
+         WHERE revoked_at IS NULL AND substr(user_agent, 1, ?) = ?",
+    )
+    .bind(db::now_ms())
+    .bind(super::visit::AGENT.len() as i64)
+    .bind(super::visit::AGENT)
+    .execute(pool)
+    .await?;
+    Ok(ended.rows_affected())
+}
+
+/// A visitor's own sign-in is not used while they visit: it lasts at least
+/// `until`, within its longest age.
+pub async fn outlast(pool: &SqlitePool, record: &SessionRecord, until: i64) -> AppResult<()> {
+    let until = until.min(record.created_at + ABSOLUTE_MAX_AGE_MS);
+    sqlx::query("UPDATE sessions SET expires_at = MAX(expires_at, ?) WHERE id = ?")
+        .bind(until)
+        .bind(&record.session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Validate a token and return its session, or `None` when expired/revoked.
 pub async fn validate(
     pool: &SqlitePool,
@@ -166,6 +213,7 @@ pub async fn validate(
             }
             _ => None,
         },
+        visit: None,
     };
 
     // An app window's session (host API 8) ends WINDOW_SESSION_HOURS after
@@ -189,6 +237,15 @@ pub async fn validate(
         return Ok(Some(record));
     }
 
+    // A visitor's session lives as long as its visit, however it is used.
+    if super::visit::is_agent(&record.user_agent) {
+        let Some((scope, by)) = super::visit::of(&record.session_id) else {
+            return Ok(None);
+        };
+        record.visit = Some(scope);
+        return Ok(goes_on(pool, &by).await?.then_some(record));
+    }
+
     // Sliding expiry: extend on activity, capped by the absolute lifetime.
     if now - record.last_seen_at > TOUCH_INTERVAL_MS {
         let max_expiry =
@@ -204,6 +261,42 @@ pub async fn validate(
         record.expires_at = new_expiry;
     }
     Ok(Some(record))
+}
+
+/// Whether a session still signs in, asked by its id.
+pub async fn goes_on(pool: &SqlitePool, session_id: &str) -> AppResult<bool> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?",
+    )
+    .bind(session_id)
+    .bind(db::now_ms())
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Waits until an open connection should look at its sign-in again: with
+/// `every`, and at once when a session of the account ended or began.
+pub async fn check_due(
+    every: &mut tokio::time::Interval,
+    events: &mut tokio::sync::broadcast::Receiver<crate::events::Event>,
+    user_id: i64,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        tokio::select! {
+            _ = every.tick() => return,
+            event = events.recv() => match event {
+                Ok(event) if event.kind == "session.changed" && event.scope.allows(user_id, false) => return,
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => return,
+                Err(RecvError::Closed) => {
+                    every.tick().await;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Revoke one session by id.
@@ -414,6 +507,23 @@ mod tests {
 
         revoke(&pool, &s.session_id).await.unwrap();
         assert!(validate(&pool, &s.token, 24).await.unwrap().is_none());
+    }
+
+    /// Open connections hear at once that a sign-in of their account ended.
+    #[tokio::test]
+    async fn a_check_is_due_when_the_accounts_sessions_change() {
+        let bus = crate::events::EventBus::new();
+        let mut events = bus.subscribe();
+        let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+        hourly.tick().await;
+        let soon = Duration::from_millis(200);
+        bus.publish_user_and_admin("session.changed", 8, serde_json::json!({}));
+        bus.publish_user("prefs.changed", 7, serde_json::json!({}));
+        let others = tokio::time::timeout(soon, check_due(&mut hourly, &mut events, 7)).await;
+        assert!(others.is_err(), "another account's");
+        bus.publish_user_and_admin("session.changed", 7, serde_json::json!({}));
+        let own = tokio::time::timeout(soon, check_due(&mut hourly, &mut events, 7)).await;
+        assert!(own.is_ok());
     }
 
     #[tokio::test]

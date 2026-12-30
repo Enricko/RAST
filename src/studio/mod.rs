@@ -730,6 +730,7 @@ pub(crate) async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<Aut
         quota_bytes: row.get("quota_bytes"),
         must_change_password: row.get::<i64, _>("must_change_password") != 0,
         session_id: String::new(),
+        visit: None,
     })
 }
 

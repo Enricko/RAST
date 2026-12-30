@@ -33,6 +33,7 @@ pub struct JobContext {
     cancel: Arc<AtomicBool>,
     last_write: Arc<AtomicU64>,
     user_id: Option<i64>,
+    username: String,
 }
 
 impl JobContext {
@@ -77,6 +78,7 @@ impl JobContext {
             "total": total,
             "message": message,
             "userId": self.user_id,
+            "username": self.username,
         });
         publish_job(
             &self.events,
@@ -139,7 +141,7 @@ impl JobSpec {
 
     pub fn actor(mut self, user: &crate::auth::AuthUser) -> Self {
         self.user_id = Some(user.id);
-        self.username = user.username.clone();
+        self.username = user.known_as();
         self
     }
 
@@ -215,7 +217,8 @@ impl JobManager {
         if let Ok(mut flags) = self.cancel_flags.lock() {
             flags.insert(id.clone(), cancel.clone());
         }
-        let queued = json!({"id": id, "kind": spec.kind, "userId": spec.user_id});
+        let queued =
+            json!({"id": id, "kind": spec.kind, "userId": spec.user_id, "username": spec.username});
         publish_job(&self.events, "job.queued", &spec.kind, spec.user_id, queued);
         match self
             .tx
@@ -251,6 +254,22 @@ impl JobManager {
             }
         }
         false
+    }
+
+    /// Cancel what this actor still has waiting or running.
+    pub async fn cancel_of(&self, user_id: i64, username: &str) -> Result<(), AppError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE user_id = ? AND username = ?
+             AND status IN ('pending', 'running')",
+        )
+        .bind(user_id)
+        .bind(username)
+        .fetch_all(&self.db)
+        .await?;
+        for id in ids {
+            self.cancel(&id);
+        }
+        Ok(())
     }
 
     /// Mark jobs left running by a previous process as failed.
@@ -308,7 +327,8 @@ async fn run_job(
         .execute(&db)
         .await;
     let owner = spec.user_id;
-    let start_event = json!({"id": id, "kind": spec.kind, "userId": owner});
+    let username = spec.username.clone();
+    let start_event = json!({"id": id, "kind": spec.kind, "userId": owner, "username": username});
     publish_job(&events, "job.start", &spec.kind, owner, start_event);
 
     let ctx = JobContext {
@@ -319,6 +339,7 @@ async fn run_job(
         cancel,
         last_write: Arc::new(AtomicU64::new(0)),
         user_id: owner,
+        username: username.clone(),
     };
     let job_kind = spec.kind.clone();
     let spec_message = spec.message.clone();
@@ -335,7 +356,7 @@ async fn run_job(
             .bind(&id)
             .execute(&db)
             .await;
-            let done_event = json!({"id": id, "kind": job_kind, "result": value, "userId": owner});
+            let done_event = json!({"id": id, "kind": job_kind, "result": value, "userId": owner, "username": username});
             publish_job(&events, "job.done", &job_kind, owner, done_event);
             let detail = value
                 .get("fileName")
@@ -353,7 +374,8 @@ async fn run_job(
             .bind(&id)
             .execute(&db)
             .await;
-            let cancelled_event = json!({"id": id, "kind": job_kind, "userId": owner});
+            let cancelled_event =
+                json!({"id": id, "kind": job_kind, "userId": owner, "username": username});
             publish_job(&events, "job.cancelled", &job_kind, owner, cancelled_event);
         }
         Err(err) => {
@@ -366,8 +388,7 @@ async fn run_job(
             .bind(&id)
             .execute(&db)
             .await;
-            let failed_event =
-                json!({"id": id, "kind": job_kind, "error": message, "userId": owner});
+            let failed_event = json!({"id": id, "kind": job_kind, "error": message, "userId": owner, "username": username});
             publish_job(&events, "job.failed", &job_kind, owner, failed_event);
             let job = (id.as_str(), job_kind.as_str());
             crate::notifications::notify_job_outcome(&db, &events, job, owner, false, &message)

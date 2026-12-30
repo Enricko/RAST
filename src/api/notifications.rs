@@ -40,6 +40,10 @@ async fn list_notifications(
     user: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<Value>> {
+    // They are for the account itself, not for somebody who visits it.
+    if user.visit.is_some() {
+        return Ok(Json(json!({ "items": [], "unreadCount": 0 })));
+    }
     let limit = query.limit.unwrap_or(50);
     let unread_only = query.unread_only.unwrap_or(false);
     let (items, unread_count) = notifications::list(&state.db, user.id, limit, unread_only).await?;

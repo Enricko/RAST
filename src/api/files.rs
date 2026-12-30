@@ -2097,6 +2097,7 @@ mod tests {
             session_id: "test".to_string(),
             quota_bytes: 0,
             must_change_password: false,
+            visit: None,
         }
     }
 

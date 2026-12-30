@@ -96,6 +96,8 @@ export function isAppAllowed(appId: string, permissions: Permissions | null, isA
   const granted = permissions?.apps?.[appId];
   // Uninstalled in App Center: closed for everyone, administrators included.
   if (granted?.installed === false) return false;
+  // Closed to whoever visits this desktop, an administrator's too.
+  if (granted?.closed) return false;
   if (isAdmin || appId === "controlpanel") return true;
   if (granted && typeof granted.allowed === "boolean") return granted.allowed;
   return !app.adminOnly;
