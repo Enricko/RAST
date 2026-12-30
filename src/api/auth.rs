@@ -1272,6 +1272,7 @@ async fn allow_window(
     if body.password.is_empty() {
         return Err(AppError::Forbidden("enter your current password"));
     }
+    let hash = users::password_hash(&state.db, user.id).await?;
     if !current_password(&state, &user, &body.password).await? {
         audit::record_with_events(
             &state.db,
@@ -1307,15 +1308,22 @@ async fn allow_window(
             return Err(AppError::Forbidden("invalid 6-digit code or recovery code"));
         }
     }
+    // (Only while the password is the one that was given: a new one takes back
+    // what was allowed with it.)
     sqlx::query(
-        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at)
+         SELECT id, ?, ?, ? FROM users WHERE id = ? AND password_hash = ?",
     )
-    .bind(user.id)
     .bind(&caller.app_id)
     .bind(&body.app)
     .bind(db::now_ms())
+    .bind(user.id)
+    .bind(&hash)
     .execute(&state.db)
     .await?;
+    if !auth::window::consented(&state.db, user.id, &caller.app_id, &body.app).await? {
+        return Err(AppError::Forbidden("your password changed meanwhile"));
+    }
     // Other open Profile pages of the account show it (session.changed).
     sessions_changed(&state, user.id);
     audit::record_with_events(

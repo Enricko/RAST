@@ -16003,7 +16003,7 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
     rast::access::set_package_apps(vec![rast::access::PackageApp {
         id: "remote".into(),
         name: "RAST Remote".into(),
-        description: String::new(),
+        description: "Somebody on your desktop".into(),
         window_only: false,
     }]);
     let remote = app("rast-remote");
