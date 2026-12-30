@@ -10,8 +10,8 @@
 //! - one WebSocket, `/guest/<app id>/live`, which RAST passes on to
 //!   `app.guests.webSocket` with `X-Rast-Guest: 1` and the visitor's address
 //!   (`super::ws`), on limits of its own, apart from the accounts'. Until the
-//!   app says its first word the visitor is a stranger: they have seconds, and
-//!   places apart from those of the guests the app knows.
+//!   app says that it knows them the visitor is a stranger: they have seconds,
+//!   and places apart from those of the guests the app knows.
 //!
 //! Who may do what is the app's to decide: an invitation is a secret that
 //! the app made, which the page takes from its address's `#…` (that part
@@ -255,8 +255,10 @@ async fn the_app(state: &AppState, user: &AuthUser, app_id: &str) -> AppResult<A
 }
 
 async fn view(state: &AppState, app: &App) -> Value {
+    let since = allowed_since(state, app).await;
     json!({
-        "allowed": allowed_since(state, app).await.is_some(),
+        "allowed": since.is_some(),
+        "since": since,
         "path": format!("/guest/{}", app.app_id),
         "origin": state.config.public_url.as_deref().map(|url| url.trim_end_matches('/')),
     })

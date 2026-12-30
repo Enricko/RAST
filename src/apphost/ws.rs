@@ -123,8 +123,8 @@ const DEAD_AFTER: Duration = Duration::from_secs(90);
 const RECHECK_EVERY: Duration = Duration::from_secs(60);
 /// People without an account (`super::guests`) have places and bytes of their
 /// own, so that they never take an account's. A connection is a stranger's
-/// until the app says its first word on it, which it does to somebody it
-/// knows: within [`STRANGER`], or it ends. Strangers have [`STRANGERS`]
+/// until the app says that it knows them ([`GUEST_KNOWN`]): within
+/// [`STRANGER`], or it ends. Strangers have [`STRANGERS`]
 /// places and never one of the [`GUESTS_INSIDE`] of those the app took in.
 /// One address has [`GUESTS_PER_ADDRESS`] of both. Then the bytes in flight
 /// for one socket, one address, and all of them; their pages send at most
@@ -734,6 +734,8 @@ async fn prepare(page: &mut WebSocket, ctx: &Ctx) -> Result<WebSocketStream<Unix
     Ok(app_socket)
 }
 
+/// The app knows the guest on this connection: their secret was right.
+const GUEST_KNOWN: &str = r#"{"type":"rast.guest"}"#;
 /// The first message of a page without an account.
 const GUEST_START: &str = r#"{"type":"rast.start"}"#;
 
@@ -1036,8 +1038,9 @@ struct Lane {
     budgets: Budgets,
     /// How often a reader that waits shows it is alive.
     refresh: Duration,
-    /// Told of the first message.
-    first: Option<Arc<Notify>>,
+    /// Told when the app knows a guest. ([`GUEST_KNOWN`] is for RAST and goes
+    /// no further.)
+    known: Option<Arc<Notify>>,
 }
 
 /// Reads one side until it ends. Messages go to the other side's queue once
@@ -1069,8 +1072,11 @@ async fn read_side<S, M, E>(
                 if !forwarding {
                     continue;
                 }
-                if let Some(first) = to.first.take() {
-                    first.notify_one();
+                if to.known.is_some() && matches!(&out, Out::Text(text) if text == GUEST_KNOWN) {
+                    if let Some(known) = to.known.take() {
+                        known.notify_one();
+                    }
+                    continue;
                 }
                 let forwarded = alive_while(
                     async {
@@ -1187,7 +1193,6 @@ async fn relay(
     let seen_page = Arc::new(AtomicU64::new(0));
     let seen_app = Arc::new(AtomicU64::new(0));
 
-    // What the app says first tells that it knows a guest.
     let known = Arc::new(Notify::new());
 
     let mut tasks = JoinSet::new();
@@ -1216,7 +1221,7 @@ async fn relay(
             queue: to_app_queue.clone(),
             budgets: page_budgets,
             refresh: WAIT_REFRESH,
-            first: None,
+            known: None,
         },
         notes_tx.clone(),
         seen_page.clone(),
@@ -1230,7 +1235,7 @@ async fn relay(
             queue: to_page_queue.clone(),
             budgets: app_budgets,
             refresh: WAIT_REFRESH,
-            first: stranger_until.map(|_| known.clone()),
+            known: stranger_until.map(|_| known.clone()),
         },
         notes_tx,
         seen_app.clone(),
@@ -1601,7 +1606,10 @@ mod tests {
     /// One the app knows: it answered.
     async fn known_guest(rig: &Rig) -> Client {
         let mut socket = guest(rig).await;
-        socket.send(Msg::Text("hello".into())).await.unwrap();
+        // (The app in these tests says what it hears.)
+        for said in [GUEST_KNOWN, "hello"] {
+            socket.send(Msg::Text(said.into())).await.unwrap();
+        }
         assert_eq!(next_text(&mut socket).await, "hello");
         socket
     }
@@ -1729,9 +1737,11 @@ mod tests {
                 shared.inside.available_permits(),
             )
         };
-        // The app says nothing to a stranger: their time runs out.
+        // Whatever the app says to a stranger, their time runs out.
         STRANGER_MS_FOR_TESTS.store(400, Ordering::SeqCst);
         let mut silent = guest(&rig).await;
+        silent.send(Msg::Text("wrong".into())).await.unwrap();
+        assert_eq!(next_text(&mut silent).await, "wrong");
         assert_eq!(places(), (STRANGERS - 1, GUESTS_INSIDE));
         let from = Instant::now();
         assert_eq!(close_code(&mut silent).await, 4408);
@@ -1762,7 +1772,7 @@ mod tests {
             .try_acquire_many_owned(GUESTS_INSIDE as u32 - 1)
             .unwrap();
         let mut late = guest(&rig).await;
-        late.send(Msg::Text("hello".into())).await.unwrap();
+        late.send(Msg::Text(GUEST_KNOWN.into())).await.unwrap();
         assert_eq!(close_code(&mut late).await, 1013);
         drop(taken);
         drop(known);
@@ -2408,7 +2418,7 @@ mod tests {
                 queue: to,
                 budgets,
                 refresh: WAIT_REFRESH,
-                first: None,
+                known: None,
             },
             notes,
             Arc::new(AtomicU64::new(0)),
@@ -2587,7 +2597,7 @@ mod tests {
                 queue: to,
                 budgets: budgets(&socket, &app),
                 refresh: Duration::from_millis(10),
-                first: None,
+                known: None,
             },
             notes,
             seen.clone(),

@@ -311,9 +311,10 @@ looks at no cookie, and has no API for it but one WebSocket,
   `X-Rast-Guest: 1`, `X-Rast-Client-Ip` and `X-Rast-Guests-Since`, and without
   `X-Rast-User`. An account's request to the same path has `X-Rast-User` and
   never `X-Rast-Guest`: the server checks for it.
-- **The server's first message says that it knows the guest.** Until then the
-  visitor is a stranger with 8 seconds in all, so the server says nothing to
-  somebody whose secret is wrong but that, and closes. 48 strangers and 16 known
+- **The server says whom it knows** with the message `{"type":"rast.guest"}`, once
+  the secret was right; RAST keeps it for itself. Until then the visitor is a
+  stranger with 8 seconds in all, whom the server may tell why it refuses them
+  before it closes. 48 strangers and 16 known
   guests fit in the server, apart from the accounts' connections and from each
   other; 8 connections for one address (one /64 of IPv6), and 60 pages and
   connections in 5 minutes, then 429. When 16 are inside, the next one is closed
@@ -331,7 +332,7 @@ server or a log. The page tells the server in its first message.
 
 | Route | |
 | --- | --- |
-| `GET /api/appguests/{appId}` | People who may open the app: `{allowed, path, origin}`; `origin` is `public_url`, or `null` |
+| `GET /api/appguests/{appId}` | People who may open the app: `{allowed, since, path, origin}`; `since` as in the header, `origin` is `public_url`, or `null` |
 | `PUT /api/appguests/{appId}` | Administrators: `{allowed: true}`. Audited as `app.guests`, and told to everyone as the live event `app.guests` `{app}` |
 
 ## The server program
