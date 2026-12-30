@@ -134,6 +134,14 @@ an `app` section; the `runtime` section is optional:
   promise). While a request waits, the bridge fires `popstate` on the page
   every quarter second: an app that reads its requests only while it draws
   (eframe draws on `popstate`, PdfCraft 0.23 waits for a frame) answers.
+- A helper from RAST's own page (`hostApi` 20): the window around the page
+  may send `{rastWeb: 1, kind: "run", code}` with a `MessagePort`; the
+  bridge loads `code` as a module inside the page's sandbox and calls its
+  default export with that port. An app that shows a desktop to somebody
+  else needs it for pages RAST's page may not look into. Only the page's
+  own window is heard, which can do as much in RAST already; the helper has
+  the page's rights and no others. What comes back over the port is the
+  page's word: check it like anything from a web page.
 - Files for every web page (RAST 0.12.0 and later): the bridge
   answers the page's file pickers and downloads with the person's RAST
   files. A click on, or `click()`/`showPicker()` of, an
