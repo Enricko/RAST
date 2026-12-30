@@ -26,7 +26,7 @@
 import { byPerson } from "../core/dom";
 import type { LookSource, TextSource } from "../core/app";
 import { changesSent, onChangeSent } from "../core/requests";
-import { SETTING, findSetting, isFormSetting, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
+import { SETTING, findSetting, isFormSetting, isPassing, readSetting, settingAt, settingName, writeSetting } from "./window-settings";
 
 export interface ScrollPosition {
   path: string;
@@ -251,6 +251,8 @@ export class ViewTracker {
   private readonly edited = new Set<TextField>();
   /** What was set here or by another page: boxes, lists, parts that fold. */
   private readonly settings = new Map<string, Element>();
+  /** What the others know each of them is set to. */
+  private readonly said = new Map<string, string>();
   /** When a person last set something, or pressed a button, here. */
   private setAt = 0;
   /** What a control was set to before the key that is held down. */
@@ -360,6 +362,15 @@ export class ViewTracker {
       this.turns(event.target);
       if (!(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) this.sets(event.target);
     });
+    // A panel closes by a click beside it, too, or by Escape.
+    const besides = (event: Event): void => {
+      if (byPerson(event)) window.setTimeout(() => this.drifted(), SET_MS);
+    };
+    const around = root.ownerDocument;
+    for (const type of ["click", "keyup"]) around?.addEventListener(type, besides, true);
+    this.cleanup.push(() => {
+      for (const type of ["click", "keyup"]) around?.removeEventListener(type, besides, true);
+    });
     const arrows = (event: Event): boolean => byPerson(event) && /^(Arrow|Home$|End$)/.test((event as KeyboardEvent).key);
     listen("keydown", (event) => {
       const el = arrows(event) ? settingAt(event.target, root) : null;
@@ -460,7 +471,15 @@ export class ViewTracker {
     }
   }
 
-  /** Somebody set something here, by what they clicked or chose. */
+  /** Something that was set is no longer as the others know it. */
+  private drifted(): void {
+    if (this.disposed) return;
+    for (const [name, el] of this.settings) {
+      const was = this.said.get(name);
+      if (was !== undefined && el.isConnected && !this.pendingFields.has(name) && readSetting(el) !== was) return this.onChange("look");
+    }
+  }
+
   /** A person set something here just now. */
   setNow(): void {
     this.setAt = Date.now();
@@ -482,6 +501,7 @@ export class ViewTracker {
     if (forgot) this.onChange("look");
   }
 
+  /** Somebody set something here, by what they clicked or chose. */
   private sets(target: EventTarget | null, held: { el: Element; value: string | null } | null = null): void {
     const el = settingAt(target, this.root);
     const name = el && settingName(el, this.root);
@@ -653,14 +673,16 @@ export class ViewTracker {
     }
     for (const [name, was] of [...this.settings]) {
       // Its app may have drawn it anew: it is the one of that name now.
-      const here = was.isConnected && this.root.contains(was) && settingName(was, this.root) === name;
-      const el = here ? was : findSetting(this.root, name);
+      // One that calls itself something else since ("Show the code here") is still the same.
+      const there = was.isConnected && this.root.contains(was);
+      const el = there && settingName(was, this.root) === name ? was : (findSetting(this.root, name) ?? (there ? was : null));
       const value = el && readSetting(el);
       if (!el || value === null || value === undefined) {
         this.settings.delete(name);
         continue;
       }
       this.settings.set(name, el);
+      this.said.set(name, value);
       if (name.length <= MAX_NAME) fields.set(name, value);
     }
     for (const waiting of [this.pendingFields, this.elsewhereFields]) {
@@ -695,7 +717,7 @@ export class ViewTracker {
         if (el.scrollTop || el.scrollLeft) el.scrollTo({ top: 0, left: 0 });
       }
     }
-    this.pendingFields = new Map(view.fields.filter(({ field }) => !isLook(field)).map((field) => [field.field, field.value]));
+    this.pendingFields = new Map(view.fields.filter(({ field }) => !isLook(field) && (live || !isPassing(field))).map((field) => [field.field, field.value]));
     this.show(live);
     for (const { field, value: chosen } of view.fields) if (isLook(field)) this.takeLook(field, chosen);
   }

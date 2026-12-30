@@ -38,7 +38,9 @@ this file by `scripts/changelog-section.sh`.
 - **Dialogs of every app open on all your screens.** Apps from App Center need
   nothing for it: the click that opened a dialog on one device opens it on the
   others, as long as it sent nothing to the server, and closing it closes it
-  everywhere. A tab that a button brings to the front follows as well.
+  everywhere. File dialogs show the same folder, view and choice, too. Tabs a
+  button brings to the front follow as well, and so do buttons that stay
+  pressed and panels a button opens.
 - **Devices have their names.** The others see "Infinix X6833B", "Mac (M2)" or
   "Windows 11" instead of "Android phone" or "Mac". Browsers keep the name you
   gave your computer to themselves: type it once in the panel behind the circles

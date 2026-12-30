@@ -102,6 +102,7 @@ export class WindowDialogs {
         entry.key = key;
         if (!this.disposed) this.onChange();
       },
+      look: (lookName, source) => entry?.view.look(lookName, source) ?? (() => undefined),
       opened: (el, close) => {
         if (this.disposed || entry) return;
         const view = new ViewTracker(el, this.onChange);

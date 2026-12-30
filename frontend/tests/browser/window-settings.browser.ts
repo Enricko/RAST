@@ -16,6 +16,8 @@ const FORM = `
   <div role="tablist" class="tabs"><button role="tab" aria-selected="true">One</button><button role="tab" aria-selected="false">Two</button></div>
   <button class="fold" aria-expanded="false" title="Folder a"></button>
   <button class="menu" aria-expanded="false" aria-haspopup="menu">Menu</button>
+  <button class="press" aria-pressed="false">Hide the code</button>
+  <button class="pop" aria-haspopup="dialog">Add part</button>
   <div data-looks="own"><input type="checkbox" class="own" aria-label="Own"></div>`;
 
 /** An app that draws what was chosen. */
@@ -30,6 +32,25 @@ function app(): { root: HTMLElement; heard: string[] } {
   for (const tab of tabs) tab.addEventListener("click", () => tabs.forEach((one) => one.setAttribute("aria-selected", String(one === tab))));
   const fold = root.querySelector(".fold")!;
   fold.addEventListener("click", () => fold.setAttribute("aria-expanded", String(fold.getAttribute("aria-expanded") !== "true")));
+  const press = root.querySelector(".press")!;
+  press.addEventListener("click", () => {
+    const pressed = press.getAttribute("aria-pressed") !== "true";
+    press.setAttribute("aria-pressed", String(pressed));
+    press.textContent = pressed ? "Show the code here" : "Hide the code";
+  });
+  const pop = root.querySelector(".pop")!;
+  pop.addEventListener("click", () => {
+    const open = pop.getAttribute("aria-expanded") !== "true";
+    pop.setAttribute("aria-expanded", String(open));
+    root.querySelector(".panel")?.remove();
+    if (!open) return;
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    panel.innerHTML = '<input name="part">';
+    root.append(panel);
+    panel.querySelector("input")!.focus();
+  });
+  document.addEventListener("keyup", (event) => (event as KeyboardEvent).key === "Escape" && pop.getAttribute("aria-expanded") === "true" && event.target === root && (pop as HTMLElement).click());
   return { root, heard };
 }
 
@@ -95,6 +116,38 @@ async function run(): Promise<void> {
   view.setNow();
   await fetch("data:text/plain,", { method: "POST" }).catch(() => undefined);
   check("a change that is sent counts", changesSent() === before + 1);
+  // A button that stays pressed, and a panel one opens: on the other page too, which keeps its keyboard.
+  const pages = [app(), app()] as const;
+  const views = pages.map((one, index) => new ViewTracker(one.root, () => window.setTimeout(() => views[1 - index]!.apply(views[index]!.capture(), true)))) as [ViewTracker, ViewTracker];
+  const press = (which: { root: HTMLElement }, selector: string): void => void carryOut(at(which, selector), new MouseEvent("click", { bubbles: true, cancelable: true }));
+  const writes = document.createElement("textarea");
+  document.body.append(writes);
+  press(pages[0], ".press");
+  await wait(250);
+  check("a button that stays pressed, whatever it is called then", at(pages[1], ".press").getAttribute("aria-pressed") === "true");
+  press(pages[1], ".press");
+  await wait(250);
+  const back = pages.map((one) => at(one, ".press").getAttribute("aria-pressed")).join();
+  press(pages[0], ".press");
+  await wait(250);
+  check("back from the other page, and again", back === "false,false" && at(pages[1], ".press").getAttribute("aria-pressed") === "true", back);
+  writes.focus();
+  press(pages[0], ".pop");
+  writes.focus();
+  await wait(300);
+  check("a panel opens on the other page, the keyboard stays", pages[1].root.querySelector(".panel") !== null && document.activeElement === writes);
+  void carryOut(pages[0].root, new KeyboardEvent("keyup", { key: "Escape", bubbles: true }));
+  await wait(300);
+  check("closed by Escape, it closes there", pages[0].root.querySelector(".panel") === null && pages[1].root.querySelector(".panel") === null);
+  press(pages[0], ".pop");
+  await wait(200);
+  const again = app();
+  const later = new ViewTracker(again.root, () => undefined);
+  later.apply(views[0].capture(), false);
+  await wait(100);
+  check("opened again later, the window has no panel over it", again.root.querySelector(".panel") === null && at(again, ".press").getAttribute("aria-pressed") === "true");
+  for (const one of [...views, later]) one.dispose();
+
   // A button of the app's that brings another tab to the front.
   const go = document.createElement("button");
   go.textContent = "Unlock";

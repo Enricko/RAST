@@ -216,7 +216,14 @@ For an app this comes by itself, as long as it keeps to the rules above:
   A choice for the whole account, such as the size of the letters, goes in
   `accountPrefs` (`core/prefs.ts`, event `prefs.changed`) instead of
   `localStorage`.
-* **Dialogs** follow with `sharedDialog()` (`core/shared-dialog.ts`), or
+  A button that stays pressed (`aria-pressed`) and one that opens a panel over
+  the window (`aria-haspopup="dialog"`, and `aria-expanded` while it is open)
+  count as well.
+* **Dialogs** follow by themselves: the click that opened one is done again on
+  the other pages, where it can change nothing (`shell/window-clicks.ts`), and
+  they close together. That covers a dialog opened within 3 s of a click that
+  sent no changing request. For any other, or to have it back after a reload in
+  a list that changed, name it: `sharedDialog()` (`core/shared-dialog.ts`), or
   `ctx.dialog` and `ctx.onDialog`.
 * **A text the app keeps itself**, such as a document, is shared with
   `ctx.shareText(name, field, source)`. `saving()` goes before a save, and what

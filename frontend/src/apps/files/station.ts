@@ -827,7 +827,7 @@ export class FileStation {
       this.tab = this.tabs[several.open] as FileTab<KeptPlace>;
     }
     if (reveal) this.savePlace();
-    if (!this.pick) this.shareLooks();
+    if (!this.pick || this.ctx.look) this.shareLooks();
     this.setWindowTitle();
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
@@ -905,12 +905,12 @@ export class FileStation {
     if (!place.startsWith("/")) {
       // Loading: the page is drawn once, when its parts are there.
       const opened = this.quietly(() => this.openPlace(place));
-      if (!this.pick) this.sharePlaceLooks();
+      if (!this.pick || this.ctx.look) this.sharePlaceLooks();
       await Promise.all([this.loadRoots(), this.loadUsage(), this.loadShared(), opened]);
       return;
     }
     this.path = place;
-    if (!this.pick) this.sharePlaceLooks();
+    if (!this.pick || this.ctx.look) this.sharePlaceLooks();
     await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage(), this.loadShared()]);
     this.revealInTree(this.path);
   }

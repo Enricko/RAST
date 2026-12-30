@@ -2,11 +2,11 @@
 // where the person opens folders as usual and chooses a folder, files, or
 // where a file is saved. Every app's Open, Save as and Browse uses it.
 
-import type { AppContext } from "../../core/app";
+import type { AppContext, LookSource } from "../../core/app";
 import { h } from "../../core/dom";
 import { dialogWindow } from "../../core/dialog-window";
 import type { FileEntry } from "../../core/types";
-import { confirmDialog, errorMessage, type DialogSession } from "../../core/ui";
+import { confirmDialog, errorMessage, takeSession, type DialogSession } from "../../core/ui";
 import type { AppLifecycle } from "../../components/lifecycle";
 import type { PickMode } from "./pick-mode";
 import { FileStation } from "./station";
@@ -92,8 +92,11 @@ export function acceptLabel(accept: string): string {
 }
 
 /** A context for File Station inside the dialog: it keeps nothing with the app's window. */
-function stationContext(host: FileDialogHost, root: HTMLElement, path: string, isClosed: () => boolean, onDispose: (callback: () => void) => () => void): AppContext {
+function stationContext(host: FileDialogHost, root: HTMLElement, path: string, shared: DialogSession | null, isClosed: () => boolean, onDispose: (callback: () => void) => () => void): AppContext {
   const session: DialogSession = { host: root, opened: () => {}, closed: () => {}, update: () => {} };
+  // The folder it shows and how it shows it are the same on the account's other pages.
+  let place: unknown = { path };
+  let moved: () => void = () => {};
   return {
     ...host,
     window: { ...host.window, isClosed },
@@ -105,8 +108,21 @@ function stationContext(host: FileDialogHost, root: HTMLElement, path: string, i
     onResize: () => () => {},
     onDispose,
     onReopen: () => {},
-    saveState: () => {},
-    onPlace: () => {},
+    saveState: (next: unknown) => {
+      place = next;
+      moved();
+    },
+    onPlace: (go: (next: unknown) => void) => {
+      const chose = shared?.look?.("place", {
+        read: () => place,
+        show: (next) => {
+          place = next;
+          go(next);
+        },
+      });
+      if (chose) moved = chose;
+    },
+    look: shared?.look ? (name: string, source: LookSource) => shared.look?.(name, source) ?? (() => {}) : undefined,
     dialog: () => session,
     onDialog: () => () => {},
     onRequest: () => {},
@@ -135,6 +151,7 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
     /** The name box was typed in: it says what is chosen, not the list. */
     let typed = false;
 
+    const shared = takeSession(host.root);
     const root = h("div", { class: "app" });
     const nameInput = h("input", { class: "input fx-pick-name", type: "text", spellcheck: false, autocomplete: "off", ariaLabel: options.kind === "folder" ? "Folder" : "File name" });
     const error = h("div", { class: "form-error fx-pick-error", role: "alert" });
@@ -165,6 +182,7 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
       raise: () => host.window?.focus(),
       onClose: () => {
         closed = true;
+        shared?.closed();
         options.signal?.removeEventListener("abort", dialog.close);
         if (result && result.files.length === 0) lastPlaces.set(app, result.folder);
         for (const dispose of disposers) dispose();
@@ -173,6 +191,7 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
     });
     options.signal?.addEventListener("abort", dialog.close);
     dialog.el.classList.add("file-dialog");
+    shared?.opened(dialog.el, dialog.close);
     dialog.body.append(root, foot, ...(computerInput ? [computerInput] : []));
 
     const fail = (message: string): void => {
@@ -218,6 +237,7 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
         host,
         root,
         start,
+        shared,
         () => closed,
         (callback) => {
           disposers.add(callback);
