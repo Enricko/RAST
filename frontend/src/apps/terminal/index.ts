@@ -6,6 +6,7 @@
 // page reloads; opening Terminal again shows them.
 
 import "../../styles/terminal.css";
+import { accountPrefs } from "../../core/prefs";
 import type { AppContext, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
@@ -34,6 +35,7 @@ import {
   loadPrefs,
   MAX_FONT_SIZE,
   MIN_FONT_SIZE,
+  PREFS_KEY,
   resolveTerminalTheme,
   savePrefs,
   sizeLabel,
@@ -73,14 +75,6 @@ const PHASE_LABELS: Record<ShellPhase, string> = {
   failed: "Not connected",
 };
 
-function storage(): Storage | null {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
 interface Tab {
   view: ShellView | null;
   button: HTMLButtonElement;
@@ -89,7 +83,7 @@ interface Tab {
   known: string | undefined;
 }
 
-/** Names given to shells on this device; the window's state carries them to others. */
+/** Names given to shells. */
 const NAMES_KEY = "rast.terminal.names";
 /** Somebody who typed here a moment ago keeps the shell they type in. */
 const IN_USE_MS = 8_000;
@@ -134,7 +128,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   let usedAt = 0;
   const calledAt = new Map<string, number>();
 
-  let prefs = loadPrefs(storage());
+  let prefs = loadPrefs(accountPrefs);
   const desktopTheme = (): "dark" | "light" => (ctx.store.get().theme === "light" ? "light" : "dark");
   let theme = resolveTerminalTheme(prefs.theme, desktopTheme());
   let closeSettings: (() => void) | null = null;
@@ -273,7 +267,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
 
   function readNames(): Record<string, string> {
     try {
-      return parseNames(JSON.parse(storage()?.getItem(NAMES_KEY) ?? "null"));
+      return parseNames(JSON.parse(accountPrefs.getItem(NAMES_KEY) ?? "null"));
     } catch {
       return {};
     }
@@ -282,7 +276,7 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
   function storeNames(next: Record<string, string>): void {
     names = next;
     try {
-      storage()?.setItem(NAMES_KEY, JSON.stringify(names));
+      accountPrefs.setItem(NAMES_KEY, JSON.stringify(names));
     } catch {
       /* the names stay in this window */
     }
@@ -393,9 +387,17 @@ export function mountTerminalApp(ctx: AppContext): AppInstance {
 
   function setPrefs(next: TerminalPrefs): void {
     prefs = { ...next, fontSize: clampFontSize(next.fontSize) };
-    savePrefs(storage(), prefs);
+    savePrefs(accountPrefs, prefs);
     applyPrefs();
   }
+
+  // Changed on another device.
+  ctx.onDispose(
+    accountPrefs.on(PREFS_KEY, () => {
+      prefs = loadPrefs(accountPrefs);
+      applyPrefs();
+    }),
+  );
 
   function applyPrefs(): void {
     theme = resolveTerminalTheme(prefs.theme, desktopTheme());

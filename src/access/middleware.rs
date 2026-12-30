@@ -151,6 +151,7 @@ mod tests {
         ("/api/notifications", "the account's own"),
         ("/api/overload", "administrators only"),
         ("/api/packages", "asks about App Center itself"),
+        ("/api/prefs", "the account's own choices"),
         ("/api/public", "public: the link's secret"),
         ("/api/security", "administrators only"),
         ("/api/setup", "public until there is an administrator"),

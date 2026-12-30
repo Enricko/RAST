@@ -5,6 +5,7 @@
 // administrators before one expires; Action → Check now checks at once.
 // Live through `security.changed` (part "certificates").
 
+import { sharedDialog } from "../../core/shared-dialog";
 import { apiErrorMessage } from "../../core/api";
 import { badge, banner, kvList, type Tone } from "../../core/components";
 import { h } from "../../core/dom";
@@ -123,9 +124,9 @@ export async function renderCertificatePanel(p: PanelContext): Promise<() => voi
   actionButton.append(iconSvg("chevronDown", 12));
   host.append(
     toolbar(
-      toolButton("Add", () => addDialog(), { primary: true }),
+      toolButton("Add", () => openAdd(), { primary: true }),
       actionButton,
-      toolButton("Settings", () => settingsDialog()),
+      toolButton("Settings", () => openSettings()),
     ),
     listHost,
   );
@@ -193,6 +194,9 @@ export async function renderCertificatePanel(p: PanelContext): Promise<() => voi
     });
     if (ok) await call(() => ctx.api.post<CertView>("/api/security/certificates/remove", bodyOf(item)), item.custom ? "Removed." : "Hidden.");
   }
+
+  const openAdd = sharedDialog(ctx, "certificate-add", addDialog);
+  const openSettings = sharedDialog(ctx, "certificate-settings", settingsDialog);
 
   function addDialog(): void {
     const address = h("input", { class: "input", type: "text", placeholder: "shop.example.com", spellcheck: false, autocomplete: "off" }) as HTMLInputElement;

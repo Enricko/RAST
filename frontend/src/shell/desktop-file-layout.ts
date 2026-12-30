@@ -1,6 +1,6 @@
 // Where the files of the Desktop folder sit on the desktop grid: pure
-// functions (tested in tests/desktop-files.test.ts), and the positions this
-// device remembers for each account.
+// functions (tested in tests/desktop-files.test.ts), and the positions kept
+// with the account.
 //
 // File icons share the grid with the app shortcuts and widgets: those cells
 // are `blocked`, and a file whose saved cell is blocked, taken or off the

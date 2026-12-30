@@ -400,7 +400,7 @@ pub async fn get_session(State(state): State<AppState>, user: AuthUser) -> AppRe
 }
 
 /// The page that saves (`X-RAST-Desktop`), when it says a valid id.
-fn origin(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn origin(headers: &HeaderMap) -> Option<String> {
     headers
         .get(ORIGIN_HEADER)
         .and_then(|v| v.to_str().ok())

@@ -5,6 +5,8 @@
 // guarded delete. Works against docs/GROUPS.md; if the groups API is not
 // available yet the view shows an explicit "not available" state.
 
+import type { ModalSession } from "../../core/ui";
+import { sharedDialog } from "../../core/shared-dialog";
 import { apiErrorMessage, ApiError } from "../../core/api";
 import { pager, switchControl } from "../../core/components";
 import { debounce, h } from "../../core/dom";
@@ -205,7 +207,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
           rect.bottom + 4,
           [
             { label: "Edit group", icon: "edit", onClick: () => void openGroupEditor(group.id) },
-            { label: "Delete group", icon: "trash", danger: true, onClick: () => void deleteGroup(group) },
+            { label: "Delete group", icon: "trash", danger: true, onClick: () => openDelete(group) },
           ],
           { ariaLabel: `${group.name} actions` },
         );
@@ -290,6 +292,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     group: GroupSummary,
     counts: { members: number; folderRules: number; appRules: number },
     impact: ImpactSummary | null,
+    session?: ModalSession,
   ): Promise<boolean> {
     return new Promise((resolve) => {
       let settled = false;
@@ -371,6 +374,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       );
 
       closeFn = modal({
+        ...(session ? { session } : {}),
         within: ctx.root,
         title: "Delete group",
         body,
@@ -400,7 +404,11 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     });
   }
 
-  async function deleteGroup(group: GroupSummary): Promise<void> {
+  const openDelete = sharedDialog(ctx, "group-delete", deleteGroup, (group) => ({ groupId: group.id }), ({ groupId }) =>
+    ctx.api.get<GroupDetail>(`/api/groups/${Number(groupId)}`).then(normalizeDetail, () => undefined),
+  );
+
+  async function deleteGroup(group: GroupSummary, session?: ModalSession): Promise<void> {
     let detail: GroupDetail | null = null;
     try {
       detail = normalizeDetail(await ctx.api.get<GroupDetail>(`/api/groups/${group.id}`));
@@ -419,7 +427,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       folderRules: impact?.folderRules ?? detail?.folderRuleCount ?? group.folderRuleCount ?? 0,
       appRules: impact?.appRules ?? detail?.appRuleCount ?? group.appRuleCount ?? 0,
     };
-    const ok = await confirmGroupDeletion(group, counts, impact);
+    const ok = await confirmGroupDeletion(group, counts, impact, session);
     if (!ok) return;
     try {
       const response = await ctx.api.del<{

@@ -1,4 +1,5 @@
 import type { NotificationItem, NotificationService } from "../core/notifications";
+import { accountPrefs } from "../core/prefs";
 // Start menu, user menu, connection-status panel and clock popover.
 
 import { findPages } from "../apps/controlpanel/pages";
@@ -55,7 +56,7 @@ const MAX_RECENT = 5;
 
 export function readRecentApps(): string[] {
   try {
-    const raw = window.localStorage.getItem(RECENT_KEY);
+    const raw = accountPrefs.getItem(RECENT_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -66,12 +67,8 @@ export function readRecentApps(): string[] {
 }
 
 export function pushRecentApp(appId: string): void {
-  try {
-    const recent = [appId, ...readRecentApps().filter((id) => id !== appId)].slice(0, MAX_RECENT);
-    window.localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
-  } catch {
-    /* ignore */
-  }
+  const recent = [appId, ...readRecentApps().filter((id) => id !== appId)].slice(0, MAX_RECENT);
+  accountPrefs.setItem(RECENT_KEY, JSON.stringify(recent));
 }
 
 export function menuItem(

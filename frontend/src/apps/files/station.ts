@@ -11,6 +11,7 @@
 //
 // All user data is rendered with textContent through h() — never innerHTML.
 
+import { accountPrefs } from "../../core/prefs";
 import type { AppContext, AppDefinition } from "../../core/app";
 import { ApiError, apiErrorMessage, responseError } from "../../core/api";
 import { clear, h } from "../../core/dom";
@@ -42,7 +43,7 @@ import {
 } from "../../components/states";
 import { activeFileDrag, FILES_DRAG_TYPE, hasDragType, movedAway, noteMoved, setActiveFileDrag, startFileDrag } from "./drag";
 import { prepareDrag } from "./drag-out";
-import { openPreview, previewStage } from "./preview";
+import { openPreview, previewStage, type OpenPreview, type QuickLook } from "./preview";
 import { revealPlace, type RevealPlace } from "./reveal";
 import { askAi, canAskAi } from "../../core/ask-ai";
 import { pickDestination } from "./picker";
@@ -84,6 +85,7 @@ import {
   normalizeTypedPath,
   onClipboardChange,
   parseView,
+  pinsKey,
   placeName,
   readPins,
   readPref,
@@ -135,6 +137,34 @@ const PICK_VIEW_KEY = "rast.files.pickView";
 const PANE_KEY = "rast.files.pane";
 const CHECKS_KEY = "rast.files.checkboxes";
 const SORT_KEY = "rast.files.sort";
+/** Folders open in the tree, or items of the bin, told to other pages at most. */
+const MOST_OPEN = 200;
+/** Items a dialog kept with the window is about, at most. */
+const MOST_TOLD = 30;
+/** A selection is told by its paths up to this many characters; a longer one by where it is in the list. */
+const SPOKEN_PATHS = 10_000;
+
+/** A selection as the account's pages tell each other. */
+interface SharedSelection {
+  /** The place it is in. */
+  at: string;
+  paths?: string[];
+  /** From and to, in the list. */
+  runs?: Array<[number, number]>;
+  focus?: string;
+}
+
+function sharedSelection(value: unknown): SharedSelection | null {
+  const { at, paths, runs, focus } = (value ?? {}) as Record<string, unknown>;
+  if (typeof at !== "string") return null;
+  const between = (run: unknown): run is [number, number] => Array.isArray(run) && run.length === 2 && run.every((n) => Number.isInteger(n) && n >= 0);
+  return {
+    at,
+    ...(Array.isArray(paths) ? { paths: paths.filter((path): path is string => typeof path === "string") } : {}),
+    ...(Array.isArray(runs) ? { runs: runs.filter(between) } : {}),
+    ...(typeof focus === "string" ? { focus } : {}),
+  };
+}
 const PER_PAGE_DEFAULT = 100;
 const PER_PAGE_CHOICES = [50, 100, 200, 500];
 /** How often an open Server folder looks again (it changes outside RAST too). */
@@ -345,6 +375,16 @@ export class FileStation {
   private quietUntil = 0;
   /** Pending reconcile scheduled for the end of the quiet window. */
   private quietTimer: number | undefined;
+  /** Says that the person changed how the window shows files: the account's other pages show the same (`shareLooks`). */
+  private readonly told: Partial<Record<"view" | "sort" | "pane" | "checks" | "tree" | "page" | "filter" | "selection" | "large" | "bin", () => void>> = {};
+  /** The preview that is open. */
+  private large: { path: string; quick: boolean; dialog: OpenPreview } | null = null;
+  /** It shows something: what is chosen now is drawn right away. */
+  private started = false;
+  /** What another page has selected, until this one shows the same items. */
+  private wanted: SharedSelection | null = null;
+  /** Somebody chose whether there are boxes to tick; else it depends on the device. */
+  private checksChosen = false;
   /** Identity of the view the panel currently shows (scroll is kept within it). */
   private renderedViewKey = "";
   /** Open edit context: background changes touching it are deferred. */
@@ -404,6 +444,7 @@ export class FileStation {
         });
     this.paneOpen = !pick && readPref(PANE_KEY) !== "0";
     const checks = readPref(CHECKS_KEY);
+    this.checksChosen = checks !== null;
     this.showChecks = checks === null ? prefersCoarsePointer() : checks === "1";
     if (pick && !pick.multiple) this.showChecks = false;
     this.readSortPreference();
@@ -486,10 +527,8 @@ export class FileStation {
           this.perPage = perPage;
           void this.loadTrash();
         } else {
-          this.page = page;
-          this.perPage = perPage;
-          this.selection.clear();
-          void this.loadListing();
+          this.showPage(page, perPage);
+          this.told.page?.();
         }
       },
       perPageOptions: PER_PAGE_CHOICES,
@@ -787,6 +826,7 @@ export class FileStation {
       this.tab = this.tabs[several.open] as FileTab<KeptPlace>;
     }
     if (reveal) this.savePlace();
+    if (!this.pick) this.shareLooks();
     this.setWindowTitle();
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
@@ -839,6 +879,11 @@ export class FileStation {
       if (ids && ids.every((id) => this.trashItems.some((item) => item.id === id))) void this.purgeIds(ids);
     });
     this.ctx.onDialog("empty-bin", () => void this.emptyBin());
+    this.ctx.onDialog("properties", async (params) => {
+      const paths = stringList(params, "paths") ?? [];
+      const entries = await Promise.all(paths.map((path) => this.entryByPath(path) ?? this.ctx.api.get<FileEntry>("/api/files/stat", { path }).catch(() => null)));
+      if (!this.disposed) this.openPropertiesOf(entries.filter((entry): entry is FileEntry => entry !== null));
+    });
     this.ctx.onDialog("share-links", () => openShareLinksList(this.ctx));
     this.ctx.onDialog("share-link", (params) => {
       const path = folderParam(params, "path");
@@ -852,6 +897,7 @@ export class FileStation {
     });
     this.renderUsage();
     if (!this.pick) void this.loadMarks();
+    this.started = true;
     const place = this.history.location;
     if (!place.startsWith("/")) {
       // Loading: the page is drawn once, when its parts are there.
@@ -861,6 +907,140 @@ export class FileStation {
     this.path = place;
     await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage(), this.loadShared()]);
     this.revealInTree(this.path);
+  }
+
+  // ------------------------------------------------- the same on every page
+
+  /**
+   * How the window shows files is the same on every page of the account: the
+   * view and its order, the panes, the folders open in the tree, the filter,
+   * the page and what is selected.
+   */
+  private shareLooks(): void {
+    const look = (name: keyof typeof this.told, read: () => unknown, show: (value: unknown) => void): void => {
+      this.told[name] = this.ctx.look?.(name, { read, show });
+    };
+    look("view", () => this.view, (value) => {
+      const view = parseView(typeof value === "string" ? value : null);
+      if (!this.started) this.view = view;
+      else if (view !== this.view) this.setView(view);
+    });
+    look("sort", () => `${this.sortKey}:${this.order}`, (value) => {
+      const [key, order] = String(value).split(":");
+      if (key !== "name" && key !== "size" && key !== "modified" && key !== "type") return;
+      const now = order === "desc" ? "desc" : "asc";
+      if (key === this.sortKey && now === this.order) return;
+      if (this.started) return this.changeSort(key, now);
+      this.sortKey = key;
+      this.order = now;
+    });
+    look("pane", () => this.paneOpen, (value) => {
+      if (typeof value !== "boolean" || value === this.paneOpen) return;
+      if (this.started) this.togglePane();
+      else this.paneOpen = value;
+    });
+    look("checks", () => (this.checksChosen ? this.showChecks : undefined), (value) => {
+      if (typeof value !== "boolean" || (value === this.showChecks && this.checksChosen)) return;
+      this.checksChosen = true;
+      if (this.started) this.setShowChecks(value);
+      else this.showChecks = value;
+    });
+    look("tree", () => [...this.treeOpen].slice(0, MOST_OPEN), (value) => this.showTree(value));
+    look("page", () => ({ at: this.history.location, page: this.page, per: this.perPage }), (value) => {
+      const { at, page, per } = (value ?? {}) as { at?: unknown; page?: unknown; per?: unknown };
+      if (typeof page !== "number" || typeof per !== "number") return;
+      if (at !== this.history.location || (page === this.page && per === this.perPage)) return;
+      if (this.started) return this.showPage(page, per);
+      this.page = page;
+      this.perPage = per;
+    });
+    // (Words typed in the search box are shared by the desktop.)
+    look("filter", () => (this.folderFilter ? { at: this.path, name: this.query } : null), (value) => {
+      const { at, name } = (value ?? {}) as { at?: unknown; name?: unknown };
+      if (typeof name !== "string" || at !== this.path || (this.folderFilter && this.query === name)) return;
+      this.query = name;
+      this.folderFilter = true;
+      this.searchInput.value = name;
+      this.page = 1;
+      if (this.started) void this.loadListing();
+    });
+    look("selection", () => this.wanted ?? this.selectionWords(), (value) => {
+      this.wanted = sharedSelection(value);
+      this.showWanted();
+    });
+    look("large", () => (this.large ? { path: this.large.path, quick: this.large.quick } : null), (value) => void this.showLarge(value));
+    look("bin", () => [...this.trashSelection].slice(0, MOST_OPEN), (value) => {
+      if (!Array.isArray(value)) return;
+      this.trashSelection = new Set(value.filter((id): id is string => typeof id === "string"));
+      if (this.section === "trash") this.updateSelectionUi();
+    });
+    // Pinned or unpinned on another page.
+    this.lc.add(
+      accountPrefs.on(pinsKey(this.userId()), () => {
+        this.pins = readPins(this.userId());
+        this.renderNav();
+        this.renderPanel();
+        this.updateSelectionUi();
+      }),
+    );
+  }
+
+  private showTree(value: unknown): void {
+    if (!Array.isArray(value)) return;
+    this.treeOpen = new Set(value.filter(isSafePath));
+    for (const path of this.treeOpen) if (!Array.isArray(this.treeKids.get(path))) void this.loadTreeKids(path);
+    this.renderNav();
+  }
+
+  private showPage(page: number, per: number): void {
+    this.page = page;
+    this.perPage = per;
+    this.selection.clear();
+    void this.loadListing();
+  }
+
+  /** The selection as another page takes it: paths, or for a long one its places in the list. */
+  private selectionWords(): SharedSelection {
+    const at = this.history.location;
+    const focus = this.focusPath ?? undefined;
+    const paths = [...this.selection];
+    if (paths.join("").length <= SPOKEN_PATHS) return { at, paths, ...(focus ? { focus } : {}) };
+    const runs: Array<[number, number]> = [];
+    this.items.forEach((entry, index) => {
+      if (!this.selection.has(entry.path)) return;
+      const last = runs[runs.length - 1];
+      if (last && last[1] === index - 1) last[1] = index;
+      else runs.push([index, index]);
+    });
+    return { at, runs: runs.slice(0, 1000), ...(focus ? { focus } : {}) };
+  }
+
+  /** Select what another page has selected, once this one shows the same place. */
+  private showWanted(): void {
+    const { wanted } = this;
+    if (!wanted || this.section !== "files" || this.loading || wanted.at !== this.history.location) return;
+    const known = new Set(this.items.map((entry) => entry.path));
+    // (One that was just made shows here with the next look at the folder.)
+    this.wanted = wanted.paths?.some((path) => !known.has(path)) ? wanted : null;
+    const paths = wanted.paths ?? (wanted.runs ?? []).flatMap(([from, to]) => this.items.slice(from, to + 1).map((entry) => entry.path));
+    this.selection = new Set(paths.filter((path) => known.has(path)));
+    this.focusPath = wanted.focus !== undefined && known.has(wanted.focus) ? wanted.focus : null;
+    this.anchorPath = this.focusPath;
+    this.updateSelectionUi();
+  }
+
+  /** Somewhere else now: there, nothing is chosen yet. */
+  private toldPlace(): void {
+    if (this.wanted && this.wanted.at !== this.history.location) this.wanted = null;
+    for (const name of ["page", "filter", "selection", "bin"] as const) this.told[name]?.();
+  }
+
+  /** The person selected something else here. */
+  private selected(): void {
+    this.wanted = null;
+    this.updateSelectionUi();
+    if (this.section === "trash") this.told.bin?.();
+    else this.told.selection?.();
   }
 
   /** The place that launch parameters or a saved window name, if they do. */
@@ -1166,7 +1346,7 @@ export class FileStation {
         else this.selection.add(entry.path);
         this.anchorPath = entry.path;
         this.focusPath = entry.path;
-        this.updateSelectionUi();
+        this.selected();
         return;
       }
       this.selectEntry(entry, event);
@@ -1563,11 +1743,11 @@ export class FileStation {
         event.preventDefault();
         for (const item of this.trashItems) this.trashSelection.add(item.id);
         this.renderPanel();
-        this.updateSelectionUi();
+        this.selected();
       } else if (key === "Escape" && this.trashSelection.size > 0) {
         this.trashSelection.clear();
         this.renderPanel();
-        this.updateSelectionUi();
+        this.selected();
       }
       return;
     }
@@ -1609,7 +1789,7 @@ export class FileStation {
           if (this.selection.has(entry.path)) this.selection.delete(entry.path);
           else this.selection.add(entry.path);
           this.anchorPath = entry.path;
-          this.updateSelectionUi();
+          this.selected();
         }
         return;
       }
@@ -1672,7 +1852,7 @@ export class FileStation {
     } else if (!ctrl) {
       this.selectSingle(entry);
     }
-    this.updateSelectionUi();
+    this.selected();
     const el = this.itemEls.get(entry.path);
     el?.scrollIntoView({ block: "nearest", inline: "nearest" });
     el?.focus({ preventScroll: true });
@@ -1720,7 +1900,7 @@ export class FileStation {
     if (!entry) return;
     this.focusPath = entry.path;
     this.selectSingle(entry);
-    this.updateSelectionUi();
+    this.selected();
     const el = this.itemEls.get(entry.path);
     el?.scrollIntoView({ block: "nearest" });
     el?.focus({ preventScroll: true });
@@ -1885,6 +2065,7 @@ export class FileStation {
         this.renderCrumbs();
         this.renderStatusLine();
         this.updateSelectionUi();
+        this.showWanted();
         if (previousScroll !== null && !unchanged) this.panel.scrollTop = previousScroll;
       }
     }
@@ -1984,7 +2165,7 @@ export class FileStation {
     }
     this.selectSingle(entry);
     this.focusPath = entry.path;
-    this.updateSelectionUi();
+    this.selected();
     this.itemEls.get(entry.path)?.scrollIntoView({ block: "nearest" });
     if (pending.rename) this.startRename(entry);
   }
@@ -2293,6 +2474,7 @@ export class FileStation {
       if (!Array.isArray(this.treeKids.get(path))) void this.loadTreeKids(path);
     }
     this.renderNav();
+    this.told.tree?.();
   }
 
   /** Open the tree down to `path`'s parent so the current folder shows. */
@@ -3276,7 +3458,7 @@ export class FileStation {
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) this.trashSelection.add(item.id);
         else this.trashSelection.delete(item.id);
-        this.updateTrashSelectionUi();
+        this.selected();
       });
       const restore = h("button", { class: "btn btn-subtle btn-sm", type: "button" }, "Restore");
       restore.addEventListener("click", () => void this.restoreIds([item.id]));
@@ -3636,6 +3818,7 @@ export class FileStation {
   private togglePane(): void {
     this.paneOpen = !this.paneOpen;
     writePref(PANE_KEY, this.paneOpen ? "1" : "0");
+    this.told.pane?.();
     this.detailKey = "";
     clear(this.detailPane);
     this.applyLayoutState();
@@ -3656,7 +3839,7 @@ export class FileStation {
       this.selectSingle(entry);
     }
     this.focusPath = entry.path;
-    this.updateSelectionUi();
+    this.selected();
   }
 
   private selectSingle(entry: FileEntry): void {
@@ -3684,20 +3867,20 @@ export class FileStation {
   private selectAll(): void {
     if (this.pick && !this.pick.multiple) return;
     for (const entry of this.items) this.selection.add(entry.path);
-    this.updateSelectionUi();
+    this.selected();
   }
 
   private invertSelection(): void {
     const next = new Set<string>();
     for (const entry of this.items) if (!this.selection.has(entry.path)) next.add(entry.path);
     this.selection = next;
-    this.updateSelectionUi();
+    this.selected();
   }
 
   private clearSelection(): void {
     this.selection.clear();
     this.anchorPath = null;
-    this.updateSelectionUi();
+    this.selected();
   }
 
   private canDownload(): boolean {
@@ -3761,7 +3944,7 @@ export class FileStation {
         }
       }
       this.selection = next;
-      this.updateSelectionUi();
+      this.selected();
     };
     const move = (ev: PointerEvent) => {
       lastX = ev.clientX;
@@ -3804,7 +3987,7 @@ export class FileStation {
     if (this.section === "files" && !this.tag && !this.query && folder === this.path && this.entryByPath(entry.path)) {
       this.selectSingle(entry);
       this.focusPath = entry.path;
-      this.updateSelectionUi();
+      this.selected();
       this.itemEls.get(entry.path)?.focus({ preventScroll: true });
       return;
     }
@@ -3870,6 +4053,7 @@ export class FileStation {
         this.pendingSelect = null;
       }
     }
+    this.toldPlace();
     this.setWindowTitle();
     this.renderChrome();
     if (this.focusPath) this.itemEls.get(this.focusPath)?.focus({ preventScroll: true });
@@ -3889,6 +4073,7 @@ export class FileStation {
     this.selection.clear();
     this.anchorPath = null;
     this.trashSelection.clear();
+    this.folderFilter = false;
     if (section === "quick") {
       this.listingRequest?.abort();
       this.path = "/";
@@ -3901,6 +4086,7 @@ export class FileStation {
       this.accessBlocked = false;
       this.loadError = null;
       this.loading = this.recents === null;
+      this.toldPlace();
       this.setWindowTitle();
       this.renderChrome();
       await this.loadRecents();
@@ -3913,6 +4099,7 @@ export class FileStation {
       this.trashPage = 1;
       this.trashItems = [];
       this.loading = true;
+      this.toldPlace();
       this.setWindowTitle();
       this.renderChrome();
       await this.loadTrash();
@@ -3956,7 +4143,7 @@ export class FileStation {
     if (entry) {
       this.selectSingle(entry);
       this.focusPath = entry.path;
-      this.updateSelectionUi();
+      this.selected();
       this.itemEls.get(entry.path)?.scrollIntoView({ block: "nearest" });
     }
   }
@@ -4087,6 +4274,7 @@ export class FileStation {
     if (this.renaming) this.cancelRename();
     this.view = view;
     writePref(this.pick ? PICK_VIEW_KEY : VIEW_KEY, view);
+    this.told.view?.();
     this.applyLayoutState();
     this.renderPanel();
     this.updateSelectionUi();
@@ -4103,6 +4291,7 @@ export class FileStation {
       this.order = key === "name" || key === "type" ? "asc" : "desc";
     }
     writePref(SORT_KEY, `${this.sortKey}:${this.order}`);
+    this.told.sort?.();
     if (this.total > this.items.length || this.page > 1) {
       // More than one page: the server has to sort.
       this.page = 1;
@@ -4115,7 +4304,9 @@ export class FileStation {
 
   private setShowChecks(value: boolean): void {
     this.showChecks = value;
+    this.checksChosen = true;
     writePref(CHECKS_KEY, value ? "1" : "0");
+    this.told.checks?.();
     this.renderPanel();
     this.updateSelectionUi();
   }
@@ -4497,7 +4688,7 @@ export class FileStation {
     if (this.pick) {
       if (!this.selection.has(entry.path)) {
         this.selectSingle(entry);
-        this.updateSelectionUi();
+        this.selected();
       }
       this.pick.choose();
     } else {
@@ -4512,21 +4703,56 @@ export class FileStation {
 
   /** The preview, with the other files here that have one a key away. */
   private preview(entry: FileEntry): void {
-    openPreview(this.ctx, this.lc, entry, this.entries().filter((item) => previewKind(item) !== null));
+    this.showOne(entry, false);
   }
 
-  /** Space: the item large; the arrows go on to the ones around it. */
-  private quickLook(entry: FileEntry): void {
-    openPreview(this.ctx, this.lc, entry, this.entries(), {
+  /** One item large: the file that was opened, or (`quick`) any item, folders too. */
+  private showOne(entry: FileEntry, quick: boolean): void {
+    this.large?.dialog.close();
+    const large = { path: entry.path, quick, dialog: null as unknown as OpenPreview };
+    this.large = large;
+    const look: QuickLook = {
       shown: (item) => {
         if (this.disposed || !this.entryByPath(item.path)) return;
         this.selectSingle(item);
         this.focusPath = item.path;
-        this.updateSelectionUi();
+        this.selected();
         this.itemEls.get(item.path)?.scrollIntoView({ block: "nearest", inline: "nearest" });
       },
       openFolder: (item) => void this.navigate(item.path),
+    };
+    const among = quick ? this.entries() : this.entries().filter((item) => previewKind(item) !== null);
+    large.dialog = openPreview(this.ctx, this.lc, entry, among.some((item) => item.path === entry.path) ? among : [entry], quick ? look : null, {
+      shown: (item) => {
+        large.path = item.path;
+        if (this.large === large) this.told.large?.();
+      },
+      closed: () => {
+        if (this.large !== large) return;
+        this.large = null;
+        this.told.large?.();
+      },
     });
+  }
+
+  /** What another page shows large (null: nothing). */
+  private async showLarge(value: unknown): Promise<void> {
+    const { path, quick } = (value ?? {}) as { path?: unknown; quick?: unknown };
+    if (!isSafePath(path)) {
+      this.large?.dialog.close();
+      return;
+    }
+    if (this.large && this.large.quick === (quick === true)) {
+      this.large.dialog.show(path);
+      if (this.large?.path === path) return;
+    }
+    const entry = this.entryByPath(path) ?? (await this.ctx.api.get<FileEntry>("/api/files/stat", { path }).catch(() => null));
+    if (entry && !this.disposed) this.showOne(entry, quick === true);
+  }
+
+  /** Space: the item large; the arrows go on to the ones around it. */
+  private quickLook(entry: FileEntry): void {
+    this.showOne(entry, true);
   }
 
   private async toggleTag(paths: string[], color: TagColor): Promise<void> {
@@ -4622,10 +4848,15 @@ export class FileStation {
 
   private showProperties(): void {
     if (this.section !== "files") return;
+    this.openPropertiesOf(this.selectedEntries());
+  }
+
+  private openPropertiesOf(entries: FileEntry[]): void {
     openProperties(this.ctx, {
-      entries: this.selectedEntries(),
+      entries,
       folder: { path: this.path, name: placeName(this.path, this.roots), itemCount: this.total },
       locationLabel: (path) => rootOf(path, this.roots)?.name ?? "Home",
+      ...(entries.length <= MOST_TOLD ? { session: this.ctx.dialog("properties", { paths: entries.map((entry) => entry.path) }) } : {}),
     });
   }
 
@@ -4775,7 +5006,7 @@ export class FileStation {
     if (!this.selection.has(entry.path)) {
       this.selectSingle(entry);
       this.focusPath = entry.path;
-      this.updateSelectionUi();
+      this.selected();
     }
     const entries = this.selectedEntries();
     const paths = entries.map((item) => item.path);
@@ -5129,7 +5360,7 @@ export class FileStation {
     );
     if (done) {
       this.selection.clear();
-      this.updateSelectionUi();
+      this.selected();
       if (kind === "move") forgetClipboardPaths(done);
     }
   }
@@ -5177,7 +5408,7 @@ export class FileStation {
       noteMoved(paths);
       const response = await this.ctx.api.post<JobRef>("/api/files/delete", { paths });
       this.selection.clear();
-      this.updateSelectionUi();
+      this.selected();
       forgetClipboardPaths(paths);
       if (response?.jobId) await this.runJob("Delete", response.jobId, (result) => this.noteUndo("delete", result));
       else {

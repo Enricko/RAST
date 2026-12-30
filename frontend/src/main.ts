@@ -24,6 +24,7 @@ import { startDisplay } from "./core/display";
 import { boot } from "./shell";
 import { shareTokenFromPath } from "./apps/files/share-links";
 import { loadPart } from "./core/parts";
+import { countChanges } from "./core/requests";
 
 // Size the desktop (resolution / scale) before anything renders.
 startDisplay();
@@ -75,6 +76,7 @@ if (app && shareToken) {
 }
 
 function bootstrap(): void {
+  countChanges();
   const failsafe = window.setTimeout(dismissSplash, SPLASH_TIMEOUT_MS);
   boot(document.getElementById("app") as HTMLElement)
     .then(() => {

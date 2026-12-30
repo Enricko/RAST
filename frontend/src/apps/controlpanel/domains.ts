@@ -4,6 +4,7 @@
 // to do. DNS records are made at Cloudflare once RAST has a token. Live
 // through `security.changed` (part "domains").
 
+import { sharedDialog } from "../../core/shared-dialog";
 import { apiErrorMessage } from "../../core/api";
 import { banner, codeValue } from "../../core/components";
 import { h } from "../../core/dom";
@@ -92,8 +93,8 @@ export async function renderDomainsPanel(p: PanelContext): Promise<() => void> {
         "div",
         { class: "syn-item-actions" },
         needsRecord && view.cloudflare ? toolButton("Make the record", () => void makeRecord(one.domain), { primary: true }) : null,
-        needsRecord && !view.cloudflare ? toolButton("Let RAST make records", () => tokenDialog()) : null,
-        toolButton("Change", () => editDialog(one)),
+        needsRecord && !view.cloudflare ? toolButton("Let RAST make records", () => openToken()) : null,
+        toolButton("Change", () => openEdit(one)),
         toolButton(one.enabled ? "Turn off" : "Turn on", () => void patch({ domain: one.domain, enabled: !one.enabled })),
         toolButton("Check now", () => void send("/check", { domain: one.domain })),
         toolButton("Remove", () => void removeDomain(one)),
@@ -152,10 +153,10 @@ export async function renderDomainsPanel(p: PanelContext): Promise<() => void> {
               kind: "info",
               title: "How do visitors reach this server?",
               message: "RAST found no Cloudflare Tunnel here. With one, any domain works without an open port. A server with an internet address of its own can use that.",
-              action: toolButton("Set the address", () => addressDialog()),
+              action: toolButton("Set the address", () => openAddress()),
             }),
         hasWay() && !view.listening ? banner({ kind: "warn", title: "RAST's listener for domains is off", message: "Set apps_bind in /etc/rast/rast.toml and restart RAST." }) : null,
-        toolbar(toolButton("Add domain", () => addDialog(), { primary: true })),
+        toolbar(toolButton("Add domain", () => openAdd(), { primary: true })),
       ].filter((node): node is HTMLElement => node !== null),
     );
     const rows = view.domains.map((one) => {
@@ -192,7 +193,7 @@ export async function renderDomainsPanel(p: PanelContext): Promise<() => void> {
           valueRow(
             "DNS records",
             view.cloudflare ? "RAST makes them for you" : "You make them yourself",
-            toolButton(view.cloudflare ? "Change" : "Let RAST make them", () => tokenDialog()),
+            toolButton(view.cloudflare ? "Change" : "Let RAST make them", () => openToken()),
           ),
           tunnel && !tunnel.passes ? hint("For new names to work, let the tunnel's last rule lead to RAST's listener for domains instead.") : null,
         ]),
@@ -243,6 +244,11 @@ export async function renderDomainsPanel(p: PanelContext): Promise<() => void> {
     const group = radioGroup({ name: `sec-domain-who-${Math.random().toString(36).slice(2)}`, value, choices: WHO });
     return { el: h("fieldset", { class: "sec-access" }, h("legend", {}, "Who may open it"), group.el), value: () => group.value() as Who };
   };
+
+  const openAdd = sharedDialog(ctx, "domain-add", addDialog);
+  const openToken = sharedDialog(ctx, "domain-records", tokenDialog);
+  const openAddress = sharedDialog(ctx, "domain-address", addressDialog);
+  const openEdit = sharedDialog(ctx, "domain-edit", editDialog, (one) => ({ domain: one.domain }), ({ domain }) => view.domains.find((one) => one.domain === domain));
 
   function addDialog(): void {
     const name = h("input", { class: "input", type: "text", placeholder: "notes.example.com", autocomplete: "off", spellcheck: false, inputMode: "url" }) as HTMLInputElement;

@@ -84,7 +84,22 @@ function focusables(root: HTMLElement): HTMLElement[] {
   ).filter((el) => el.offsetParent !== null || el === document.activeElement);
 }
 
-export function modal(options: ModalOptions): () => void {
+/** The session of the dialog that is being opened (`withSession`). */
+let sessionToCome: ModalSession | null = null;
+
+/** Run `open`: the dialog it opens right away (without one of its own) gets this session. */
+export function withSession(session: ModalSession, open: () => void): void {
+  sessionToCome = session;
+  try {
+    open();
+  } finally {
+    sessionToCome = null;
+  }
+}
+
+export function modal(given: ModalOptions): () => void {
+  const options = given.session || !sessionToCome ? given : { ...given, session: sessionToCome };
+  sessionToCome = null;
   const dismissible = options.dismissible !== false;
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const owner = ownerWindow(options.within ?? options.session?.host);

@@ -418,8 +418,13 @@ export function openLogs(ctx: AppContext): void {
       ...(canAskAi(ctx) ? [{ label: "Ask AI", variant: "ghost" as const, onClick: () => askAi(ctx, `About this entry of my RAST server's activity log:\n${text}\n\n`) }] : []),
       { label: "Close", variant: "primary" as const, onClick: () => {} },
     ];
-    modal({ within: ctx.root, title: [before, name, after].filter(Boolean).join(" "), body, wide: true, actions });
+    modal({ session: ctx.dialog("entry", { entry }), within: ctx.root, title: [before, name, after].filter(Boolean).join(" "), body, wide: true, actions });
   }
+
+  ctx.onDialog("entry", (params) => {
+    const { entry } = (params ?? {}) as { entry?: LogEntry };
+    if (entry && typeof entry.id === "number" && typeof entry.action === "string") showDetails(entry);
+  });
 
   // --------------------------------------------------------------- events
   const typed = debounce(() => setFilters({ q: search.value.trim(), actor: actor.value.trim() }), 280);

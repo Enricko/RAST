@@ -6,6 +6,7 @@
 // (VS Code, etc.) up to the desktop shell.
 
 import type { Platform } from "./os-key";
+import { accountPrefs } from "./prefs";
 
 export interface ShortcutKeyLike {
   key: string;
@@ -70,7 +71,7 @@ export interface CustomBinding {
 
 export type CustomKeybindings = Partial<Record<CustomizableActionId, CustomBinding>>;
 
-const CUSTOM_BINDINGS_KEY = "rast.desktop.keybindings.v1";
+export const CUSTOM_BINDINGS_KEY = "rast.desktop.keybindings.v1";
 
 export const CUSTOMIZABLE_ACTIONS: Array<{ id: CustomizableActionId; label: string; defaultHint: string }> = [
   { id: "command-palette", label: "Command Palette (search windows, apps & actions)", defaultHint: "Ctrl+Shift+P / Alt+K" },
@@ -86,7 +87,7 @@ export const CUSTOMIZABLE_ACTIONS: Array<{ id: CustomizableActionId; label: stri
 
 export function loadCustomKeybindings(): CustomKeybindings {
   try {
-    const raw = window.localStorage.getItem(CUSTOM_BINDINGS_KEY);
+    const raw = accountPrefs.getItem(CUSTOM_BINDINGS_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (!parsed || typeof parsed !== "object") return {};
@@ -111,19 +112,11 @@ export function loadCustomKeybindings(): CustomKeybindings {
 }
 
 export function saveCustomKeybindings(bindings: CustomKeybindings): void {
-  try {
-    window.localStorage.setItem(CUSTOM_BINDINGS_KEY, JSON.stringify(bindings));
-  } catch {
-    // ignore storage quota errors
-  }
+  accountPrefs.setItem(CUSTOM_BINDINGS_KEY, JSON.stringify(bindings));
 }
 
 export function resetCustomKeybindings(): void {
-  try {
-    window.localStorage.removeItem(CUSTOM_BINDINGS_KEY);
-  } catch {
-    // ignore
-  }
+  accountPrefs.removeItem(CUSTOM_BINDINGS_KEY);
 }
 
 export function bindingFromEvent(event: ShortcutKeyLike): CustomBinding | null {

@@ -41,6 +41,7 @@ pub mod network;
 pub mod notifications;
 pub mod overload;
 pub mod packages;
+pub mod prefs;
 pub mod security;
 pub mod settings;
 pub mod studio;
@@ -96,6 +97,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(network::routes())
         .merge(packages::routes())
         .merge(webstorage::routes())
+        .merge(prefs::routes())
         .merge(studio::routes())
         .merge(mail::routes().route_layer(middleware::from_fn_with_state(
             state.clone(),

@@ -3,7 +3,8 @@
 import { afterEach, beforeEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { Line, type Heard, type Who } from "../src/shell/together/line";
-import { deviceName, labelsOf } from "../src/shell/together/people";
+import { deviceName, isHandheld, modelName } from "../src/shell/together/device";
+import { labelsOf } from "../src/shell/together/people";
 import { SpotFinder, SpotNames, glide, placeIn, type Box } from "../src/shell/together/place";
 
 const who = (p: number, name: string, device = "Mac"): Who => ({ p, page: `p-${p}`, name, device, color: p, visible: true, focus: null, follow: null });
@@ -13,11 +14,29 @@ test("a device is called what people call it", () => {
   assert.equal(ua("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", 5), "iPhone");
   assert.equal(ua("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", 5), "iPad");
   assert.equal(ua("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"), "Mac");
-  assert.equal(ua("Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile", 5), "Android phone");
-  assert.equal(ua("Mozilla/5.0 (Linux; Android 15; SM-X910)", 5), "Android tablet");
+  assert.equal(ua("Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile", 5), "Pixel 9");
+  assert.equal(ua("Mozilla/5.0 (Linux; Android 10; K) Mobile", 5), "Android phone");
+  assert.equal(ua("Mozilla/5.0 (Linux; Android 10; K)", 5), "Android tablet");
+  assert.equal(ua("Mozilla/5.0 (Linux; Android 15; SM-X910)", 5), "Samsung SM-X910");
   assert.equal(ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"), "Windows");
   assert.equal(ua("Mozilla/5.0 (X11; Linux x86_64)"), "Linux");
   assert.equal(ua(""), "Other device");
+});
+
+test("what the browser tells when asked makes the name exact", () => {
+  const phone = { userAgent: "Mozilla/5.0 (Linux; Android 10; K) Mobile", maxTouchPoints: 5 };
+  assert.equal(deviceName(phone, { model: "Infinix X6833B" }), "Infinix X6833B");
+  assert.equal(deviceName(phone, { model: "X6833B" }), "Infinix X6833B");
+  assert.equal(deviceName(phone, { model: "" }), "Android phone");
+  const windows = { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" };
+  assert.equal(deviceName(windows, { platformVersion: "15.0.0" }), "Windows 11");
+  assert.equal(deviceName(windows, { platformVersion: "10.0.0" }), "Windows 10");
+  const mac = { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" };
+  assert.equal(deviceName(mac, { chip: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)" }), "Mac (M2 Pro)");
+  assert.equal(deviceName(mac, { chip: "Apple GPU" }), "Mac");
+  assert.equal(modelName("CPH2451"), "OPPO CPH2451");
+  assert.equal(modelName("ASUS_AI2302"), "ASUS AI2302");
+  assert.deepEqual(["Infinix X6833B", "iPhone", "Mac (M2)", "Windows 11"].map(isHandheld), [true, true, false, false]);
 });
 
 test("two of the same name are told apart, in the order they came", () => {

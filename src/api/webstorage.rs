@@ -209,7 +209,7 @@ async fn post_local(
     Json(changes): Json<LocalChanges>,
 ) -> AppResult<Json<Value>> {
     web_app(&state, &user, &app_id).await?;
-    let bytes = change_local(&state.db, user.id, &app_id, &changes).await?;
+    let bytes = change_local(&state.db, user.id, &app_id, &changes, MAX_LOCAL_BYTES).await?;
     Ok(Json(json!({ "bytes": bytes })))
 }
 
@@ -238,13 +238,14 @@ pub async fn local_items(
     Ok(items)
 }
 
-/// Apply changes to an account's `localStorage` of an app, all or nothing;
-/// what it keeps there now, in bytes.
+/// Apply changes to an account's `localStorage` of an app, which holds `most`
+/// bytes, all or nothing; what it keeps there now, in bytes.
 pub async fn change_local(
     pool: &SqlitePool,
     user_id: i64,
     app_id: &str,
     changes: &LocalChanges,
+    most: i64,
 ) -> AppResult<i64> {
     if changes
         .set
@@ -287,10 +288,8 @@ pub async fn change_local(
         .await?;
     }
     let local = kept_bytes(&mut tx, user_id, app_id, Some("local")).await?;
-    if local > MAX_LOCAL_BYTES {
-        return Err(AppError::PayloadTooLarge(
-            "the app's localStorage is full (5 MB)",
-        ));
+    if local > most {
+        return Err(AppError::PayloadTooLarge("what is kept here is full"));
     }
     if kept_bytes(&mut tx, user_id, app_id, None).await? > MAX_APP_BYTES {
         return Err(AppError::PayloadTooLarge(
@@ -679,7 +678,7 @@ pub fn read_bundle(bundle: &[u8]) -> AppResult<(Value, &[u8])> {
     Ok((header, &bundle[4 + length..]))
 }
 
-fn no_store(mut response: Response) -> Response {
+pub(crate) fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -741,6 +740,7 @@ mod tests {
                 &[],
                 false,
             ),
+            MAX_LOCAL_BYTES,
         )
         .await
         .unwrap();
@@ -749,17 +749,25 @@ mod tests {
             2,
             "wordcraft",
             &changes(&[("wordcraft.ui", "{}")], &[], false),
+            MAX_LOCAL_BYTES,
         )
         .await
         .unwrap();
-        change_local(&pool, 1, "pdfcraft", &changes(&[("p", "2")], &[], false))
-            .await
-            .unwrap();
+        change_local(
+            &pool,
+            1,
+            "pdfcraft",
+            &changes(&[("p", "2")], &[], false),
+            MAX_LOCAL_BYTES,
+        )
+        .await
+        .unwrap();
         change_local(
             &pool,
             1,
             "wordcraft",
             &changes(&[("b", "3")], &["a"], false),
+            MAX_LOCAL_BYTES,
         )
         .await
         .unwrap();
@@ -773,9 +781,15 @@ mod tests {
             json!({ "wordcraft.ui": "{}" })
         );
         // Clear goes first: what the same changes set stays.
-        change_local(&pool, 1, "wordcraft", &changes(&[("c", "4")], &[], true))
-            .await
-            .unwrap();
+        change_local(
+            &pool,
+            1,
+            "wordcraft",
+            &changes(&[("c", "4")], &[], true),
+            MAX_LOCAL_BYTES,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             Value::Object(local_items(&pool, 1, "wordcraft").await.unwrap()),
             json!({ "c": "4" })
@@ -789,15 +803,22 @@ mod tests {
     #[tokio::test]
     async fn a_full_local_storage_refuses_the_write_and_keeps_what_it_had() {
         let (_dir, pool) = pool_with_users().await;
-        change_local(&pool, 1, "app", &changes(&[("keep", "x")], &[], false))
-            .await
-            .unwrap();
+        change_local(
+            &pool,
+            1,
+            "app",
+            &changes(&[("keep", "x")], &[], false),
+            MAX_LOCAL_BYTES,
+        )
+        .await
+        .unwrap();
         let big = "y".repeat(MAX_LOCAL_BYTES as usize);
         let error = change_local(
             &pool,
             1,
             "app",
             &changes(&[("big", &big)], &["keep"], false),
+            MAX_LOCAL_BYTES,
         )
         .await
         .unwrap_err();

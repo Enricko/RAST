@@ -1,6 +1,7 @@
 // Control Panel → Users: paginated account administration with role, status,
 // quota, password reset and session management.
 
+import { sharedDialog } from "../../core/shared-dialog";
 import { ApiError, apiErrorMessage } from "../../core/api";
 import { badge, pager, switchControl } from "../../core/components";
 import { debounce, h } from "../../core/dom";
@@ -455,9 +456,9 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
           rect.bottom + 4,
           [
             { label: "Edit user", icon: "edit", onClick: () => openEditModal(user) },
-            { label: "Reset password", icon: "key", onClick: () => openResetPasswordModal(user) },
+            { label: "Reset password", icon: "key", onClick: () => openReset(user) },
             ...(user.twoFactorEnabled
-              ? [{ label: "Reset 2FA", icon: "shield", danger: true, onClick: () => void resetUserTwoFactor(user) }]
+              ? [{ label: "Reset 2FA", icon: "shield", danger: true, onClick: () => openTwoFactor(user) }]
               : []),
             { label: "View sessions", icon: "sessions", onClick: () => openSessionsModal(user) },
             "separator",
@@ -1201,6 +1202,11 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     activeWorkflow.setDirty(false);
     window.setTimeout(() => displayInput.focus(), 40);
   }
+
+  const nameOf = (user: User): unknown => ({ userId: user.id, username: user.username });
+  const found = async (params: unknown): Promise<User | undefined> => (await savedUser(params)) ?? undefined;
+  const openTwoFactor = sharedDialog(ctx, "user-2fa-reset", resetUserTwoFactor, nameOf, found);
+  const openReset = sharedDialog(ctx, "user-password", openResetPasswordModal, nameOf, found);
 
   async function resetUserTwoFactor(user: User): Promise<void> {
     const ok = await confirmDialog({

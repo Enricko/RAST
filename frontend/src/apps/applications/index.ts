@@ -4,6 +4,7 @@
 // apps keep their deploy dialog, detail window (logs, history) and delete flow.
 // OWNER: teammate `frontend-apps`.
 
+import { sharedDialog } from "../../core/shared-dialog";
 import "../../styles/docker.css";
 import type { AppContext } from "../../core/app";
 import { displayFactor } from "../../core/display";
@@ -457,6 +458,7 @@ class ApplicationsApp {
     const saved = (this.ctx.params ?? {}) as { view?: unknown; container?: unknown; app?: unknown };
     if (saved.view === "images" || saved.view === "volumes" || saved.view === "catalog") this.view = saved.view;
     // Dialogs that were open (a reload, another device) open again.
+    this.shareDelete = sharedDialog(this.ctx, "app-delete", (app) => this.openDeleteDialog(app), (app) => ({ appId: app.id }), ({ appId }) => this.apps.find((app) => app.id === appId));
     this.ctx.onDialog("image-pull", () => this.openPullDialog());
     // Confirmations open again only for what is still there (fresh lists).
     const wanted = (params: unknown): Record<string, unknown> => (params ?? {}) as Record<string, unknown>;
@@ -1108,7 +1110,7 @@ class ApplicationsApp {
             { label: "Open app", icon: "logs", hint: "Status, logs and deployments", onClick: () => this.openDetail(app.id) },
             { label: "Redeploy", icon: "refresh", onClick: () => void this.performAction(app, "redeploy") },
             "separator",
-            { label: "Delete app…", icon: "trash", danger: true, onClick: () => void this.openDeleteDialog(app) },
+            { label: "Delete app…", icon: "trash", danger: true, onClick: () => this.shareDelete(app) },
           ]),
         );
       } else {
@@ -1990,7 +1992,7 @@ class ApplicationsApp {
       canOpenContainers: () => this.engineAccess(),
       onBack: () => this.closePage(true),
       perform: (app, action) => void this.performAction(app, action),
-      remove: (app) => void this.openDeleteDialog(app),
+      remove: (app) => this.shareDelete(app),
       openContainer: (name) => {
         const container = this.containers.find((c) => c.name === name || c.name === `/${name}`);
         if (container) this.openPage(container.id);
@@ -2005,6 +2007,8 @@ class ApplicationsApp {
   }
 
   // ----------------------------------------------------------------- delete
+
+  private shareDelete: (app: ManagedAppView) => void = () => undefined;
 
   private async openDeleteDialog(app: ManagedAppView): Promise<void> {
     if (this.denied || this.readOnly) {

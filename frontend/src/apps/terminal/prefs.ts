@@ -1,6 +1,6 @@
 // Terminal settings (font size, colours, cursor, copy on select) and its
-// keyboard shortcuts. Pure: the app keeps the settings per browser in
-// localStorage, like File Station's view settings.
+// keyboard shortcuts. Pure: the app keeps the settings with the account
+// (core/prefs.ts), like File Station's view settings.
 
 import { TERMINAL_THEME } from "../applications/terminal";
 

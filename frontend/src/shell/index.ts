@@ -1,6 +1,7 @@
 // Desktop shell entry point: bootstrap, auth screen routing, desktop lifecycle
 // and session-expiry recovery (including reopening the previous workspace).
 
+import { accountPrefs } from "../core/prefs";
 import { ApiClient, ApiError, apiErrorMessage } from "../core/api";
 import { h } from "../core/dom";
 import { iconSvg } from "../core/icons";
@@ -79,7 +80,9 @@ export async function boot(root: HTMLElement): Promise<void> {
     desktop = null;
     const attempt = ++signIn;
     const waited = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 5000));
-    void Promise.race([fetchPackageWindows(api), waited]).then((windows) => {
+    // (And with what the account chose elsewhere.)
+    const chosen = Promise.race([accountPrefs.start(api, me.user.id), waited]);
+    void Promise.all([Promise.race([fetchPackageWindows(api), waited]), chosen]).then(([windows]) => {
       if (attempt !== signIn) return;
       setPackageApps((windows ?? []).map(packageAppDefinition));
       openDesktop(me);

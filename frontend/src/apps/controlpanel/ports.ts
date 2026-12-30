@@ -3,6 +3,7 @@
 // say who may use the port; the server writes the firewall rules, or closes
 // a container's port, and every change asks "Still connected?" (guard.ts).
 
+import { sharedDialog } from "../../core/shared-dialog";
 import { apiErrorMessage } from "../../core/api";
 import { banner } from "../../core/components";
 import { h } from "../../core/dom";
@@ -115,7 +116,7 @@ export async function renderPortsPanel(p: PanelContext): Promise<() => void> {
     } else {
       parts.push(
         hint("Each program that waits for visitors has a port. Choose here who may use it; everybody else is turned away."),
-        toolbar(toolButton("Open a port", () => openDialog(), { primary: true })),
+        toolbar(toolButton("Open a port", () => openNew(), { primary: true })),
       );
     }
     top.replaceChildren(...parts.filter((part): part is Node => part !== null));
@@ -304,6 +305,8 @@ export async function renderPortsPanel(p: PanelContext): Promise<() => void> {
       ],
     });
   }
+
+  const openNew = sharedDialog(ctx, "port-open", openDialog);
 
   function openDialog(): void {
     const closed = view.ports.filter((port) => port.listening && !port.passing && !port.fixed && !reachable(port));

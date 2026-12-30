@@ -5,6 +5,7 @@
 // it needs; and the addresses: one per account by itself, shared ones for
 // accounts and groups.
 
+import { sharedDialog } from "../../core/shared-dialog";
 import "../mail/mail.css";
 
 import { apiErrorMessage } from "../../core/api";
@@ -414,8 +415,8 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         : ["Not running", "warn"];
     const [hookStatus, hookState] = v.hook.keySet ? lastText(v.hook.last, "Waiting for mail") : ["Off", "off" as TileState];
     return [
-      { id: "worker", icon: "inbox", name: "Cloudflare Email Routing", about: "Free; needs the domain's DNS on Cloudflare.", on: worker.secretSet, status: workerStatus, state: workerState, open: () => workerDialog() },
-      { id: "server", icon: "monitor", name: "This server", about: "Needs a public IP address with port 25 open.", on: server.settings.receive, status: serverStatus, state: serverState, open: () => serverDialog() },
+      { id: "worker", icon: "inbox", name: "Cloudflare Email Routing", about: "Free; needs the domain's DNS on Cloudflare.", on: worker.secretSet, status: workerStatus, state: workerState, open: () => openWorker() },
+      { id: "server", icon: "monitor", name: "This server", about: "Needs a public IP address with port 25 open.", on: server.settings.receive, status: serverStatus, state: serverState, open: () => openServer() },
       {
         id: "fetch",
         icon: "download",
@@ -424,9 +425,9 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         on: fetchOn.length > 0,
         status: fetchOn.length ? `${fetchOn.length} mailbox${fetchOn.length === 1 ? "" : "es"}${fetchErrors.length ? ` · ${fetchErrors.length} failing` : ""}` : "Off",
         state: fetchOn.length ? (fetchErrors.length ? "warn" : "ok") : "off",
-        open: () => fetchDialog(),
+        open: () => openFetch(),
       },
-      { id: "hook", icon: "link", name: "Mail service webhook", about: "Mailgun, SendGrid, Postmark, …", on: v.hook.keySet, status: hookStatus, state: hookState, open: () => hookDialog() },
+      { id: "hook", icon: "link", name: "Mail service webhook", about: "Mailgun, SendGrid, Postmark, …", on: v.hook.keySet, status: hookStatus, state: hookState, open: () => openHook() },
     ];
   }
 
@@ -455,7 +456,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     return [
       panelSection("Domain", [
         panelHint("Email on your domain. Every account gets its own address; shared addresses go to accounts and groups."),
-        valueRow("Mail domain", v.domain ? h("code", {}, v.domain) : h("span", { class: "muted" }, "Not set"), toolButton(v.domain ? "Change" : "Set domain", () => void editDomain(), { primary: !v.domain })),
+        valueRow("Mail domain", v.domain ? h("code", {}, v.domain) : h("span", { class: "muted" }, "Not set"), toolButton(v.domain ? "Change" : "Set domain", () => openDomain(), { primary: !v.domain })),
         v.domain ? null : panelHint("Set the domain first. Receiving, sending and the DNS records follow from it."),
       ]),
       v.domain ? addressesSection(v) : null,
@@ -487,7 +488,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     return [
       panelSection("Sending", [
         panelHint("Mail to other domains leaves this way. Mail between the server's own addresses stays on the server."),
-        valueRow("Mail leaves through", h("span", { class: stateClass(tone) }, sendingName), toolButton("Set up", () => sendingDialog())),
+        valueRow("Mail leaves through", h("span", { class: stateClass(tone) }, sendingName), toolButton("Set up", () => openSending())),
         queue.waiting ? valueRow("Waiting to go", `${queue.waiting} message${queue.waiting === 1 ? "" : "s"}${failing ? `, ${failing} not sent` : ""}`) : null,
       ]),
     ];
@@ -498,7 +499,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     return [
       panelSection("DNS records", [
         panelHint("Mail servers look up these records to deliver mail to you and to trust mail from you. Check them after you change how mail comes in or goes out."),
-        valueRow("Records", "MX · SPF · DKIM", toolButton("Check", () => dnsDialog())),
+        valueRow("Records", "MX · SPF · DKIM", toolButton("Check", () => openDns())),
       ]),
     ];
   }
@@ -510,6 +511,15 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   }
 
   // ---- Domain ---------------------------------------------------------------
+  const openDomain = sharedDialog(ctx, "mail-domain", editDomain);
+  const openWorker = sharedDialog(ctx, "mail-worker", workerDialog);
+  const openServer = sharedDialog(ctx, "mail-server", serverDialog);
+  const openFetch = sharedDialog(ctx, "mail-mailboxes", fetchDialog);
+  const openHook = sharedDialog(ctx, "mail-hook", hookDialog);
+  const openSending = sharedDialog(ctx, "mail-sending", sendingDialog);
+  const openDns = sharedDialog(ctx, "mail-dns", dnsDialog);
+  const openAddress = sharedDialog<AdminAddress | null>(ctx, "mail-address", addressDialog, (address) => ({ id: address?.id ?? null }), ({ id }) => (id === null ? null : view?.addresses.find((one) => one.id === id)));
+
   async function editDomain(): Promise<void> {
     const v = view;
     if (!v) return;
@@ -817,7 +827,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
               : await call(() => ctx.api.post<MailAdmin>("/api/mail/admin/fetch", payload()), "Mailbox added: RAST checks it now.");
             if (ok) {
               close();
-              fetchDialog();
+              openFetch();
             }
           },
         },
@@ -1147,14 +1157,14 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         h(
           "td",
           { class: "mail-row-actions" },
-          h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => void addressDialog(a) }, "Edit"),
+          h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => openAddress(a) }, "Edit"),
           removable ? h("button", { class: "btn btn-ghost btn-sm mail-danger", type: "button", onClick: () => void removeAddress(a) }, "Delete") : null,
         ),
       );
     });
     return panelSection("Addresses", [
       panelHint("Every account has its own address. Shared addresses deliver to the accounts and groups you choose."),
-      toolbar(toolButton("Shared address", () => void addressDialog(null), { icon: "plus", primary: true })),
+      toolbar(toolButton("Shared address", () => openAddress(null), { icon: "plus", primary: true })),
       rows.length
         ? h(
             "div",

@@ -2,6 +2,7 @@
 // sorting by type, back/forward history, the clipboard shared by every File
 // Station window, drag-and-drop effects, Quick access pins and new names.
 
+import { accountPrefs } from "../../core/prefs";
 import type { FileEntry, FileRoot } from "../../core/types";
 import { baseName, extension, joinPath, parentPath } from "./types";
 
@@ -437,17 +438,17 @@ export function findByPrefix(names: string[], prefix: string, from: number): num
 }
 
 // ---------------------------------------------------------------------------
-// Quick access pins (per account, in this browser)
+// Quick access pins (the account's)
 // ---------------------------------------------------------------------------
 
 const PINS_KEY = "rast.files.quickAccess";
 const MAX_PINS = 30;
 
-function pinsKey(userId: number | string | undefined): string {
+export function pinsKey(userId: number | string | undefined): string {
   return `${PINS_KEY}.${userId ?? 0}`;
 }
 
-export function readPins(userId: number | string | undefined, storage: Pick<Storage, "getItem"> | null = safeStorage()): string[] {
+export function readPins(userId: number | string | undefined, storage: Pick<Storage, "getItem"> | null = accountPrefs): string[] {
   try {
     const raw = storage?.getItem(pinsKey(userId));
     const parsed: unknown = raw ? JSON.parse(raw) : [];
@@ -463,7 +464,7 @@ export function readPins(userId: number | string | undefined, storage: Pick<Stor
 export function writePins(
   userId: number | string | undefined,
   pins: string[],
-  storage: Pick<Storage, "setItem"> | null = safeStorage(),
+  storage: Pick<Storage, "setItem"> | null = accountPrefs,
 ): void {
   try {
     storage?.setItem(pinsKey(userId), JSON.stringify([...new Set(pins)].slice(0, MAX_PINS)));
@@ -472,29 +473,13 @@ export function writePins(
   }
 }
 
-function safeStorage(): Storage | null {
-  try {
-    return typeof window !== "undefined" ? window.localStorage : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Read a small preference from localStorage. */
+/** Read a small choice of the account's. */
 export function readPref(key: string): string | null {
-  try {
-    return safeStorage()?.getItem(key) ?? null;
-  } catch {
-    return null;
-  }
+  return accountPrefs.getItem(key);
 }
 
 export function writePref(key: string, value: string): void {
-  try {
-    safeStorage()?.setItem(key, value);
-  } catch {
-    /* storage disabled */
-  }
+  accountPrefs.setItem(key, value);
 }
 
 /** Sum of the sizes of the files among `entries` (folders count as 0). */

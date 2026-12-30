@@ -129,14 +129,20 @@ on theirs, and everybody works on the same desktop at the same time.
   of you and keeps your keyboard, whatever the others open; a window somebody
   closed while you used it can be opened again from the message. A phone shows
   one window at a time and chooses its own: new ones wait in its taskbar.
+- **What you choose** is the same everywhere: how File Station shows and sorts
+  files, folders you open in its tree, what is selected, filters, tabs, folded
+  parts, ticked boxes and open dialogs. A menu, a file you are choosing and the
+  secret of two-factor sign-in stay on your own screen.
 - **Text** appears as it is typed, and several people may type in the same
   field or [Notepad](#notepad) document. A ring shows the field somebody is in.
   [WordCraft and PdfCraft](#wordcraft-and-pdfcraft) documents follow a few
   seconds later: take turns in those.
 - **Who is here**: the circles in the taskbar. Click them to see what each one
   works in, to **Follow** somebody (their window and place come along until you
-  do something yourself), to say a few words beside your pointer, to give
-  yourself a name, or to hide the pointers.
+  do something yourself), to say a few words beside your pointer, or to hide the
+  pointers.
+- **Names**: a phone shows its model, a Mac its chip, a PC its Windows version.
+  Click the circles and type another name for the device you are at; it keeps it.
 
 Everybody on a desktop has that account's rights, so share an account only with
 people who may do all it can do. Passwords somebody types stay on their own

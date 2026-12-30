@@ -6,7 +6,7 @@ import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime } from "../../core/format";
 import type { FileEntry, FileListing } from "../../core/types";
-import { copyText, modal } from "../../core/ui";
+import { copyText, modal, type DialogSession } from "../../core/ui";
 import { fileCategory, itemCount, totalFileBytes, typeLabel } from "./explorer";
 import { fileTypeIcon } from "./explorer-icons";
 import { listingItems, parentPath } from "./types";
@@ -79,6 +79,8 @@ export interface PropertiesOptions {
   folder?: { path: string; name: string; itemCount: number };
   /** A label for where an item lives, e.g. "Home" or a shared folder. */
   locationLabel?: (path: string) => string;
+  /** Keep the dialog with its window. */
+  session?: DialogSession;
 }
 
 export function openProperties(ctx: AppContext, options: PropertiesOptions): void {
@@ -186,5 +188,5 @@ export function openProperties(ctx: AppContext, options: PropertiesOptions): voi
     });
   }
   actions.push({ label: "OK", variant: "primary", onClick: () => undefined });
-  modal({ title, body, actions, within: ctx.root, onClose: () => controller.abort() });
+  modal({ title, body, actions, within: ctx.root, onClose: () => controller.abort(), ...(options.session ? { session: options.session } : {}) });
 }

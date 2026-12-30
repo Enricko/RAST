@@ -6,6 +6,7 @@
 // history folded away. Catalog, server and terminal information live in
 // Settings.
 
+import { sharedDialog } from "../../core/shared-dialog";
 import "../../styles/app-center.css";
 import type { AppContext } from "../../core/app";
 import { clear, h } from "../../core/dom";
@@ -214,7 +215,7 @@ class PackageCenterApp {
       { class: "ac-iconbtn", type: "button", title: "Catalog, server and terminal settings", ariaLabel: "App Center settings" },
       iconSvg("settings", 16),
     );
-    this.settingsButton.addEventListener("click", () => this.openSettings());
+    this.settingsButton.addEventListener("click", () => this.shareSettings());
     const toolbar = h(
       "div",
       { class: "ac-toolbar", role: "toolbar", ariaLabel: "App Center" },
@@ -247,6 +248,8 @@ class PackageCenterApp {
       }
     });
     // Dialogs that were open (a reload, another device) open again.
+    this.shareSettings = sharedDialog(this.ctx, "settings", () => this.openSettings());
+    this.shareVersions = sharedDialog(this.ctx, "versions", (p) => this.openVersionDialog(p), (p) => ({ packageId: p.id }), ({ packageId }) => this.overview?.packages.find((p) => p.id === packageId));
     this.ctx.onDialog("github-import", () => this.openImport());
     this.ctx.onDialog("consumer-edit", (params) => {
       const wanted = (params ?? {}) as { packageId?: unknown; consumerId?: unknown };
@@ -767,7 +770,7 @@ class PackageCenterApp {
       kind === "checking" ? h("span", { class: "spinner pkg-spinner" }) : iconSvg(kind === "ok" ? "shield" : "warning", 15),
       h("span", { class: "pkg-catalog-text" }, h("span", { class: "pkg-catalog-title" }, title), detail ? h("span", { class: "pkg-catalog-detail" }, detail) : null),
     );
-    button.addEventListener("click", () => this.openSettings());
+    button.addEventListener("click", () => this.shareSettings());
     return button;
   }
 
@@ -1994,7 +1997,7 @@ class PackageCenterApp {
   private menuItems(p: PackageView): ContextMenuEntry[] {
     const items: ContextMenuEntry[] = [];
     if (p.official && p.versions.length > 0 && !p.hostService && !p.hostOffer) {
-      items.push({ label: "Install another version…", icon: "download", onClick: () => this.openVersionDialog(p) });
+      items.push({ label: "Install another version…", icon: "download", onClick: () => this.shareVersions(p) });
     }
     if (!p.official) {
       items.push({ label: "Install a newer release…", icon: "github", onClick: () => this.openImport() });
@@ -2068,7 +2071,7 @@ class PackageCenterApp {
     else section.appendChild(h("p", { class: "pkg-empty-line" }, "No version is installed."));
     if (!this.readOnly && p.official && p.versions.length > 0) {
       const another = h("button", { class: "btn btn-ghost btn-sm pkg-another", type: "button" }, iconSvg("plus", 14), "Install another version");
-      another.addEventListener("click", () => this.openVersionDialog(p));
+      another.addEventListener("click", () => this.shareVersions(p));
       section.appendChild(another);
     }
     return section;
@@ -2375,6 +2378,9 @@ class PackageCenterApp {
   }
 
   // ---------------------------------------------------------------- dialogs
+
+  private shareSettings: () => void = () => undefined;
+  private shareVersions: (p: PackageView) => void = () => undefined;
 
   private openVersionDialog(p: PackageView): void {
     if (p.versions.length === 0) return;
