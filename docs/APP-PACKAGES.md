@@ -281,6 +281,51 @@ both checked the other's origin).
 | `PUT /api/appsites/{appId}` | Administrators: `{addresses: {"<name>": "browser.example.com"}}`; `null` gives a name up, and addresses left out stay. Audited as `app.site`, and told to everyone as the live event `app.site` `{app}` |
 | `POST /api/appsites/{appId}/check` | Administrators: follows the names the way visitors do → `{addresses: [{name, host, state, detail}]}`, `state` `live` when it opens here, or the stop it ends at (as for a web app's domain) |
 
+## A page for people without an account
+
+An app may have one page that opens without a sign-in, for people somebody
+invited (`hostApi` 21; a RAST without it refuses the field):
+
+```json
+"guests": {
+  "entry": "guest/page.js",
+  "styles": ["guest/page.css"],
+  "webSocket": "/api/remote/guest"
+}
+```
+
+`entry` is an ES module and `styles` up to four stylesheets in the same folder,
+which is apart from the window's: its files are public. `webSocket` is a path
+below `apiPrefix` that is none of `app.server.webSockets`.
+
+The page is at `/guest/{appId}` on RAST's own address once an administrator
+allows it, in the app's window; until then the address answers 404. It is an
+empty document that loads the styles and the module. RAST gives it no session,
+looks at no cookie, and has no API for it but one WebSocket,
+`/guest/{appId}/live`:
+
+- The page sends `{"type":"rast.start"}` as its first message within 10 seconds
+  and gets `{"type":"rast.ready"}`. From then on messages pass unchanged, up to
+  512 KiB from the page and 1 MiB to it.
+- The app's server gets the upgrade at `webSocket` with `X-Rast-Token`,
+  `X-Rast-Guest: 1` and `X-Rast-Client-Ip`, and without `X-Rast-User`. An
+  account's request to the same path has `X-Rast-User` and never
+  `X-Rast-Guest`: the server checks for it.
+- 6 connections for one address (one /64 of IPv6), 16 for one app and for the
+  server, apart from the accounts'; 60 pages and connections in 5 minutes for
+  one address, then 429.
+- Closing the page for guests ends open connections with 4403.
+
+**The app decides who may do what.** Anybody may open the address, so the server
+gives nothing away until the page names a secret that the app made: at least 128
+random bits that run out, carried in the address's `#…`, which never reaches a
+server or a log. The page tells the server in its first message.
+
+| Route | |
+| --- | --- |
+| `GET /api/appguests/{appId}` | People who may open the app: `{allowed, path, origin}`; `origin` is `public_url`, or `null` |
+| `PUT /api/appguests/{appId}` | Administrators: `{allowed: true}`. Audited as `app.guests`, and told to everyone as the live event `app.guests` `{app}` |
+
 ## The server program
 
 RAST has the default version's `executable` run as a system user of its own,
@@ -1009,6 +1054,9 @@ that asks, and never for another one. Without RAST Pro the answer is
 `{"open": false}`; while RAST Pro does not answer (it is starting, or knows no
 such app) it is 503 `unavailable`. The app's own server program enforces the
 answer: it asks before it serves something, and again from time to time.
+
+`hostApi` 21 lets an app have a page for people without an account
+(`app.guests`, see "A page for people without an account").
 
 ## Window SDK v1
 

@@ -99,6 +99,7 @@ pub const HOST_API_SEGMENTS: &[&str] = &[
     "appfiles",
     "appweb",
     "appsites",
+    "appguests",
     "dbstudio",
     "circuit-studio",
     "rast-code",
@@ -383,6 +384,28 @@ pub struct AppSpec {
     /// `minRastVersion` to the first RAST that has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<AppSite>,
+    /// A page for people without an account (see [`AppGuests`]). A RAST
+    /// without host API 21 refuses the field, so a package that declares it
+    /// sets `minRastVersion` to the first RAST that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guests: Option<AppGuests>,
+}
+
+/// A page of the app's for people without an account, at `/guest/<app id>`,
+/// once an administrator allows it ([`crate::apphost::guests`]). It has no
+/// session and no part of RAST's API: it reaches the app's server over one
+/// WebSocket, and the app decides who may do what there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppGuests {
+    /// The page's ES module (relative path). Its folder's files are public.
+    pub entry: String,
+    /// Its stylesheets, in the same folder (at most 4).
+    #[serde(default)]
+    pub styles: Vec<String>,
+    /// The path below `apiPrefix` that takes the page's WebSocket. It is
+    /// none of `webSockets`: there the app hears from accounts only.
+    pub web_socket: String,
 }
 
 /// Web addresses of an app's own: at the names an administrator chooses for
@@ -1253,6 +1276,64 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
     if let Some(site) = &app.site {
         validate_site(app, site)?;
     }
+    if let Some(guests) = &app.guests {
+        validate_guests(app, guests)?;
+    }
+    Ok(())
+}
+
+/// `app.guests`: a module and its styles in a folder apart from the window's,
+/// and a WebSocket path that no account's connection takes.
+fn validate_guests(app: &AppSpec, guests: &AppGuests) -> Result<(), String> {
+    let Some(server) = &app.server else {
+        return Err("app.guests needs app.server: the page asks the app's server".into());
+    };
+    // (They go into the page's HTML as they are.)
+    let plain = |path: &str| {
+        is_safe_relative_path(path)
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+    };
+    if !plain(&guests.entry) || !guests.entry.ends_with(".js") {
+        return Err(format!(
+            "app.guests.entry {:?} must be a relative path of plain letters ending in .js",
+            guests.entry
+        ));
+    }
+    let folder = Path::new(&guests.entry).parent().unwrap_or(Path::new(""));
+    let window = Path::new(&app.window.entry)
+        .parent()
+        .unwrap_or(Path::new(""));
+    if window.starts_with(folder) || folder.starts_with(window) {
+        return Err(format!(
+            "app.guests.entry {:?} must be apart from the window's folder: its files are public",
+            guests.entry
+        ));
+    }
+    if guests.styles.len() > 4 {
+        return Err("app.guests.styles lists at most 4 files".into());
+    }
+    for style in &guests.styles {
+        if !plain(style) || !style.ends_with(".css") || !Path::new(style).starts_with(folder) {
+            return Err(format!(
+                "app.guests.styles {style:?} must be a .css file in the folder of app.guests.entry"
+            ));
+        }
+    }
+    validate_web_sockets(&server.api_prefix, std::slice::from_ref(&guests.web_socket))
+        .map_err(|error| error.replace("app.server.webSockets", "app.guests.webSocket"))?;
+    if server
+        .web_sockets
+        .iter()
+        .flatten()
+        .any(|path| *path == guests.web_socket)
+    {
+        return Err(format!(
+            "app.guests.webSocket {:?} must be none of app.server.webSockets: accounts connect there",
+            guests.web_socket
+        ));
+    }
     Ok(())
 }
 
@@ -1807,6 +1888,43 @@ pub(crate) mod tests {
             }),
         );
         v
+    }
+
+    #[test]
+    fn a_page_for_guests_lies_apart_and_has_a_path_of_its_own() {
+        let with = |guests: serde_json::Value| {
+            let mut v = sample_app();
+            v["app"]["window"]["entry"] = "ui/app.js".into();
+            v["app"]["window"]["styles"] = serde_json::json!([]);
+            v["app"]["server"]["webSockets"] = serde_json::json!(["/api/ai/live"]);
+            v["app"]["guests"] = guests;
+            parse_value(&v)
+        };
+        let good = serde_json::json!({"entry": "guest/page.js", "styles": ["guest/page.css"], "webSocket": "/api/ai/guest"});
+        with(good.clone()).unwrap();
+        for (field, bad, says) in [
+            ("entry", "ui/guest.js", "apart"),
+            ("entry", "page.js", "apart"),
+            ("entry", "guest/page.html", ".js"),
+            ("entry", "guest/a\"b.js", ".js"),
+            ("entry", "../page.js", ".js"),
+            ("webSocket", "/api/ai/live", "accounts connect there"),
+            ("webSocket", "/api/files/x", "app.guests.webSocket"),
+        ] {
+            let mut guests = good.clone();
+            guests[field] = bad.into();
+            let error = with(guests).unwrap_err();
+            assert!(error.contains(says), "{bad}: {error}");
+        }
+        for style in ["ui/app.css", "guest/page.js", "guest/x y.css"] {
+            let mut guests = good.clone();
+            guests["styles"] = serde_json::json!([style]);
+            assert!(with(guests).is_err(), "{style}");
+        }
+        let mut alone = sample_app();
+        alone["app"]["guests"] = good;
+        alone["app"].as_object_mut().unwrap().remove("server");
+        assert!(parse_value(&alone).unwrap_err().contains("app.server"));
     }
 
     #[test]

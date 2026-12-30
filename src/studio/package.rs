@@ -160,6 +160,7 @@ pub async fn package_as_rast_app(
             },
             server: None,
             site: None,
+            guests: None,
         }),
     };
 

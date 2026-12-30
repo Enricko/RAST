@@ -162,6 +162,11 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
             "/api/appsites/{app_id}/check",
             axum::routing::post(crate::apphost::site::check),
         )
+        // Whether people without an account may open an app's page.
+        .route(
+            "/api/appguests/{app_id}",
+            get(crate::apphost::guests::get).put(crate::apphost::guests::put),
+        )
         .route(
             "/api/{segment}",
             axum::routing::any(crate::apphost::proxy::forward),
@@ -219,6 +224,14 @@ fn public_routes() -> Router<AppState> {
             "/api/rast-code/webview/{key}/{*path}",
             get(crate::codeserver::webviews::serve),
         )
+        // An app's page for people without an account, once an
+        // administrator allows it.
+        .route("/guest/{app_id}", get(crate::apphost::guests::page))
+        .route(
+            "/guest/{app_id}/files/{version}/{revision}/{*path}",
+            get(crate::apphost::guests::files),
+        )
+        .route("/guest/{app_id}/live", get(crate::apphost::guests::live))
         .merge(studio::public_routes())
         .merge(links::public_routes())
         .merge(mail::public_routes())

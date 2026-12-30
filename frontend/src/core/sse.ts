@@ -50,6 +50,7 @@ const KNOWN_EVENTS = [
   "app.deploy",
   "app.server",
   "app.site",
+  "app.guests",
   "app.logs",
   "docker.changed",
   "docker.inventory",

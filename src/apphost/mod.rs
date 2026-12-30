@@ -29,6 +29,7 @@
 
 mod copies;
 mod exit;
+pub mod guests;
 pub mod host_api;
 pub mod host_engine;
 pub mod host_hardware;
@@ -160,6 +161,8 @@ pub struct App {
     waited_in_vain: AtomicBool,
     /// The WebSockets open through the pass-through (see [`ws`]).
     sockets: ws::Sockets,
+    /// Those of people without an account (see [`guests`]).
+    guest_sockets: ws::Sockets,
 }
 
 impl App {
@@ -216,6 +219,7 @@ impl App {
             rast_stopping: AtomicBool::new(false),
             waited_in_vain: AtomicBool::new(false),
             sockets: ws::Sockets::default(),
+            guest_sockets: ws::Sockets::for_guests(),
         }
     }
 
@@ -311,6 +315,8 @@ pub struct AppHost {
     helper: Arc<TerminalClient>,
     /// What the pass-through's sockets of all apps share.
     ws: Arc<ws::Shared>,
+    /// The same for people without an account.
+    guest_ws: ws::GuestShared,
     /// Whether the list of apps says what is installed (see [`AppHost::known`]).
     known: Arc<AtomicBool>,
     /// The apps' window files, compressed.
