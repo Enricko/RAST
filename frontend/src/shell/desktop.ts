@@ -81,6 +81,7 @@ import {
 } from "./window-session";
 import { ViewTracker, type WindowView } from "./window-view";
 import { WindowClicks } from "./window-clicks";
+import { WindowHold } from "./window-hold";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
 import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
 import { merged, type SessionChanges, type WindowChange } from "./together/changes";
@@ -434,6 +435,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           sessionPlaces.delete(windowId);
         });
         mount.contentEl.replaceChildren();
+        const frame = mount.contentEl.closest<HTMLElement>(".window") ?? mount.contentEl;
+        const hold = new WindowHold(frame, app.apiPrefix);
+        mount.onDispose(() => hold.dispose());
         const view = new ViewTracker(
           mount.contentEl,
           (what) => {
@@ -446,6 +450,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
             shares: (field) => together?.shares(windowKeys.get(windowId) ?? "", field) ?? false,
             live: () => together?.live() ?? false,
           },
+          hold,
         );
         windowViews.set(windowId, view);
         mount.onDispose(() => {
@@ -456,18 +461,15 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         if (restore?.view) view.apply(restore.view, false);
         const dialogs = new WindowDialogs(() => {
           if (sessionReady) sessionSaver.schedule();
-        }, mount.contentEl);
+        }, mount.contentEl, hold);
         windowDialogs.set(windowId, dialogs);
         mount.onDispose(() => {
           dialogs.dispose();
           windowDialogs.delete(windowId);
         });
-        const frame = mount.contentEl.closest<HTMLElement>(".window");
-        if (frame) {
-          const clicks = new WindowClicks(frame, dialogs);
-          windowClicks.set(frame, clicks);
-          mount.onDispose(() => clicks.dispose());
-        }
+        const clicks = new WindowClicks(frame, dialogs, hold);
+        windowClicks.set(frame, clicks);
+        mount.onDispose(() => clicks.dispose());
         if (restore?.dialogs) dialogs.apply(restore.dialogs, false);
         const appHost = h("div", { class: "app" });
         mount.contentEl.appendChild(appHost);
@@ -481,7 +483,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         let busyDepth = 0;
 
         const ctx: AppContext = {
-          api: deps.api,
+          api: hold.guard(deps.api),
           store: deps.store,
           events: deps.events,
           toast: toast.forApp(app.id, app.name),

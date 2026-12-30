@@ -18,6 +18,7 @@ const FORM = `
   <button class="menu" aria-expanded="false" aria-haspopup="menu">Menu</button>
   <button class="press" aria-pressed="false">Hide the code</button>
   <button class="pop" aria-haspopup="dialog">Add part</button>
+  <button class="secret" aria-pressed="false">Show values</button>
   <div data-looks="own"><input type="checkbox" class="own" aria-label="Own"></div>`;
 
 /** An app that draws what was chosen. */
@@ -59,6 +60,7 @@ async function run(): Promise<void> {
   const at = (which: { root: HTMLElement }, selector: string): HTMLElement => which.root.querySelector(selector) as HTMLElement;
   const name = (selector: string): string => settingName(settingAt(at(here, selector), here.root)!, here.root)!;
 
+  check("what shows a secret stays on its screen", settingAt(at(here, ".secret"), here.root) === null);
   check("a menu and an app's own part are left out", settingAt(at(here, ".menu"), here.root) === null && settingAt(at(here, ".own"), here.root) === null);
   check("a form is told from what only shows", isFormSetting(name(".box")) && isFormSetting(name(".list")) && !isFormSetting(name(".fold")) && !isFormSetting(name("summary")));
 
@@ -123,13 +125,13 @@ async function run(): Promise<void> {
   const writes = document.createElement("textarea");
   document.body.append(writes);
   press(pages[0], ".press");
-  await wait(250);
+  await wait(500);
   check("a button that stays pressed, whatever it is called then", at(pages[1], ".press").getAttribute("aria-pressed") === "true");
   press(pages[1], ".press");
-  await wait(250);
+  await wait(500);
   const back = pages.map((one) => at(one, ".press").getAttribute("aria-pressed")).join();
   press(pages[0], ".press");
-  await wait(250);
+  await wait(500);
   check("back from the other page, and again", back === "false,false" && at(pages[1], ".press").getAttribute("aria-pressed") === "true", back);
   writes.focus();
   press(pages[0], ".pop");
@@ -140,7 +142,16 @@ async function run(): Promise<void> {
   await wait(300);
   check("closed by Escape, it closes there", pages[0].root.querySelector(".panel") === null && pages[1].root.querySelector(".panel") === null);
   press(pages[0], ".pop");
-  await wait(200);
+  await wait(250);
+  press(pages[1], ".menu");
+  (pages[1].root.querySelector(".pop") as HTMLElement).click();
+  await wait(250);
+  check("closed beside it on the other page, it stays open here", pages[1].root.querySelector(".panel") === null && pages[0].root.querySelector(".panel") !== null);
+  press(pages[0], ".pop");
+  await wait(250);
+  press(pages[0], ".pop");
+  await wait(250);
+  check("and opens there with the next time", pages[1].root.querySelector(".panel") !== null);
   const again = app();
   const later = new ViewTracker(again.root, () => undefined);
   later.apply(views[0].capture(), false);

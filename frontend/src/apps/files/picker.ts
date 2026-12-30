@@ -6,7 +6,7 @@ import type { AppContext, LookSource } from "../../core/app";
 import { h } from "../../core/dom";
 import { dialogWindow } from "../../core/dialog-window";
 import type { FileEntry } from "../../core/types";
-import { confirmDialog, errorMessage, takeSession, type DialogSession } from "../../core/ui";
+import { confirmDialog, errorMessage, takeSession, writes, type DialogSession } from "../../core/ui";
 import type { AppLifecycle } from "../../components/lifecycle";
 import type { PickMode } from "./pick-mode";
 import { FileStation } from "./station";
@@ -152,6 +152,7 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
     let typed = false;
 
     const shared = takeSession(host.root);
+    const theirs = Boolean(shared?.elsewhere) && writes();
     const root = h("div", { class: "app" });
     const nameInput = h("input", { class: "input fx-pick-name", type: "text", spellcheck: false, autocomplete: "off", ariaLabel: options.kind === "folder" ? "Folder" : "File name" });
     const error = h("div", { class: "form-error fx-pick-error", role: "alert" });
@@ -374,9 +375,11 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
     if (options.kind === "save") {
       nameInput.value = options.name ?? "";
       const dot = nameInput.value.lastIndexOf(".");
-      nameInput.focus({ preventScroll: true });
-      nameInput.setSelectionRange(0, dot > 0 ? dot : nameInput.value.length);
-    } else {
+      if (!theirs) {
+        nameInput.focus({ preventScroll: true });
+        nameInput.setSelectionRange(0, dot > 0 ? dot : nameInput.value.length);
+      }
+    } else if (!theirs) {
       station.focusList();
     }
     void station.start().then(() => {

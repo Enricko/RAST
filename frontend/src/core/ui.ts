@@ -23,6 +23,8 @@ export interface DialogSession extends ModalSession {
    * has), so that opening it again builds the same dialog.
    */
   update(params: unknown): void;
+  /** Another page opened it: whoever writes on this one keeps the keyboard. */
+  elsewhere?: boolean;
   /** What the person chose to see in it, the same everywhere (as `AppContext.look`); once it is open. */
   look?(name: string, source: LookSource): () => void;
 }
@@ -58,6 +60,9 @@ export const WINDOW_CLOSING = "rast:window-closing";
 function ownerWindow(el: HTMLElement | undefined): HTMLElement | null {
   return el?.closest<HTMLElement>(".window") ?? null;
 }
+
+/** Somebody writes on this page right now. */
+export const writes = (): boolean => document.activeElement?.matches('input, textarea, iframe, [contenteditable]:not([contenteditable="false"])') ?? false;
 
 /** Dialogs that cover the whole desktop (not one window). */
 function desktopDialogs(): HTMLElement[] {
@@ -277,7 +282,9 @@ export function modal(given: ModalOptions): () => void {
   options.session?.opened(modalEl, close);
 
   // Move focus inside the dialog once it is attached.
-  window.setTimeout(focusInitial, 20);
+  window.setTimeout(() => {
+    if (!((session ?? given.session) as DialogSession | undefined)?.elsewhere || !writes()) focusInitial();
+  }, 20);
   return close;
 }
 

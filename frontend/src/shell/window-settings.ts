@@ -10,7 +10,7 @@
 // are left out: they are open for a moment only, and a click in them does
 // something.
 
-import { withoutChanges } from "../core/requests";
+import type { WindowHold } from "./window-hold";
 
 /** Begins the name of something that is set. */
 export const SETTING = "#";
@@ -36,6 +36,9 @@ const FIND: Record<Kind, string> = {
 const SAVED = /^#(box|one|list|value)\|/;
 const MAX_LABEL = 160;
 
+/** "Show values", "Reveal the password" */
+const SECRET = /\b(show|hide|reveal|conceal)\b.*\b(passwords?|passphrases?|secrets?|tokens?|credentials?|keys?|values?)\b/i;
+
 function kindOf(el: Element): Kind | null {
   if (el instanceof HTMLInputElement) {
     if (el.type === "checkbox") return "box";
@@ -49,6 +52,8 @@ function kindOf(el: Element): Kind | null {
   if (role === "tablist") return "tab";
   // What opens over the window (a menu, a list to choose from) is no part of it.
   const over = el.getAttribute("aria-haspopup");
+  // What shows a secret does so on the screen in front of the person only.
+  if (SECRET.test(`${el.getAttribute("aria-label") ?? ""} ${el.getAttribute("title") ?? ""} ${el.textContent ?? ""}`)) return null;
   // (Many say so only once their panel was open.)
   if (over === "dialog" && role !== "combobox") return "pop";
   if (el.hasAttribute("aria-expanded") && role !== "combobox" && (!over || over === "false")) return "open";
@@ -91,6 +96,9 @@ export function settingAt(target: EventTarget | null, root: Element): Element | 
 
 /** Something that lies over the window for a while: it opens with it on other pages, and stays closed when the window is opened again. */
 export const isPassing = (name: string): boolean => name.startsWith("#pop|");
+
+/** A button that stays pressed. */
+export const isToggle = (name: string): boolean => name.startsWith("#press|");
 
 /** Whether an app may save what is set there (a form), by its name. */
 export const isFormSetting = (name: string): boolean => SAVED.test(name);
@@ -148,10 +156,11 @@ export function readSetting(el: Element): string | null {
  * Another page's click, here: it shows something and changes nothing, and
  * whoever writes on this page keeps the keyboard.
  */
-function click(el: HTMLElement): void {
+function click(el: HTMLElement, hold: WindowHold | undefined): void {
   const writes = document.activeElement;
   const keeps = writes instanceof HTMLElement && writes.matches("input, textarea, iframe, [contenteditable]") ? writes : null;
-  withoutChanges(() => el.click());
+  hold?.begin();
+  el.click();
   if (!keeps) return;
   const back = (): void => {
     if (keeps.isConnected && document.activeElement !== keeps) keeps.focus({ preventScroll: true });
@@ -164,7 +173,7 @@ function click(el: HTMLElement): void {
  * Set it, as a person does. False when it cannot be yet: the entry is not in
  * the list, or it is turned off.
  */
-export function writeSetting(el: Element, value: string): boolean {
+export function writeSetting(el: Element, value: string, hold?: WindowHold): boolean {
   if (readSetting(el) === value) return true;
   const kind = kindOf(el);
   if (!kind || (el as HTMLInputElement).disabled) return false;
@@ -205,7 +214,7 @@ export function writeSetting(el: Element, value: string): boolean {
     case "open":
     case "pop":
     case "press":
-      click(el as HTMLElement);
+      click(el as HTMLElement, hold);
       return true;
     case "pick":
     case "tab": {

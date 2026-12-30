@@ -218,12 +218,18 @@ For an app this comes by itself, as long as it keeps to the rules above:
   `localStorage`.
   A button that stays pressed (`aria-pressed`) and one that opens a panel over
   the window (`aria-haspopup="dialog"`, and `aria-expanded` while it is open)
-  count as well.
+  count as well. A panel closed by a click beside it on another page stays
+  open where it was opened. What is called "Show values", "Reveal the password"
+  or the like stays on its screen.
 * **Dialogs** follow by themselves: the click that opened one is done again on
-  the other pages, where it can change nothing (`shell/window-clicks.ts`), and
-  they close together. That covers a dialog opened within 3 s of a click that
-  sent no changing request. For any other, or to have it back after a reload in
-  a list that changed, name it: `sharedDialog()` (`core/shared-dialog.ts`), or
+  the other pages, and they close together (`shell/window-clicks.ts`). That
+  covers a dialog that opens within 1.5 s of a click, when that click sends no
+  changing request until 250 ms after. The other page finds the control by its
+  name and its row, waits until nobody works in that window, and the window's
+  app can send no change for 3 s (`shell/window-hold.ts`: `ctx.api`, and
+  `fetch` below the package's `apiPrefix`); a dialog that asks about something
+  else there closes at once. For any other dialog, or to have it back in a list
+  that changed, name it: `sharedDialog()` (`core/shared-dialog.ts`), or
   `ctx.dialog` and `ctx.onDialog`.
 * **A text the app keeps itself**, such as a document, is shared with
   `ctx.shareText(name, field, source)`. `saving()` goes before a save, and what

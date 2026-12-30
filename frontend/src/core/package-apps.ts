@@ -23,6 +23,7 @@ export interface PackageWindow {
   description: string;
   version: string;
   entry: string;
+  apiPrefix?: string | null;
   styles: string[];
   sdk: number;
   singleton?: boolean;
@@ -187,6 +188,7 @@ export function packageAppDefinition(window: PackageWindow): AppDefinition {
     ...(widgets.length ? { widgets } : {}),
     ...(webAppTabs.length ? { webAppTabs } : {}),
     packageVersion: window.version,
+    ...(window.apiPrefix ? { apiPrefix: window.apiPrefix } : {}),
     async mount(ctx) {
       if (window.web) {
         const { mountWebPage } = await loadPart(() => import("./web-window"));

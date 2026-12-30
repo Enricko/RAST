@@ -5,6 +5,7 @@
 //   429 responses may carry a Retry-After header; it is exposed as
 //   ApiError.retryAfterSecs so the UI can show a precise countdown.
 
+import { changeSent } from "./requests";
 import type { FileEntry } from "./types";
 
 export class ApiError extends Error {
@@ -246,6 +247,7 @@ export class ApiClient {
     } = {},
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      changeSent();
       const xhr = new XMLHttpRequest();
       xhr.open("POST", url);
       xhr.setRequestHeader("Content-Type", handlers.contentType || file.type || "application/octet-stream");
