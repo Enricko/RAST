@@ -702,6 +702,40 @@
             "engine": {
               "description": "The app asks to run web apps through the app engine of the host API: make them, build and start them in containers, put them live and give them databases and domains. Needs host API 16: a RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does. An administrator must also allow it in Control Panel.",
               "type": "boolean"
+            },
+            "outlivesRast": {
+              "description": "Whether the app's server goes on while RAST restarts (RAST 0.15.0 or newer).",
+              "type": "boolean"
+            }
+          }
+        },
+        "guests": {
+          "description": "A page for people without an account, at /guest/<app id> once an administrator allows it. It has no session and no part of RAST's API, and reaches the app's server over one WebSocket (docs/APP-PACKAGES.md). A RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to 0.16.0 or newer.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entry",
+            "webSocket"
+          ],
+          "properties": {
+            "entry": {
+              "description": "The page's ES module, in a folder apart from the window's: the folder's files are public.",
+              "$ref": "#/$defs/relativePath",
+              "pattern": "\\.js$"
+            },
+            "styles": {
+              "description": "Its stylesheets, in the same folder.",
+              "type": "array",
+              "maxItems": 4,
+              "items": {
+                "$ref": "#/$defs/relativePath",
+                "pattern": "\\.css$"
+              }
+            },
+            "webSocket": {
+              "description": "The path below apiPrefix that takes the page's WebSocket, none of app.server.webSockets.",
+              "type": "string",
+              "pattern": "^/api/[a-z0-9][a-z0-9-]{0,31}(/[a-z0-9._-]{1,64}){1,4}$"
             }
           }
         }
