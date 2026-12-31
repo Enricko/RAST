@@ -365,7 +365,7 @@ mod tests {
         ] {
             assert_eq!(get(path), Level::Each, "{path}");
         }
-        let body = json!({"paths": ["/a.txt", "/server/etc/passwd"], "destDir": "/"});
+        let body = json!({"paths": ["/a.txt", "/server/etc/hosts"], "destDir": "/"});
         assert_eq!(
             decide(&Method::POST, "/api/files/copy", &[], Some(&body)),
             Level::Each
