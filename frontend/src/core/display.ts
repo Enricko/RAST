@@ -167,10 +167,12 @@ export function setDisplayScale(scale: number): void {
   applyDisplay();
 }
 
-/** Lay the desktop out as on a screen of this size (null: as this one is). */
-export function showStageOf(size: { width: number; height: number } | null): void {
+/** Lay the desktop out as on a screen of this size (null: as this one is); whether that changed it. */
+export function showStageOf(size: { width: number; height: number } | null): boolean {
   shown = size;
+  const before = geometry;
   if (started) applyDisplay();
+  return geometryChanged(before, geometry);
 }
 
 export function onDisplayChange(listener: Listener): () => void {
@@ -192,6 +194,12 @@ export function stageSize(): { width: number; height: number } {
 export function clientToStage(clientX: number, clientY: number): { x: number; y: number } {
   const { factor: f, left = 0, top = 0 } = geometry;
   return { x: (clientX - left) / f, y: (clientY - top) / f };
+}
+
+/** Where a place on the desktop is on the screen. */
+export function stageToClient(x: number, y: number): { x: number; y: number } {
+  const { factor: f, left = 0, top = 0 } = geometry;
+  return { x: x * f + left, y: y * f + top };
 }
 
 /** Convert a getBoundingClientRect() result into desktop coordinates. */

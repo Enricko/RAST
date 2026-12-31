@@ -242,8 +242,8 @@ pub async fn validate(
         let Some((scope, by)) = super::visit::of(&record.session_id) else {
             return Ok(None);
         };
+        let goes_on = super::visit::goes_on(pool, record.user_id, &by, scope.same).await?;
         record.visit = Some(scope);
-        let goes_on = super::visit::goes_on(pool, record.user_id, &by).await?;
         return Ok(goes_on.then_some(record));
     }
 

@@ -3,7 +3,7 @@
 // ring around the field they type in. They move smoothly between the places
 // that arrive, and cost nothing while nobody moves.
 
-import { displayFactor, stageSize } from "../../core/display";
+import { stageSize, stageToClient } from "../../core/display";
 import { h } from "../../core/dom";
 import type { Pointer } from "./line";
 import { SpotFinder, glide, type Box, type Spot } from "./place";
@@ -190,8 +190,8 @@ export class Pointers {
 
   /** A window of this screen lies over what they point at. */
   private behind(hand: Hand): boolean {
-    const factor = displayFactor();
-    const top = document.elementFromPoint(hand.x * factor, hand.y * factor);
+    const { x, y } = stageToClient(hand.x, hand.y);
+    const top = document.elementFromPoint(x, y);
     return top !== null && this.host.windowOf(top) !== (hand.at?.w ?? null);
   }
 

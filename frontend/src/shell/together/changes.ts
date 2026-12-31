@@ -18,7 +18,6 @@ export interface Placement {
   state: WindowState;
   snap?: SnapPlace;
   minimized: boolean;
-  hangs?: true;
 }
 
 export interface WindowChange {
@@ -52,7 +51,6 @@ const same = (a: unknown, b: unknown): boolean => a === b || JSON.stringify(a ??
 function placeOf(window: SavedWindow): Placement {
   const place: Placement = { rect: window.rect, state: window.state, minimized: window.minimized };
   if (window.snap) place.snap = window.snap;
-  if (window.hangs) place.hangs = true;
   return place;
 }
 
@@ -60,7 +58,7 @@ function samePlacement(a: SavedWindow, b: SavedWindow): boolean {
   const [one, other] = [a.rect, b.rect];
   const rect = one === other || (one && other && one.x === other.x && one.y === other.y && one.w === other.w && one.h === other.h);
   const snapped = (snap: SnapPlace | undefined): string => (snap ? [snap.x, snap.y, snap.w, snap.h, snap.group ?? ""].join() : "");
-  return Boolean(rect) && a.state === b.state && a.minimized === b.minimized && !a.hangs === !b.hangs && snapped(a.snap) === snapped(b.snap);
+  return Boolean(rect) && a.state === b.state && a.minimized === b.minimized && snapped(a.snap) === snapped(b.snap);
 }
 
 function viewDifference(was: SavedWindow, now: SavedWindow, change: WindowChange): void {
@@ -128,10 +126,9 @@ function withView(window: SavedWindow, scroll: ScrollPosition[], fields: FieldTe
 }
 
 function placed(window: SavedWindow, place: Placement): SavedWindow {
-  const { snap: _, hangs: __, ...rest } = window;
+  const { snap: _, ...rest } = window;
   const next: SavedWindow = { ...rest, rect: place.rect, state: place.state, minimized: place.minimized };
   if (place.snap) next.snap = place.snap;
-  if (place.hangs) next.hangs = true;
   return next;
 }
 

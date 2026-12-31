@@ -435,6 +435,11 @@ impl Inside {
             .or_else(|| message.get("k"))
             .or_else(|| message.pointer("/at/w"))
             .and_then(Value::as_str);
+        // What is typed, or pointed at, in a window; not that it moves.
+        let inside = matches!(
+            message["t"].as_str(),
+            Some("text" | "in" | "saved" | "forget" | "at")
+        );
         for person in &self.people {
             let hears = match to {
                 To::Everyone => true,
@@ -442,7 +447,9 @@ impl Inside {
                 To::Watching(from) => person.who.p != from && person.who.visible,
             };
             let shut = about.is_some_and(|key| {
-                person.is_shut(closed::window_of(key))
+                let window = closed::window_of(key);
+                person.is_shut(window)
+                    || (inside && person.closed.contains(window))
                     || (person.is_limited() && closed::is_server_text(key))
             });
             if hears && !shut {
@@ -1639,6 +1646,7 @@ mod tests {
         assert_eq!(room.sight(b, "w-cp"), Sight::Open);
         assert_eq!(room.sight(b, "w-new"), Sight::Open);
         room.grab(a, "w-rr".into());
+        room.typing(a, Some("w-rr/input|Password|0"));
         room.typing(a, Some("w-cp/path|/server/etc|0"));
         let got = heard(&out).await;
         assert_eq!(kinds(&got), ["all", "grab", "in"]);

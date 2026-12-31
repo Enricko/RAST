@@ -48,8 +48,6 @@ export interface SavedWindow {
   minimized: boolean;
   /** The snap layout slot when `state` is "snapped". */
   snap?: SnapPlace;
-  /** Somebody put it partly off the desktop: it stays there on every screen. */
-  hangs?: true;
   /** Scroll positions and typed text inside the window. */
   view?: WindowView;
   /** Dialogs open in the window, with what was typed in them. */
@@ -75,10 +73,24 @@ export interface SessionUpdate {
   origin?: string | null;
 }
 
+/**
+ * Places are whole pixels. A window somebody put partly off the desktop is
+ * saved half a pixel further to the right: that says it stays there on every
+ * screen, and every version of RAST reads it as the same place.
+ */
+const HANGS = 0.5;
+
+/** A place as it is saved. */
+export function savedRect(rect: WindowRect, hangs: boolean): WindowRect {
+  return { x: Math.round(rect.x) + (hangs ? HANGS : 0), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h) };
+}
+
 export function placementOf(window: SavedWindow): WindowPlacement {
-  const placement: WindowPlacement = { rect: window.rect, state: window.state, minimized: window.minimized };
+  const { rect } = window;
+  const hangs = rect !== null && !Number.isInteger(rect.x);
+  const placement: WindowPlacement = { rect: rect && { ...rect, x: Math.floor(rect.x) }, state: window.state, minimized: window.minimized };
+  if (hangs) placement.hangs = true;
   if (window.state === "snapped" && window.snap) placement.snap = { ...window.snap };
-  if (window.hangs) placement.hangs = true;
   return placement;
 }
 

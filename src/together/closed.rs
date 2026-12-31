@@ -117,9 +117,18 @@ pub fn changes_for(
 ) -> SessionChanges {
     let mut changes = changes.clone();
     if scope.same {
+        // (A key may be there more than once: what one of them opens counts for all.)
+        let theirs: HashSet<String> = changes
+            .windows
+            .iter()
+            .filter(|window| {
+                let app = window.app_id.as_deref();
+                closed.contains(&window.key) || app.is_some_and(|app| !opens(scope, app))
+            })
+            .map(|window| window.key.clone())
+            .collect();
         for window in &mut changes.windows {
-            let app = window.app_id.as_deref();
-            if closed.contains(&window.key) || app.is_some_and(|app| !opens(scope, app)) {
+            if theirs.contains(&window.key) {
                 window.params = None;
                 window.scroll.clear();
                 window.fields.clear();
@@ -286,6 +295,7 @@ mod tests {
                  "fields": [{"field": "name", "value": "x"}],
                  "place": {"rect": null, "state": "maximized", "minimized": false}},
                 {"key": "new", "appId": "remote", "params": {"n": 1}},
+                {"key": "new", "params": {"n": 2}, "fields": [{"field": "name", "value": "y"}]},
             ],
         }))
         .unwrap();
@@ -295,6 +305,7 @@ mod tests {
             json!({"windows": [
                 {"key": "cp", "place": {"rect": null, "state": "maximized", "minimized": false}},
                 {"key": "new", "appId": "remote"},
+                {"key": "new"},
             ]})
         );
     }

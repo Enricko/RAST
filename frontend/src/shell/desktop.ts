@@ -75,6 +75,7 @@ import {
   loadSession,
   newWindowKey,
   placementOf,
+  savedRect,
   storableParams,
   type SavedSession,
   type SavedWindow,
@@ -730,7 +731,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       appId,
       rect:
         rect && rect.w > 0 && rect.h > 0
-          ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h) }
+          ? savedRect(rect, placement.hangs ?? false)
           : null,
       state: placement.state,
       minimized: placement.minimized,
@@ -739,7 +740,6 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       const { x, y, w, h: height, group } = placement.snap;
       entry.snap = group ? { x, y, w, h: height, group } : { x, y, w, h: height };
     }
-    if (placement.hangs && entry.rect) entry.hangs = true;
     const params = windowParams.get(id);
     if (params !== undefined) entry.params = params;
     const view = windowViews.get(id)?.capture();
@@ -771,7 +771,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       version: 1,
       windows,
       focused,
-      stage: { w: Math.max(1, Math.round(stage.width)), h: Math.max(1, Math.round(stage.height)) },
+      // (That of the account's own desktop: not of a phone, nor of a visitor's page.)
+      stage: me.visit || wm.isMobile ? null : { w: Math.max(1, Math.round(stage.width)), h: Math.max(1, Math.round(stage.height)) },
     };
     const dialogs = desktopDialogs.capture();
     if (dialogs) session.dialogs = dialogs;
@@ -1954,11 +1955,11 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   /** Lay the desktop out as on a screen of this size: every window where it is there. */
   function showScreen(size: { width: number; height: number }): void {
-    const places = wm.list().map(({ id }) => [id, sessionPlacement(id)] as const);
-    showStageOf(size);
-    for (const [id, place] of places) {
+    const places = wm.list().map(({ id, minimized }) => [id, sessionPlacement(id), minimized] as const);
+    if (!showStageOf(size)) return;
+    for (const [id, place, minimized] of places) {
       if (!place) continue;
-      wm.arrange(id, place);
+      wm.arrange(id, ownScreen() ? { ...place, minimized } : place);
       rememberPlace(id, place);
     }
   }

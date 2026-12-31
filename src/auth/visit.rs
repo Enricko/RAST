@@ -102,11 +102,18 @@ pub enum Maker {
     App(String),
 }
 
-/// Whether whoever made a visit of this account still may.
-pub async fn goes_on(pool: &sqlx::SqlitePool, user_id: i64, by: &Maker) -> AppResult<bool> {
+/// Whether whoever made a visit of this account still may (`same`: one with
+/// all the account has).
+pub async fn goes_on(
+    pool: &sqlx::SqlitePool,
+    user_id: i64,
+    by: &Maker,
+    same: bool,
+) -> AppResult<bool> {
     match by {
-        Maker::Session(session) => super::session::goes_on(pool, session).await,
-        Maker::App(app) => window::consented(pool, user_id, app, window::VISITS).await,
+        Maker::Session(session) => Ok(!same && super::session::goes_on(pool, session).await?),
+        Maker::App(app) => Ok(window::consented(pool, user_id, app, window::VISITS).await?
+            && (!same || window::consented(pool, user_id, app, window::SAME).await?)),
     }
 }
 
@@ -350,20 +357,28 @@ pub fn keep_of_app(app: &str, ids: &[String]) -> (Vec<AppView>, Vec<String>) {
     (views, sessions)
 }
 
-/// Who made the visits there are, by account.
-pub fn makers() -> Vec<(i64, Maker)> {
-    let mut makers: Vec<(i64, Maker)> = all()
+/// Who made the visits there are, by account, and whether with all it has.
+pub fn makers() -> Vec<(i64, Maker, bool)> {
+    let mut makers: Vec<(i64, Maker, bool)> = all()
         .values()
-        .map(|visit| (visit.user_id, visit.by.clone()))
+        .map(|visit| {
+            (
+                visit.user_id,
+                visit.by.clone(),
+                visit.rights == Rights::Same,
+            )
+        })
         .collect();
     makers.sort();
     makers.dedup();
     makers
 }
 
-/// Ends what this one made for the account.
-pub fn end_by(user_id: i64, by: &Maker) -> Vec<Ended> {
-    end_where(|visit| visit.user_id == user_id && visit.by == *by)
+/// Ends what this one made for the account: those with all it has, or the others.
+pub fn end_by(user_id: i64, by: &Maker, same: bool) -> Vec<Ended> {
+    end_where(|visit| {
+        visit.user_id == user_id && visit.by == *by && (visit.rights == Rights::Same) == same
+    })
 }
 
 /// Visits nobody keeps any more.
@@ -661,7 +676,8 @@ mod tests {
             .collect();
         assert_eq!(names, ["Dewi"]);
         assert_eq!(end_of_app("some-app", None, Some(9004)).len(), 1);
-        assert_eq!(end_by(9004, &by("another-app")).len(), 1);
+        assert_eq!(end_by(9004, &by("another-app"), false).len(), 0);
+        assert_eq!(end_by(9004, &by("another-app"), true).len(), 1);
     }
 
     #[test]

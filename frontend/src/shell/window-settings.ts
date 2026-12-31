@@ -83,11 +83,14 @@ const choicesOf = (group: Element, kind: "pick" | "tab"): Element[] => Array.fro
 const chosenIn = (group: Element, kind: "pick" | "tab"): Element | undefined =>
   choicesOf(group, kind).find((one) => one.getAttribute(kind === "pick" ? "aria-checked" : "aria-selected") === "true");
 
+/** Parts of a window that are this page's own: nothing is told of them, and nobody else sets something there. */
+const APART = '[data-sync="off"], [data-looks="own"], .xterm';
+
 /** What `target`, which a person used, sets (null: nothing that is followed). */
 export function settingAt(target: EventTarget | null, root: Element): Element | null {
   if (!(target instanceof Element)) return null;
   const el = target.closest('input, select, [role="radio"], [role="tab"], summary, [aria-expanded], [aria-haspopup="dialog"], [aria-pressed]');
-  if (!el || !root.contains(el) || el.closest('[data-sync="off"], [data-looks="own"], .xterm')) return null;
+  if (!el || !root.contains(el) || el.closest(APART)) return null;
   if (el.matches('[role="radio"]')) return el.closest(FIND.pick);
   if (el.matches('[role="tab"]')) return el.closest(FIND.tab);
   if (el.matches("summary")) return el.parentElement instanceof HTMLDetailsElement ? el.parentElement : null;
@@ -124,7 +127,7 @@ export function settingName(el: Element, root: Element): string | null {
 export function findSetting(root: Element, name: string): Element | null {
   const kind = /^#(\w+)\|/.exec(name)?.[1] as Kind | undefined;
   if (!kind || !(kind in FIND)) return null;
-  for (const el of root.querySelectorAll(FIND[kind])) if (settingName(el, root) === name) return el;
+  for (const el of root.querySelectorAll(FIND[kind])) if (settingName(el, root) === name && !el.closest(APART)) return el;
   return null;
 }
 

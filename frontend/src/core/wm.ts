@@ -143,6 +143,8 @@ interface WindowRecord {
   desktopPlacement: Omit<WindowPlacement, "minimized"> | null;
   /** Its own place is partly off the desktop because somebody put it there. */
   hangs: boolean;
+  /** Where somebody put it, while this screen is too small for that place. */
+  wanted: WindowRect | null;
   defaultSize: { w: number; h: number };
   resizeCallbacks: Set<() => void>;
   closeCallbacks: Set<() => void>;
@@ -342,6 +344,7 @@ export class WindowManager {
       maximizeButton,
       desktopPlacement: null,
       hangs: false,
+      wanted: null,
       defaultSize: app.defaultSize ?? DEFAULT_SIZE,
       resizeCallbacks: new Set(),
       closeCallbacks: new Set(),
@@ -908,7 +911,7 @@ export class WindowManager {
         hangs,
       };
     }
-    return { rect: this.rectOf(record), state: "normal", hangs };
+    return { rect: record.wanted ? { ...record.wanted } : this.rectOf(record), state: "normal", hangs };
   }
 
   /** Show a window at a saved placement (desktop-sized screens). */
@@ -984,17 +987,28 @@ export class WindowManager {
       this.setRect(record, { x: 0, y: 0, w: bounds.w, h: bounds.h });
       return;
     }
-    // Keep windows reachable after a viewport resize.
-    const rect = this.rectOf(record);
-    const next = record.hangs ? this.inReach(rect) : this.whole(rect);
-    if (!sameBox(next, rect)) this.setRect(record, next);
+    // Within reach here, and back at its own place once that is there again.
+    const rect = record.wanted ?? this.rectOf(record);
+    const next = this.fits(rect) || (record.hangs && this.mayHang(rect)) ? rect : this.whole(rect);
+    if (!sameBox(next, this.rectOf(record))) this.setRect(record, next);
+    record.wanted = sameBox(next, rect) ? null : rect;
   }
 
   /** Somebody moved or resized a window here: whether it hangs over the edge now. */
   private settled(record: WindowRecord): void {
-    if (this.isMobile || record.maximized || record.snap) return;
-    const rect = this.rectOf(record);
-    record.hangs = !sameBox(this.whole(rect), rect);
+    if (this.isMobile || record.maximized || record.snap || record.wanted) return;
+    record.hangs = !this.fits(this.rectOf(record));
+  }
+
+  /** Whether all of a window shows here (it may touch the edges). */
+  private fits(rect: WindowRect): boolean {
+    const bounds = this.bounds();
+    return rect.x >= 0 && rect.y >= 0 && rect.x + rect.w <= bounds.w && rect.y + rect.h <= bounds.h;
+  }
+
+  /** Whether a window may be there on this screen: its title bar within reach, and no wider than fits. */
+  private mayHang(rect: WindowRect): boolean {
+    return sameBox(this.inReach(rect), rect) && rect.w + Math.min(0, rect.x) <= this.bounds().w;
   }
 
   /** As far as a window may be dragged: its title bar stays within reach. */
@@ -1055,6 +1069,7 @@ export class WindowManager {
   }
 
   private setRect(record: WindowRecord, rect: WindowRect): void {
+    record.wanted = null;
     record.el.style.left = `${Math.round(rect.x)}px`;
     record.el.style.top = `${Math.round(rect.y)}px`;
     record.el.style.width = `${Math.round(rect.w)}px`;

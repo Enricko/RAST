@@ -16206,7 +16206,22 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
         let (status, body) = does(method, path, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
     }
+    let logs = does("GET", "/api/logs?limit=20", None).await.1.to_string();
+    assert!(
+        logs.contains("Eko, with the same access as the account")
+            || logs.contains("Eko (), with the same access as the account"),
+        "{logs}"
+    );
+    // The consent counts at every request, also when it went while they came in.
+    let (_, made) = same().await;
+    let (_, headers, _) = enter(made["ticket"].clone()).await;
+    let late = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    assert_eq!(me(late.clone()).await.0, StatusCode::OK);
+    let forget = "DELETE FROM window_consents WHERE app_id = 'visits-same'";
+    sqlx::query(forget).execute(&server.state.db).await.unwrap();
+    assert_eq!(me(late).await.0, StatusCode::UNAUTHORIZED);
     // Taken back, whoever has it is out; others may come in as before.
+    allow_window(&server, &chief, "remote", "visits-same", ADMIN_PASSWORD, "").await;
     assert_eq!(back("visits-same").await, StatusCode::OK);
     assert_eq!(me(visitor.clone()).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(says().await.1, json!({"allowed": true, "same": false}));
