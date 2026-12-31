@@ -260,6 +260,7 @@ async fn start(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<
 }
 
 async fn stop(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    state.cli.close(&state, state.code.program(), user.id);
     match state.code.stop(user.id).await {
         Ok(()) => Ok(Json(json!({}))),
         Err(refused) if refused.code == "off" => Ok(Json(json!({}))),

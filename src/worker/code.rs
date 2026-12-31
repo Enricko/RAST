@@ -389,6 +389,7 @@ impl CodeLauncher {
             let dir = self.prepare_dir(owner, &home, &shares)?;
             let _ = std::fs::remove_file(&socket);
             let server_mysql = self.server_mysql_dir(owner, &home);
+            let cli = crate::cli::mounts(&self.data_dir, self.program, owner);
             let run = run_args(RunSpec {
                 program: self.program,
                 kvm_group,
@@ -407,6 +408,7 @@ impl CodeLauncher {
                 network,
                 limits,
                 shares: &shares,
+                cli: cli.as_ref().map_or(&[], |mounts| mounts.as_slice()),
                 server_mysql: server_mysql.as_deref(),
                 image: &self.sandbox.image,
             });
@@ -662,6 +664,8 @@ struct RunSpec<'a> {
     limits: Limits,
     /// Shared folders and where they are on the server.
     shares: &'a [(ShareMount, PathBuf)],
+    /// [`crate::cli::mounts`].
+    cli: &'a [(PathBuf, &'static str)],
     /// [`CodeLauncher::server_mysql_dir`].
     server_mysql: Option<&'a Path>,
     image: &'a str,
@@ -845,6 +849,10 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
             false,
         ),
     ];
+    // RAST's command line: the socket's folder and the command, both read-only.
+    for (source, target) in spec.cli {
+        mounts.push(mount(source, Path::new(target), true));
+    }
     if let Some(dir) = spec.server_mysql {
         let target = Path::new(crate::server_mysql::phpmyadmin::MOUNT);
         mounts.push(mount(dir, target, true));
@@ -1128,6 +1136,7 @@ mod tests {
                 network,
                 limits,
                 shares: &[],
+                cli: &[],
                 server_mysql: None,
                 image: "rast-shell:123",
             })
@@ -1485,6 +1494,7 @@ mod tests {
                 cpus: Some(2),
             },
             shares: &shares,
+            cli: &[],
             server_mysql: None,
             image: "rast-shell:123",
         })
@@ -1587,6 +1597,7 @@ mod tests {
                 cpus: Some(6),
             },
             shares: &[],
+            cli: &[],
             server_mysql: None,
             image: "rast-shell:123",
         })
@@ -1669,6 +1680,7 @@ mod tests {
             network: true,
             limits: Limits::NONE,
             shares: &[],
+            cli: &[],
             server_mysql: Some(&made),
             image: "rast-shell:123",
         });

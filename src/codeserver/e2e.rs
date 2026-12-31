@@ -1661,3 +1661,34 @@ async fn phpmyadmin_needs_mysql_which_stays_switched_on() {
     );
     assert!(!switched_on(&rig.state, &MYSQL, boss_id).await.unwrap());
 }
+
+/// RAST AI 2's window keeps the person's VS Code, where its chats work; other
+/// programs do not go on for it.
+#[tokio::test]
+async fn the_chats_window_keeps_vs_code_running() {
+    use super::workspaces::{unused, CHATS_APP};
+    let rig = Rig::start().await;
+    let (_, boss) = rig.login("boss").await;
+    let later = tokio::time::Instant::now() + super::WINDOW_CLOSED_STOP * 2;
+    let why = |program: &'static Program| {
+        let workspaces = match program.id {
+            "code" => rig.state.code.clone(),
+            _ => rig.state.editor.clone(),
+        };
+        let state = rig.state.clone();
+        async move {
+            workspaces.touch(boss);
+            unused(&state, &workspaces, boss, later).await
+        }
+    };
+    assert_eq!(why(&CODE).await, Some("its window was closed"));
+    let session = json!({"version": 1, "windows": [{"key": "w-1", "appId": CHATS_APP}]});
+    sqlx::query("INSERT INTO desktop_sessions (user_id, state, updated_at) VALUES (?, ?, 1)")
+        .bind(boss)
+        .bind(session.to_string())
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+    assert_eq!(why(&CODE).await, None);
+    assert_eq!(why(&EDITOR).await, Some("its window was closed"));
+}

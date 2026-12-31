@@ -19,6 +19,7 @@ pub mod appearance;
 pub mod apps;
 pub mod auth;
 pub mod backup;
+pub mod cli;
 pub mod code;
 pub mod dbstudio;
 pub mod desktop;
@@ -62,7 +63,34 @@ pub fn router(state: AppState) -> Router {
 /// access checks as RAST's own: an app package's API served in the same
 /// program (RAST AI's tests mount `/api/ai/*` this way).
 pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
-    let protected: Router<AppState> = Router::new()
+    let protected = signed_in(&state, extra)
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .merge(public_routes())
+        .merge(protected)
+        .fallback(server::static_files)
+        // Control Panel → Security → Auto Block: blocked addresses get 403.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::security::autoblock::guard,
+        ))
+        .layer(middleware::from_fn_with_state(state.clone(), one_session))
+        .layer(middleware::from_fn(crate::encoding::compress_json))
+        .layer(middleware::map_response(says_rast))
+        .with_state(state)
+}
+
+/// The same signed-in routes for requests that are an account's already (its
+/// [`crate::auth::AuthUser`] is in the request): the command line of its
+/// workspace ([`crate::cli`]). Never reachable from the network.
+pub fn router_for_accounts(state: AppState) -> Router {
+    signed_in(&state, Router::new()).with_state(state)
+}
+
+/// Every signed-in route with the rules about apps, without the sign-in.
+fn signed_in(state: &AppState, extra: Router<AppState>) -> Router<AppState> {
+    Router::new()
         .merge(auth::routes())
         .merge(users::routes())
         .merge(settings::routes())
@@ -84,6 +112,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(docker::routes())
         .merge(terminal::routes())
         .merge(code::routes())
+        .merge(cli::routes())
         .merge(crate::circuit::routes())
         .merge(android::routes())
         .merge(mysql::routes())
@@ -181,21 +210,6 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
             state.clone(),
             crate::access::middleware::enforce_app_policy,
         ))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
-
-    Router::new()
-        .merge(public_routes())
-        .merge(protected)
-        .fallback(server::static_files)
-        // Control Panel → Security → Auto Block: blocked addresses get 403.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::security::autoblock::guard,
-        ))
-        .layer(middleware::from_fn_with_state(state.clone(), one_session))
-        .layer(middleware::from_fn(crate::encoding::compress_json))
-        .layer(middleware::map_response(says_rast))
-        .with_state(state)
 }
 
 /// Every answer says that RAST gives it, also through a web server in front

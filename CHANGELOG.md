@@ -11,6 +11,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **RAST has a command line in VS Code.** Type `rast` in its terminal: `rast files find
+  invoice`, `rast docker logs web --tail 50`, `rast monitor now`. The AI programs that
+  work there, such as Claude Code and Codex, can use it too, and read about an app only
+  when they need it. What changes something waits on a card on your desktop until you
+  allow it, once or for an hour; what reaches further (accounts, settings, security,
+  software, deleting) is asked about every time, and sign-ins and shells stay closed.
+  Apps from App Center can bring commands of their own ([docs/CLI.md](docs/CLI.md)).
 - **Somebody you invite can have the same access as you.** For an invitation of
   RAST Remote you can choose "Everything, the same as me": the person then sees
   your desktop as you do, with every app and setting, and on an administrator's

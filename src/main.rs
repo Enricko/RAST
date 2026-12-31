@@ -1226,6 +1226,10 @@ async fn serve(
     // Resource Monitor's GPU panel: its own task and cache.
     rast::monitor::gpu::spawn(state.clone());
     let app = rast::api::router(state.clone());
+    // The command line of the accounts' workspaces.
+    state
+        .cli
+        .attach(rast::api::router_for_accounts(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| {
         format!(

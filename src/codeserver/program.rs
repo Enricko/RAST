@@ -354,6 +354,13 @@ impl Program {
         format!("rast.{}.shares", self.id)
     }
 
+    /// Its workspace has RAST's command line ([`crate::cli`]): VS Code's, for
+    /// its terminals and the AI programs in it. RAST Code brings a `rast` of
+    /// its own.
+    pub fn has_cli(&self) -> bool {
+        self.launch == Launch::CodeServer
+    }
+
     /// The worker's socket, next to `worker.sock`.
     pub fn control_socket(&self, worker_socket: &Path) -> PathBuf {
         worker_socket.with_file_name(format!("{}.sock", self.id))

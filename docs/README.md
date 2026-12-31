@@ -21,6 +21,7 @@ Everything about RAST, by what you want to do. New here? Start with the
 | [Mail](MAIL.md) | Mail on your own domain: receiving, sending, DNS records |
 | [MySQL and phpMyAdmin](MYSQL.md) | Each account's own MySQL server and phpMyAdmin from App Center: how RAST runs them, the API |
 | [Terminal](TERMINAL.md) | Root shells for administrators, sandboxed shells for others, the root helper |
+| [Command line](CLI.md) | `rast` in VS Code's terminal and for AI programs: what it reaches, what the person is asked, an app package's commands |
 | [VS Code](VSCODE.md) | VS Code (code-server) from App Center: who can use it, its sandbox, updates, safety notes |
 | [RAST Code](RAST-CODE.md) | RAST Pro's code editor: who can use it, its server program and sandbox |
 | [Wallpapers](WALLPAPERS.md) | The bundled wallpapers and their licences |

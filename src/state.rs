@@ -72,6 +72,8 @@ pub struct AppState {
     /// The server side of the accounts' RAST Code
     /// ([`crate::codeserver::EDITOR`]).
     pub editor: Arc<crate::codeserver::Workspaces>,
+    /// RAST's command line in the accounts' workspaces.
+    pub cli: Arc<crate::cli::Cli>,
 }
 
 impl AppState {
@@ -202,6 +204,7 @@ impl AppState {
                 &crate::codeserver::EDITOR,
                 &config_worker_socket,
             ),
+            cli: Arc::default(),
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);

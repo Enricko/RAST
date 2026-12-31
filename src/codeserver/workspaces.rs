@@ -24,6 +24,10 @@ use crate::{
 /// How often idle workspaces are looked for.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 
+/// The app whose windows are VS Code's too: the `assistant` package's coding
+/// agents work in the person's VS Code, and go on while its window is there.
+pub const CHATS_APP: &str = "assistant";
+
 /// Reasons to stop that the worker's list alone gives.
 const UPDATED: &str = "the package was updated";
 const ENDED: &str = "not running anymore";
@@ -214,6 +218,8 @@ impl Workspaces {
             Vec::new()
         };
         let limits = self.limits_of(state, user.role).await;
+        // The workspace mounts the folder of its command line.
+        state.cli.listen(state, self.program, user.id);
         let started = self
             .client
             .start(user.id, &name, &version, network, shares, limits)
@@ -479,6 +485,12 @@ pub(super) async fn look_after(
             .await
             .is_some_and(|applied| applied.failed == 0);
     }
+    let running: Vec<i64> = listed
+        .iter()
+        .filter(|workspace| workspace.running)
+        .map(|workspace| workspace.owner)
+        .collect();
+    state.cli.keep(state, workspaces.program(), &running);
     for workspace in &listed {
         let owner = workspace.owner;
         let why = reason_to_stop(state, workspaces, workspace).await;
@@ -487,6 +499,7 @@ pub(super) async fn look_after(
             let program = workspaces.program().name;
             tracing::info!(user = owner, why, program, "stopping a workspace");
             let _ = workspaces.stop(owner).await;
+            state.cli.close(state, workspaces.program(), owner);
         }
     }
     if workspaces.program().stop == StopWhen::Manual {
@@ -571,7 +584,12 @@ pub(super) async fn unused(
             (!switched_on(state, program, owner).await.ok()?).then_some("switched off")
         }
         StopWhen::WindowClosed(grace) => {
-            if window_open(state, owner, program.app_id).await.ok()? {
+            let mut open = window_open(state, owner, program.app_id).await.ok()?;
+            // RAST AI 2 shows its chats in the person's VS Code.
+            if program.id == CODE.id && !open {
+                open = window_open(state, owner, CHATS_APP).await.ok()?;
+            }
+            if open {
                 // The time without a window counts from the last look that
                 // saw one.
                 workspaces.touch_at(owner, now);
@@ -625,6 +643,7 @@ pub async fn stop_for(state: &AppState, owner: i64) {
         &state.dbstudio,
         &state.editor,
     ] {
+        state.cli.close(state, workspaces.program(), owner);
         match workspaces.stop(owner).await {
             Ok(()) => {}
             Err(refused) if refused.code == "off" => {}
@@ -638,7 +657,7 @@ pub async fn stop_for(state: &AppState, owner: i64) {
 
 /// Whether an account may use the program now (active, granted the app); an
 /// error when that cannot be told.
-pub(super) async fn may_use(state: &AppState, program: &Program, user_id: i64) -> AppResult<bool> {
+pub(crate) async fn may_use(state: &AppState, program: &Program, user_id: i64) -> AppResult<bool> {
     let Some(user) = account(state, user_id).await? else {
         return Ok(false);
     };
