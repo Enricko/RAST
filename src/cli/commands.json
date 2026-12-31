@@ -1,0 +1,86 @@
+[
+  {"name": "files", "app": "files", "about": "Home, shared folders (/shared) and Server (/server)", "commands": [
+    {"name": "ls", "args": "[path=/] --page=<n>", "about": "List a folder", "do": "GET /api/files", "kinds": {"page": "number"}, "set": {"perPage": 200},
+     "show": {"rows": "items", "columns": ["kind", "size:size", "modifiedAt:time", "name"]}},
+    {"name": "cat", "args": "<path>", "about": "Print a text file", "do": "GET /api/files/text", "show": {"text": "content"}},
+    {"name": "find", "args": "<words> [path=/]", "about": "Search by name in a folder and below", "do": "GET /api/files/search", "as": {"words": "q"},
+     "show": {"rows": "items", "columns": ["kind", "size:size", "path"]}},
+    {"name": "stat", "args": "<path>", "about": "One file or folder", "do": "GET /api/files/stat"},
+    {"name": "roots", "about": "Home, shared folders and Server, as far as this account has them", "do": "GET /api/files/roots",
+     "show": {"rows": ".", "columns": ["path", "kind", "perms"]}},
+    {"name": "usage", "about": "Space used and left", "do": "GET /api/files/usage", "show": {"columns": ["usedBytes:size", "quotaBytes:size", "trashBytes:size"]}},
+    {"name": "mkdir", "args": "<path>", "about": "Make a folder", "do": "POST /api/files/mkdir", "show": {"done": "made"}},
+    {"name": "cp", "args": "<paths...> --to=<folder>", "about": "Copy", "do": "POST /api/files/copy", "as": {"to": "destDir"}, "kinds": {"to": "path"}, "job": true, "show": {"done": "copied"}},
+    {"name": "mv", "args": "<paths...> --to=<folder>", "about": "Move", "do": "POST /api/files/move", "as": {"to": "destDir"}, "kinds": {"to": "path"}, "job": true, "show": {"done": "moved"}},
+    {"name": "rename", "args": "<path> <name>", "about": "Rename", "do": "POST /api/files/rename", "as": {"name": "newName"}, "show": {"done": "renamed"}},
+    {"name": "rm", "args": "<paths...>", "about": "Move to the recycle bin", "do": "POST /api/files/delete", "job": true, "show": {"done": "in the recycle bin"}},
+    {"name": "zip", "args": "<paths...>", "about": "Pack into a new zip beside the first one", "do": "POST /api/files/compress", "job": true, "show": {"columns": ["path"]}},
+    {"name": "unzip", "args": "<path>", "about": "Unpack an archive beside itself", "do": "POST /api/files/extract", "job": true, "show": {"columns": ["path"]}},
+    {"name": "trash", "about": "What is in the recycle bin", "do": "GET /api/files/trash", "show": {"rows": "items", "columns": ["id", "kind", "originalPath", "deletedAt:time"]}},
+    {"name": "restore", "args": "<ids...>", "about": "Bring back from the recycle bin", "do": "POST /api/files/trash/restore", "show": {"done": "restored"}}
+  ]},
+  {"name": "links", "app": "files", "about": "Share links to files", "commands": [
+    {"name": "ls", "about": "This account's share links", "do": "GET /api/links", "show": {"rows": "items", "columns": ["id", "path", "url", "expiresAt:time", "downloads"]}},
+    {"name": "add", "args": "<path> [hours=24]", "about": "Share a file or folder with anybody who has the link", "do": "POST /api/links", "as": {"hours": "expiresInHours"}, "kinds": {"hours": "number"}, "show": {"columns": ["link.url", "link.expiresAt:time"]}},
+    {"name": "rm", "args": "<id>", "about": "Stop a share link", "do": "DELETE /api/links/{id}", "show": {"done": "stopped"}}
+  ]},
+  {"name": "docker", "app": "applications", "about": "Containers, images and volumes of this server", "commands": [
+    {"name": "ls", "about": "Every container", "do": "GET /api/docker/containers", "show": {"rows": "items", "columns": ["name", "state", "status", "image"]}},
+    {"name": "stats", "about": "CPU and memory of the running ones", "do": "GET /api/docker/stats", "show": {"rows": "items", "columns": ["name", "cpuPercent:percent", "memoryBytes:size", "memoryLimitBytes:size"]}},
+    {"name": "logs", "args": "<container> --tail=<lines>", "about": "The last lines a container wrote", "do": "GET /api/docker/containers/{container}/logs", "kinds": {"tail": "number"}, "show": {"rows": "lines", "columns": ["ts", "message"]}},
+    {"name": "show", "args": "<container>", "about": "Everything about a container, its environment included", "do": "GET /api/docker/containers/{container}"},
+    {"name": "start", "args": "<container>", "about": "Start", "do": "POST /api/docker/containers/{container}/start", "show": {"done": "started"}},
+    {"name": "stop", "args": "<container>", "about": "Stop", "do": "POST /api/docker/containers/{container}/stop", "show": {"done": "stopped"}},
+    {"name": "restart", "args": "<container>", "about": "Restart", "do": "POST /api/docker/containers/{container}/restart", "show": {"done": "restarted"}},
+    {"name": "images", "about": "Images on this server", "do": "GET /api/docker/images", "show": {"rows": "items", "columns": ["reference", "size", "inUse", "usedBy"]}},
+    {"name": "volumes", "about": "Volumes on this server", "do": "GET /api/docker/volumes", "show": {"rows": "items", "columns": ["name", "inUse", "usedBy"]}},
+    {"name": "pull", "args": "<image>", "about": "Fetch an image", "do": "POST /api/docker/images/pull", "job": true, "show": {"done": "fetched"}}
+  ]},
+  {"name": "apps", "app": "applications", "about": "Apps made of containers (compose)", "commands": [
+    {"name": "ls", "about": "The apps and how they are", "do": "GET /api/apps", "show": {"rows": "items", "columns": ["id", "name", "status", "lastError"]}},
+    {"name": "logs", "args": "<id> --tail=<lines>", "about": "The last lines an app wrote", "do": "GET /api/apps/{id}/logs", "kinds": {"tail": "number"}, "show": {"rows": "lines", "columns": ["ts", "message"]}},
+    {"name": "history", "args": "<id>", "about": "What was deployed when", "do": "GET /api/apps/{id}/history", "show": {"rows": "items", "columns": ["createdAt:time", "action", "status", "detail"]}},
+    {"name": "start", "args": "<id>", "about": "Start", "do": "POST /api/apps/{id}/start", "job": true, "show": {"done": "started"}},
+    {"name": "stop", "args": "<id>", "about": "Stop", "do": "POST /api/apps/{id}/stop", "job": true, "show": {"done": "stopped"}},
+    {"name": "restart", "args": "<id>", "about": "Restart", "do": "POST /api/apps/{id}/restart", "job": true, "show": {"done": "restarted"}}
+  ]},
+  {"name": "monitor", "app": "monitor", "about": "How busy the server is", "commands": [
+    {"name": "now", "about": "CPU, memory and load right now", "do": "GET /api/monitor/snapshot", "show": {"columns": ["host.cpuPercent:percent", "host.loadAvg", "host.memoryUsed:size", "host.memoryTotal:size", "host.swapUsed:size", "host.processCount", "host.uptimeSecs"]}},
+    {"name": "disks", "about": "Disks and how full they are", "do": "GET /api/monitor/snapshot", "show": {"rows": "disks", "columns": ["mount", "used:size", "total:size", "percent:percent"]}},
+    {"name": "programs", "about": "What services, containers and accounts use (administrators)", "do": "GET /api/monitor/programs", "show": {"rows": "items", "columns": ["sort", "name", "cpuPercent:percent", "memoryBytes:size"]}},
+    {"name": "containers", "about": "What containers use", "do": "GET /api/monitor/containers"}
+  ]},
+  {"name": "packages", "app": "packages", "about": "App Center: apps and runtimes", "commands": [
+    {"name": "ls", "about": "What there is, installed or not", "do": "GET /api/packages", "show": {"rows": "packages", "columns": ["id", "defaultVersion", "latest.version", "updateState"]}},
+    {"name": "check", "about": "Look for new versions now", "do": "POST /api/packages/check", "show": {"done": "checked"}},
+    {"name": "install", "args": "<id> <version>", "about": "Install a version", "do": "POST /api/packages/{id}/install", "job": true, "show": {"done": "installed"}},
+    {"name": "update", "args": "<id>", "about": "Update to the newest version", "do": "POST /api/packages/{id}/update", "job": true, "show": {"done": "updated"}}
+  ]},
+  {"name": "backups", "app": "backup", "about": "Backups of this server (administrators)", "commands": [
+    {"name": "ls", "about": "The backups there are", "do": "GET /api/backups", "show": {"rows": "items", "columns": ["id", "createdAt:time", "status", "sizeBytes:size", "scope", "note"]}},
+    {"name": "make", "args": "<scope...> --note=<text>", "about": "Make one now, of db, config, users or apps", "do": "POST /api/backups", "job": true, "show": {"done": "made"}},
+    {"name": "verify", "args": "<id>", "about": "Check that one is whole", "do": "POST /api/backups/{id}/verify", "job": true}
+  ]},
+  {"name": "logs", "app": "logs", "about": "Activity Logs: who did what", "commands": [
+    {"name": "ls", "args": "[words] --actor=<name> --result=<result> --perPage=<n>", "about": "The newest entries (--result problem: what did not work)", "do": "GET /api/logs", "as": {"words": "q"}, "kinds": {"perPage": "number"},
+     "show": {"rows": "items", "columns": ["createdAt:time", "username", "action", "objectPath", "result", "detail"]}}
+  ]},
+  {"name": "jobs", "about": "What RAST is doing in the background", "commands": [
+    {"name": "ls", "args": "--status=<status>", "about": "The newest jobs", "do": "GET /api/jobs", "show": {"rows": "items", "columns": ["id", "kind", "status", "message", "createdAt:time"]}},
+    {"name": "show", "args": "<id>", "about": "One job and its result", "do": "GET /api/jobs/{id}"},
+    {"name": "cancel", "args": "<id>", "about": "Stop a job", "do": "POST /api/jobs/{id}/cancel", "show": {"done": "asked to stop"}}
+  ]},
+  {"name": "notes", "about": "Notification Center", "commands": [
+    {"name": "ls", "about": "The newest notifications", "do": "GET /api/notifications", "show": {"rows": "items", "columns": ["createdAt:time", "kind", "appName", "title", "body"]}},
+    {"name": "send", "args": "<title> [body]", "about": "Tell the person something", "do": "POST /api/notifications", "show": {"done": "sent"}}
+  ]},
+  {"name": "mail", "app": "mail", "about": "This account's mail on the server", "commands": [
+    {"name": "ls", "args": "[words] --folder=<folder>", "about": "Conversations (inbox, starred, sent, drafts, all, spam, trash)", "do": "GET /api/mail/threads", "as": {"words": "q"}, "show": {"rows": "threads", "columns": ["threadId", "date:time", "unread", "participants", "subject"]}},
+    {"name": "read", "args": "<thread>", "about": "One conversation (marks it read)", "do": "GET /api/mail/threads/{thread}"}
+  ]},
+  {"name": "system", "about": "This RAST and its server", "commands": [
+    {"name": "info", "about": "Versions, counts and storage (administrators)", "do": "GET /api/system/info"},
+    {"name": "health", "about": "The parts of RAST and whether they work (administrators)", "do": "GET /api/system/components"},
+    {"name": "access", "about": "What this account may use", "do": "GET /api/access/me"}
+  ]}
+]

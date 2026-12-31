@@ -13,6 +13,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod circuit;
+pub mod cli;
 pub mod codeserver;
 pub mod config;
 pub mod db;

@@ -406,6 +406,15 @@ pub fn list(user_id: i64) -> Vec<View> {
     views
 }
 
+/// Whether somebody is on the account's desktop now with less than the
+/// account has. They may reach a terminal of the account's, whose programs
+/// speak for all of it ([`crate::cli`]).
+pub fn limited_inside(user_id: i64) -> bool {
+    all().values().any(|visit| {
+        visit.user_id == user_id && visit.session.is_some() && visit.rights != Rights::Same
+    })
+}
+
 /// Whether a session's user agent says that it is a visit's. (One that only
 /// says so belongs to no visit known here, and signs in nobody.)
 pub fn is_agent(user_agent: &str) -> bool {
@@ -538,9 +547,10 @@ fn gate(name: &str) -> Option<Gate> {
         "appguests" | "appsites" | "notifications" | "system" => Gate::Read,
         "ai" | "android" | "circuit-studio" | "code" | "dbstudio" | "logs" | "mail" | "mysql"
         | "rast-code" | "terminal" => Gate::Full,
-        "alerts" | "apps" | "auth" | "backups" | "docker" | "domains" | "groups" | "hardware"
-        | "links" | "network" | "overload" | "packages" | "phpmyadmin" | "security"
-        | "settings" | "setup" | "shares" | "studio" | "users" | "visit" | "visits" => Gate::Never,
+        "alerts" | "apps" | "auth" | "backups" | "cli" | "docker" | "domains" | "groups"
+        | "hardware" | "links" | "network" | "overload" | "packages" | "phpmyadmin"
+        | "security" | "settings" | "setup" | "shares" | "studio" | "users" | "visit"
+        | "visits" => Gate::Never,
         _ => return None,
     })
 }
@@ -551,7 +561,7 @@ fn own_only(user_id: i64, method: &Method, path: &str) -> bool {
     let read = matches!(*method, Method::GET | Method::HEAD);
     let mut parts = path.trim_matches('/').split('/').skip(1);
     match (parts.next().unwrap_or_default(), parts.next()) {
-        ("visit" | LETS_IN, _) => true,
+        ("visit" | "cli" | LETS_IN, _) => true,
         ("auth" | "setup" | "visits" | "appguests", _) => !read,
         // (Routes read `%31` as 1: only another account's plain number counts.)
         ("users", Some(id)) => !read && !id.parse().is_ok_and(|id: i64| id != user_id),

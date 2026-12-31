@@ -132,6 +132,11 @@ pub fn set_package_apps(mut apps: Vec<PackageApp>) {
     }
 }
 
+/// The installed package apps are one list for the whole test program: tests
+/// that need some take this, one that changes the list takes it alone.
+#[cfg(test)]
+pub(crate) static POLICY_IN_TESTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// An installed package app by id.
 pub fn package_app(app_id: &str) -> Option<PackageApp> {
     package_apps()
@@ -1525,6 +1530,7 @@ mod tests {
 
     #[tokio::test]
     async fn installed_package_apps_join_the_policy() {
+        let _alone = POLICY_IN_TESTS.write().await;
         let app = |id: &str, name: &str, window_only: bool| PackageApp {
             id: id.into(),
             name: name.into(),

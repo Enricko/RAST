@@ -142,6 +142,7 @@ mod tests {
         ("/api/appweb", "public: the key in the address"),
         ("/api/auth", "the account's own sign-in"),
         ("/api/bootstrap", "public: the sign-in page"),
+        ("/api/cli", "what the account's own commands ask it"),
         ("/api/desktop", "the account's own windows"),
         (
             "/api/domains",

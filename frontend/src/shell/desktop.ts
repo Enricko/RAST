@@ -85,6 +85,7 @@ import { ViewTracker, type WindowView } from "./window-view";
 import { WindowClicks } from "./window-clicks";
 import { WindowHold } from "./window-hold";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
+import { mountCliAsks } from "./cli-asks";
 import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
 import { merged, type SessionChanges, type WindowChange } from "./together/changes";
 import type { SharedTextNews, Together } from "./together";
@@ -2383,6 +2384,13 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         if (disposed) return;
         void takeRequest(deps.api, requestWindow, data ?? {}, () => document.visibilityState === "hidden");
       }),
+    );
+    // Commands of the account's workspaces that wait for its word.
+    const cliAsks = mountCliAsks(desktop, deps.api, (message) => toast.error(message));
+    disposers.push(
+      realtime.on("cli.ask", () => cliAsks.refresh()),
+      realtime.onResync(() => cliAsks.refresh()),
+      () => cliAsks.dispose(),
     );
   }
   disposers.push(
