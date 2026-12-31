@@ -142,8 +142,10 @@ the account's screen, and shows all of it, smaller or larger, in the middle of
 its own (`core/display.ts`, `showStageOf`; a phone keeps its own layout). Each
 page says its size and the order of its taskbar on `/api/desktop/live` (`who`:
 `size`, `bar`); before that, and while no page of the account is open, the
-session's `stage` counts. A window somebody put partly off the desktop says so
-(`hangs`) and stays there on every screen.
+session's `stage` counts (the size of the account's own desktop: a phone and a
+visitor's page leave it out). Places are whole pixels; a window somebody
+put partly off the desktop is saved with half a pixel more in `rect.x`, and
+stays there on every screen.
 
 A page that takes somebody to a desktop posts the ticket and opens `/`. Two
 notes in the tab's `sessionStorage` belong to it, and one in `localStorage`
