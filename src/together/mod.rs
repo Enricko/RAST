@@ -78,6 +78,7 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Slot {
     Pointer(u32),
+    Hand(u32),
     Window(String),
     Field(u32),
 }
@@ -438,7 +439,7 @@ impl Inside {
         // What is typed, or pointed at, in a window; not that it moves.
         let inside = matches!(
             message["t"].as_str(),
-            Some("text" | "in" | "saved" | "forget" | "at")
+            Some("text" | "in" | "saved" | "forget" | "at" | "hand")
         );
         for person in &self.people {
             let hears = match to {
@@ -719,6 +720,15 @@ impl Room {
             To::Watching(p),
             Some(Slot::Pointer(p)),
             &json!({"t": "at", "p": p, "at": at}),
+        );
+    }
+
+    /// An AI program uses the page somebody has open: its own pointer.
+    pub fn hand(&self, p: u32, name: &str, at: Option<&Pointer>) {
+        lock(&self.inside).tell(
+            To::Watching(p),
+            Some(Slot::Hand(p)),
+            &json!({"t": "hand", "p": p, "name": name, "at": at}),
         );
     }
 

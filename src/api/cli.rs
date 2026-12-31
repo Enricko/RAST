@@ -1,12 +1,12 @@
 //! What the commands of the account's workspaces ask it ([`crate::cli`]):
 //!
-//! * `GET /api/cli/asks` → `{asks:[{id, line, input, cwd, from, kind}]}`: the
+//! * `GET /api/cli/asks` → `{asks:[{id, line, input, cwd, from, kind, about}]}`: the
 //!   commands that wait for the person's word (`kind`: what can be allowed for
 //!   a while, `docker restart`; null for one that is asked about every time);
 //! * `POST /api/cli/asks/{id}` `{answer: "once" | "awhile" | "no"}` → `{}`;
 //!   404 when it no longer waits;
 //! * `DELETE /api/cli/asks` → `{}`: takes back what was allowed for a while,
-//!   and every question.
+//!   and every question, and keeps `rast desktop` away for 30 seconds (Stop).
 //!
 //! The event `cli.ask` (without data) says that the list changed. Somebody
 //! who visits the desktop sees and answers none of them, whatever else they
@@ -75,7 +75,7 @@ async fn answer(
 
 async fn forget(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
     themselves(&user)?;
-    state.cli.asks.forget(user.id);
+    state.cli.stop(user.id);
     state.events.publish_user(EVENT, user.id, json!({}));
     Ok(Json(json!({})))
 }

@@ -52,6 +52,7 @@ export type Heard =
   | { t: "gone"; p: number }
   | { t: "at"; p: number; at: Pointer }
   | { t: "off"; p: number }
+  | { t: "hand"; p: number; name: string; at: Pointer | null }
   | { t: "grab" | "drop" | "held"; p: number; w: string }
   | { t: "move"; p: number; w: string; r?: [number, number, number, number] | null; s?: [number, number, number, number] | null }
   | { t: "set"; p?: number; page?: string | null; b: number | null; v: number; changes: SessionChanges }

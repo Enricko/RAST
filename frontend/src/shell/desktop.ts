@@ -86,7 +86,8 @@ import { WindowClicks } from "./window-clicks";
 import { WindowHold } from "./window-hold";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
 import { mountCliAsks } from "./cli-asks";
-import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
+import { CodedError, runRequest, takeRequest, type ClaimedRequest, type DesktopRequestEvent, type WindowAnswer, type WindowRequest } from "./desktop-requests";
+import type { Hand } from "./hand";
 import { merged, type SessionChanges, type WindowChange } from "./together/changes";
 import type { SharedTextNews, Together } from "./together";
 
@@ -151,6 +152,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   let disposed = false;
   /** Where each window's app is (launch parameters, then `ctx.saveState`). */
   const windowParams = new Map<string, unknown>();
+  const windowHolds = new Map<string, WindowHold>();
   /** Stable key of each window in the saved desktop session. */
   const windowKeys = new Map<string, string>();
   /** Saving starts once the saved session was opened (or there was none). */
@@ -442,7 +444,11 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         mount.contentEl.replaceChildren();
         const frame = mount.contentEl.closest<HTMLElement>(".window") ?? mount.contentEl;
         const hold = new WindowHold(frame, app.apiPrefix);
-        mount.onDispose(() => hold.dispose());
+        windowHolds.set(windowId, hold);
+        mount.onDispose(() => {
+          hold.dispose();
+          windowHolds.delete(windowId);
+        });
         const view = new ViewTracker(
           mount.contentEl,
           (what) => {
@@ -1288,6 +1294,35 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     const result = await target.handle(method, params ?? {});
     return { result, window: windowKeys.get(target.id) ?? null };
   }
+
+  /** An AI program of the account's workspace uses the desktop (`rast desktop`). */
+  let hand: Hand | null = null;
+  async function requestByHand(claimed: ClaimedRequest, request: WindowRequest): Promise<WindowAnswer> {
+    const name = (claimed.hand ?? "").slice(0, 40) || "A program";
+    if (!hand) {
+      const { startHand } = await loadPart(() => import("./hand"));
+      if (disposed) throw new Error("the desktop closed");
+      hand ??= startHand({
+        desktop,
+        windows: windowsLayer,
+        wm,
+        apps: visibleApps,
+        openApp: (id, params) => openApp(id, params),
+        idOf: idOfKey,
+        keyOf: (id) => windowKeys.get(id) ?? null,
+        // (Where a window is says so in its own words: `{ path: "/server/etc" }`.)
+        guarded: (id) => (windowHolds.get(id)?.guarded ?? false) || /"\/server(\/|")/.test(JSON.stringify(windowParams.get(id) ?? null)),
+        tell: (who, at) => together?.hand(who, at),
+        stopped: () => void deps.api.del("/api/cli/asks").catch((error: unknown) => toast.error(errorMessage(error))),
+      });
+    }
+    if (claimed.app === "rast.desktop") return { result: await hand.run(name, claimed.method, claimed.params), window: null };
+    return hand.during(name, claimed.app, claimed.method, claimed.params, () => runRequest(request, claimed));
+  }
+  disposers.push(() => {
+    hand?.dispose();
+    hand = null;
+  });
 
   async function requestApp(appId: string, method: string, params?: unknown): Promise<unknown> {
     return (await requestWindow(appId, method, params ?? {})).result;
@@ -2382,7 +2417,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     disposers.push(
       realtime.on<DesktopRequestEvent>("desktop.request", (data) => {
         if (disposed) return;
-        void takeRequest(deps.api, requestWindow, data ?? {}, () => document.visibilityState === "hidden");
+        void takeRequest(deps.api, requestWindow, data ?? {}, () => document.visibilityState === "hidden", requestByHand);
       }),
     );
     // Commands of the account's workspaces that wait for its word.

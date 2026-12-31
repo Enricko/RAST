@@ -10,6 +10,10 @@ fi
 answer=$(mktemp) || exit 1
 trap 'rm -f "$answer"' EXIT
 trap 'exit 130' INT TERM
+# Whose pointer it is on the person's desktop: a name, not a proof.
+agent=
+[ -z "$CLAUDECODE" ] || agent=claude
+[ -z "$CODEX_THREAD_ID$CODEX_SANDBOX" ] || agent=codex
 code=$({
     printf '%s\0' "$PWD" "$#" "$@"
     # `-` stands for what is piped in.
@@ -19,7 +23,7 @@ code=$({
             break
         fi
     done
-} | curl -sS --unix-socket "$socket" -H 'Expect:' -o "$answer" -w '%{http_code}' \
+} | curl -sS --unix-socket "$socket" -H 'Expect:' -H "X-Agent: $agent" -o "$answer" -w '%{http_code}' \
     --data-binary @- http://rast/run 2>/dev/null)
 case $code in
 200) cat "$answer" ;;

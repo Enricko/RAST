@@ -293,6 +293,14 @@ export function carryOut(target: EventTarget, event: Event): boolean {
   return target.dispatchEvent(event);
 }
 
+/** What an AI program does with the desktop (shell/hand): its pointer is its own, not this page's. */
+const byProgram = new WeakSet<Event>();
+export function carryOutFor(target: EventTarget, event: Event): boolean {
+  byProgram.add(event);
+  return carryOut(target, event);
+}
+export const isProgram = (event: Event): boolean => byProgram.has(event);
+
 /** Whether a person did this, here or through `carryOut`, and not a program by itself. */
 export function byPerson(event: Event): boolean {
   return event.isTrusted || carried.has(event);

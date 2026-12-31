@@ -19,7 +19,7 @@ import type { SessionSaver } from "../window-session";
 import type { ViewTracker } from "../window-view";
 import { Hand } from "./hand";
 import { Keyboard } from "./keyboard";
-import { Line, type Heard, type Who } from "./line";
+import { Line, type Heard, type Pointer, type Who } from "./line";
 export { learnDevice } from "./device";
 import { deviceName } from "./device";
 import { buildPeoplePanel, labelsOf, showCircles, type PeoplePanel } from "./people";
@@ -81,6 +81,8 @@ export interface Together {
   /** The page in a frame took the focus: whether its window comes forward. */
   took(frame: HTMLIFrameElement): boolean;
   closed(key: string): void;
+  /** An AI program uses this page: where its pointer is (null: gone). */
+  hand(name: string, at: Pointer | null): void;
   typed(key: string, field: string, before: string): void;
   entered(key: string, field: string | null): void;
   /** Somebody writes in a window's page here, which the desktop does not see into, or stopped. */
@@ -107,6 +109,9 @@ const SAID_MS = 8_000;
 const LOOK_MS = 250;
 /** What was typed is at the server within this long, or the line is slow. */
 const SENT_MS = 1_500;
+
+/** The pointer of an AI program at somebody's page is known by this and their number. */
+const HANDS = 1_000_000_000;
 
 /** The whole page of a window, as the field somebody types in (no field is called so). */
 const PAGE_FIELD = "page";
@@ -297,6 +302,7 @@ export function startTogether(host: TogetherHost): Together {
         people.delete(word.p);
         said.delete(word.p);
         pointers.gone(word.p);
+        pointers.gone(HANDS + word.p);
         writes(word.p, null);
         for (const [key, p] of held) if (p === word.p) letGo(key);
         if (followed === word.p) follow(null);
@@ -307,6 +313,13 @@ export function startTogether(host: TogetherHost): Together {
         return;
       case "off":
         pointers.off(word.p);
+        return;
+      case "hand":
+        // An AI program at that page.
+        if (word.at) {
+          pointers.show(HANDS + word.p, word.name, "ai");
+          pointers.at(HANDS + word.p, word.at);
+        } else pointers.gone(HANDS + word.p);
         return;
       case "in": {
         const slash = word.k?.indexOf("/") ?? -1;
@@ -780,6 +793,7 @@ export function startTogether(host: TogetherHost): Together {
       ways.delete(key);
       held.delete(key);
     },
+    hand: (name, at) => (at ? line.murmur({ t: "hand", name, at }) : say({ t: "hand", name })),
     typed: (key, field, before) => texts.typed(key, field, before),
     entered(key, field) {
       typingIn = field === null ? null : textKey(key, field);

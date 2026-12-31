@@ -18,6 +18,7 @@
 
 pub mod asks;
 pub mod gate;
+pub mod hand;
 pub mod show;
 pub mod table;
 
@@ -32,7 +33,7 @@ use std::{
 use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, State},
-    http::{header, Method, Request, StatusCode},
+    http::{header, HeaderMap, Method, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
     Extension, Router,
@@ -109,6 +110,15 @@ pub struct Cli {
     open: Mutex<HashMap<(&'static str, i64), Listening>>,
     /// By app id, for its version.
     packages: Mutex<HashMap<String, PackageTable>>,
+    /// By account: who used its desktop last, and on which page.
+    hands: Mutex<HashMap<i64, LastHand>>,
+}
+
+struct LastHand {
+    name: String,
+    page: Option<String>,
+    /// The person pressed Stop.
+    stopped: Option<std::time::Instant>,
 }
 
 /// The workspace a socket belongs to.
@@ -286,6 +296,30 @@ impl Cli {
         self.asks.forget(owner);
     }
 
+    /// The person takes everything back: nothing is allowed for a while any
+    /// more, and nobody touches the desktop for a moment.
+    pub fn stop(&self, owner: i64) {
+        self.asks.forget(owner);
+        let mut hands = self.hands.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hand) = hands.get_mut(&owner) {
+            hand.stopped = Some(std::time::Instant::now());
+        }
+    }
+
+    fn stopped(&self, owner: i64) -> bool {
+        let hands = self.hands.lock().unwrap_or_else(|e| e.into_inner());
+        let at = hands.get(&owner).and_then(|hand| hand.stopped);
+        at.is_some_and(|at| at.elapsed() < hand::STOPPED)
+    }
+
+    /// Who uses the account's desktop, as its questions name them.
+    fn hand_of(&self, owner: i64) -> String {
+        let hands = self.hands.lock().unwrap_or_else(|e| e.into_inner());
+        hands
+            .get(&owner)
+            .map_or_else(|| "RAST".to_string(), |hand| hand.name.clone())
+    }
+
     /// An installed app's commands, read once for each version.
     fn of_package(&self, app: &App) -> Option<Arc<Table>> {
         let version = format!("{}/{}", app.version, app.revision);
@@ -318,6 +352,7 @@ fn read_package(app: &App) -> Result<Option<Arc<Table>>, String> {
         || table.name == "api"
         || table.name == "whoami"
         || table.name == "window"
+        || table.name == "desktop"
         || built_in().iter().any(|own| own.name == table.name)
     {
         return Err(format!("`{}` is RAST's own word", table.name));
@@ -348,6 +383,7 @@ async fn run(
     State(state): State<AppState>,
     Extension(here): Extension<Here>,
     Extension(room): Extension<Arc<Semaphore>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let Ok(_room) = room.try_acquire() else {
@@ -375,6 +411,7 @@ async fn run(
         user,
         typed: words.clone(),
         raw: false,
+        agent: hand::agent(&headers),
     };
     one.run(words).await.into_response()
 }
@@ -431,6 +468,8 @@ struct One<'a> {
     typed: Vec<String>,
     /// `--json`: the answer as it is.
     raw: bool,
+    /// The AI program that typed it, if it says so.
+    agent: Option<&'static str>,
 }
 
 /// What is about to be done, for the question and the log.
@@ -438,6 +477,8 @@ struct Deed {
     level: Level,
     /// The kind that can be allowed for a while.
     kind: Option<String>,
+    /// What it means, where the command does not say it.
+    about: Option<&'static str>,
 }
 
 impl One<'_> {
@@ -479,6 +520,8 @@ impl One<'_> {
             )),
             "api" if help => Said::done(API_HELP),
             "api" => self.api(&words[1..]).await,
+            "desktop" if help => Said::done(hand::HELP),
+            "desktop" => self.desktop(&words[1..]).await,
             "window" if help => Said::done(WINDOW_HELP),
             "window" => self.window(&words[1..]).await,
             app => {
@@ -549,6 +592,7 @@ impl One<'_> {
                 None => others.push(app.app_id.clone()),
             }
         }
+        text.push_str("desktop\tThe person's desktop: open and close apps, look, click, type\n");
         text.push_str("api\tAny other request to RAST's API (rast api --help)\n");
         if !others.is_empty() {
             others.sort();
@@ -566,6 +610,7 @@ impl One<'_> {
     async fn help(&self, app: &str) -> Said {
         match app {
             "api" => Said::done(API_HELP),
+            "desktop" => Said::done(hand::HELP),
             "window" => Said::done(WINDOW_HELP),
             app => match self.table(app).await {
                 Some((table, _)) => Said::done(table.help()),
@@ -605,7 +650,11 @@ impl One<'_> {
                     app,
                     method,
                     Value::Object(values),
-                    Deed { level, kind },
+                    Deed {
+                        level,
+                        kind,
+                        about: None,
+                    },
                     &command.show,
                 )
                 .await;
@@ -620,8 +669,17 @@ impl One<'_> {
             level = Level::Free;
         }
         let kind = kind.filter(|_| level == Level::Ask);
-        self.request(call, Deed { level, kind }, &command.show, command.job)
-            .await
+        self.request(
+            call,
+            Deed {
+                level,
+                kind,
+                about: None,
+            },
+            &command.show,
+            command.job,
+        )
+        .await
     }
 
     fn level(&self, call: &Call) -> Level {
@@ -663,8 +721,17 @@ impl One<'_> {
             body,
         };
         let level = self.level(&call);
-        self.request(call, Deed { level, kind: None }, &Show::default(), false)
-            .await
+        self.request(
+            call,
+            Deed {
+                level,
+                kind: None,
+                about: None,
+            },
+            &Show::default(),
+            false,
+        )
+        .await
     }
 
     /// `rast window wordcraft ui.state '{…}'`.
@@ -689,10 +756,133 @@ impl One<'_> {
         }
         let deed = Deed {
             level: Level::Ask,
-            kind: Some(format!("window {app} {method}")),
+            kind: Some(hand::KIND.to_string()),
+            about: Some(hand::ABOUT),
         };
         self.ask_window(app, method, params, deed, &Show::default())
             .await
+    }
+
+    /// `rast desktop click 12`: done on the person's page, in their sight.
+    async fn desktop(&self, words: &[String]) -> Said {
+        let act = match hand::read(words, &self.place) {
+            Ok(Some(act)) => act,
+            Ok(None) => return Said::done(hand::HELP),
+            Err(why) => return Said::wrong(why),
+        };
+        if self.state.cli.stopped(self.user.id) {
+            return Said::refused(
+                "the person pressed Stop on their desktop; ask them before you go on",
+            );
+        }
+        let mut deed = Deed {
+            level: act.level,
+            kind: Some(hand::KIND.to_string()),
+            about: Some(match act.level {
+                Level::Each => hand::GUARDED,
+                _ => hand::ABOUT,
+            }),
+        };
+        if let Err(said) = self.allowed(&deed).await {
+            return said;
+        }
+        let mut answer = self.by_hand(&act, act.level == Level::Each).await;
+        if answer["code"] == "guarded" {
+            deed = Deed {
+                level: Level::Each,
+                kind: None,
+                about: Some(hand::GUARDED),
+            };
+            if let Err(said) = self.allowed(&deed).await {
+                return said;
+            }
+            answer = self.by_hand(&act, true).await;
+        }
+        let said = if answer["ok"] != true {
+            let why = answer["error"]
+                .as_str()
+                .unwrap_or("the desktop gave no answer");
+            let why = hand::printable(why);
+            match answer["code"].as_str() {
+                Some("no_page") => Said::failed(
+                    "the person's RAST desktop is not open in a browser; \
+                     `rast files`, `rast docker` and the like work without it",
+                ),
+                Some("closed" | "stopped") => Said::refused(why),
+                _ => Said::failed(why),
+            }
+        } else if self.raw {
+            Said::done(show::cut(answer["result"].to_string()))
+        } else {
+            let text = answer["result"]["text"].as_str().unwrap_or_default();
+            Said::done(show::cut(format!("{}\n", hand::printable(text).trim_end())))
+        };
+        self.log(&deed, said.status == StatusCode::OK).await;
+        said
+    }
+
+    /// On the page where the last one was done, while that is open and seen:
+    /// the numbers of a look are that page's.
+    async fn by_hand(&self, act: &hand::Act, guarded: bool) -> Value {
+        let name = self.from();
+        let last = {
+            let mut hands = self
+                .state
+                .cli
+                .hands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let hand = hands.entry(self.user.id).or_insert(LastHand {
+                name: String::new(),
+                page: None,
+                stopped: None,
+            });
+            hand.name.clone_from(&name);
+            hand.page.clone()
+        };
+        let mut params = act.params.clone();
+        params["guarded"] = guarded.into();
+        let ask = |page: Option<String>, mut params: Value| {
+            params["named"] = page.is_some().into();
+            self.state.desk.ask(
+                &self.state.events,
+                self.user.id,
+                Ask {
+                    app: hand::APP.into(),
+                    method: act.method.into(),
+                    params,
+                    page,
+                    window: None,
+                    wait: PATIENCE,
+                    hand: Some(self.agent.unwrap_or(self.here.program.name).to_string()),
+                },
+            )
+        };
+        let mut answer = json!({"ok": false, "code": "page_gone"});
+        if last.is_some() {
+            answer = ask(last, params.clone()).await;
+        }
+        if matches!(answer["code"].as_str(), Some("page_gone" | "hidden")) {
+            answer = ask(None, params).await;
+        }
+        let mut hands = self
+            .state
+            .cli
+            .hands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hand) = hands.get_mut(&self.user.id) {
+            hand.page = answer["page"].as_str().map(String::from);
+        }
+        answer
+    }
+
+    /// Who asks, as the person's cards name them.
+    fn from(&self) -> String {
+        match self.agent {
+            Some(agent) => format!("{agent} in {}", self.here.program.name),
+            None => self.here.program.name.to_string(),
+        }
     }
 
     async fn ask_window(
@@ -719,6 +909,7 @@ impl One<'_> {
                     page: None,
                     window: None,
                     wait: PATIENCE,
+                    hand: Some(self.agent.unwrap_or(self.here.program.name).to_string()),
                 },
             )
             .await;
@@ -761,7 +952,9 @@ impl One<'_> {
         let question = Question {
             id: asks::id(
                 self.user.id,
-                self.here.program.id,
+                deed.about
+                    .filter(|_| deed.level == Level::Each)
+                    .unwrap_or(self.here.program.id),
                 &self.place.cwd,
                 &self.typed,
                 self.place.input.as_deref(),
@@ -769,8 +962,9 @@ impl One<'_> {
             line: line(&self.typed),
             input: self.place.input.as_deref().map(preview),
             cwd: self.place.cwd.chars().take(300).collect(),
-            from: self.here.program.name.to_string(),
+            from: self.from(),
             kind,
+            about: deed.about.map(String::from),
         };
         let tell = |_: &Question| self.changed();
         let verdict = asks.ask(self.user.id, question, asks::WAIT, tell).await;

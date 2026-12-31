@@ -20,6 +20,8 @@ struct Rig {
     state: AppState,
     dir: tempfile::TempDir,
     boss: i64,
+    /// The variable an AI program sets for what it runs.
+    agent: Option<&'static str>,
 }
 
 struct Ended {
@@ -83,6 +85,7 @@ impl Rig {
             state,
             dir,
             boss,
+            agent: None,
         };
         rig.install(CODE.app_id, CODE.package_id, None);
         rig.state
@@ -126,6 +129,11 @@ impl Rig {
         let mut child = tokio::process::Command::new("sh")
             .args(["-c", &here, "rast"])
             .args(words)
+            // (These tests may be run by one of them.)
+            .env_remove("CLAUDECODE")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_SANDBOX")
+            .envs(self.agent.map(|name| (name, "1")))
             .current_dir(self.dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -530,4 +538,211 @@ fn what_is_typed_arrives_word_by_word() {
     for broken in [&b""[..], b"/", b"/\0x\0", b"/\x002\0one\0", b"/\099999\0"] {
         assert!(typed(broken).is_none(), "{broken:?}");
     }
+}
+
+/// An open page of the account that does what the desktop is asked, by
+/// `says`; what it was asked is kept.
+fn page(
+    rig: &Rig,
+    id: &'static str,
+    says: impl Fn(&Value) -> Value + Send + 'static,
+) -> Arc<Mutex<Vec<Value>>> {
+    let (desk, boss) = (rig.state.desk.clone(), rig.boss);
+    let open = desk.connect(boss, id).unwrap();
+    let mut events = rig.state.events.subscribe();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    tokio::spawn(async move {
+        let _open = open;
+        while let Ok(event) = events.recv().await {
+            if event.kind != crate::api::desktop_requests::EVENT {
+                continue;
+            }
+            let request = event.data["id"].as_str().unwrap().to_string();
+            // Not for somebody who visits this desktop.
+            assert!(desk.claim(boss, &request, id, true).is_none());
+            let Some(claimed) = desk.claim(boss, &request, id, false) else {
+                continue;
+            };
+            let mut answer = says(&claimed);
+            answer["page"] = json!(id);
+            kept.lock().unwrap().push(claimed);
+            desk.answer(boss, &request, id, answer);
+        }
+    });
+    asked
+}
+
+#[tokio::test]
+async fn the_desktop_is_used_with_the_persons_word() {
+    let mut rig = Rig::start().await;
+    let closed = rig.boss(&["desktop", "apps"]).await;
+    assert_eq!(closed.code, 1);
+    assert!(
+        closed.err.contains("not open in a browser"),
+        "{}",
+        closed.err
+    );
+
+    let asked = page(&rig, "p-one", |claimed| {
+        let params = &claimed["params"];
+        if params["window"] == "secret" && params["guarded"] == false {
+            return json!({"ok": false, "code": "guarded", "error": "each time"});
+        }
+        if params["window"] == "terminal" {
+            return json!({"ok": false, "code": "closed", "error": "Terminal is closed"});
+        }
+        json!({"ok": true, "result": {"text": format!("did {}\u{1b}[2J", claimed["method"])}})
+    });
+    rig.agent = Some("CLAUDECODE");
+    // Opening an app shows itself: nobody is asked.
+    let opened = rig.boss(&["desktop", "open", "files", "/Downloads"]).await;
+    assert_eq!(opened.code, 0, "{}", opened.err);
+    assert_eq!(opened.out, "did \"hand.open\"\u{fffd}[2J\n");
+    let first = asked.lock().unwrap()[0].clone();
+    assert_eq!(first["app"], hand::APP);
+    assert_eq!(first["hand"], "Claude");
+    assert_eq!(first["params"]["path"], "/Downloads");
+
+    // Looking and clicking: once for all of it, for a while.
+    let (looked, question) = rig.answered(&["desktop", "look"], None, Word::Awhile).await;
+    assert_eq!(looked.code, 0, "{}", looked.err);
+    assert_eq!(question.kind.as_deref(), Some(hand::KIND));
+    assert_eq!(question.from, "Claude in VS Code");
+    assert!(question.about.unwrap().contains("clicks and types"));
+    let clicked = rig.boss(&["desktop", "click", "4"]).await;
+    assert_eq!(clicked.code, 0, "{}", clicked.err);
+    // On the page of before.
+    assert_eq!(
+        asked.lock().unwrap().last().unwrap()["params"]["named"],
+        true
+    );
+
+    // The server's own files are asked about all the same, each time.
+    for _ in 0..2 {
+        let (seen, question) = rig
+            .answered(&["desktop", "look", "secret"], None, Word::Once)
+            .await;
+        assert_eq!(seen.code, 0, "{}", seen.err);
+        assert_eq!(
+            (question.kind, question.about.as_deref()),
+            (None, Some(hand::GUARDED))
+        );
+    }
+    let no = rig
+        .answered(&["desktop", "open", "files", "/server/etc"], None, Word::No)
+        .await;
+    assert_eq!(no.0.code, 77);
+    // What the page keeps closed stays so.
+    let shell = rig.boss(&["desktop", "look", "terminal"]).await;
+    assert_eq!(
+        (shell.code, shell.err.as_str()),
+        (77, "rast: Terminal is closed\n")
+    );
+    assert_eq!(rig.boss(&["desktop", "fly"]).await.code, 2);
+    // Stop: nothing for a moment, and then it is asked about again.
+    rig.state.cli.stop(rig.boss);
+    for words in [["desktop", "apps"], ["desktop", "look"]] {
+        let stopped = rig.boss(&words).await;
+        assert_eq!(stopped.code, 77);
+        assert!(stopped.err.contains("pressed Stop"), "{}", stopped.err);
+    }
+    rig.state.cli.hands.lock().unwrap().clear();
+    let again = rig
+        .answered(&["desktop", "click", "4"], None, Word::No)
+        .await;
+    assert_eq!(again.0.code, 77);
+}
+
+#[tokio::test]
+async fn what_a_click_sends_is_asked_about_like_a_command() {
+    let rig = Rig::start().await;
+    let boss = workspaces::account(&rig.state, rig.boss)
+        .await
+        .unwrap()
+        .unwrap();
+    // Whatever arrives says what it got.
+    let app = Router::new()
+        .fallback(|body: String| async move { format!("got {body}") })
+        .layer(axum::middleware::from_fn_with_state(
+            rig.state.clone(),
+            hand::check,
+        ));
+    let send = |method: &str, path: &str, body: Value, marked: bool| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if marked {
+            request = request.header(hand::MARK, "click%20button%20%E2%80%9CDelete%E2%80%9D");
+        }
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
+        request.extensions_mut().insert(boss.clone());
+        let app = app.clone();
+        async move {
+            let answer = app.oneshot(request).await.unwrap();
+            let status = answer.status().as_u16();
+            let body = axum::body::to_bytes(answer.into_body(), 9999)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let answering = |word: Word| {
+        let rig = &rig;
+        async move {
+            for _ in 0..200 {
+                if let Some(question) = rig.state.cli.asks.open(rig.boss).pop() {
+                    assert!(rig.state.cli.asks.answer(rig.boss, &question.id, word));
+                    return question;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("nobody was asked");
+        }
+    };
+    let body = json!({"paths": ["/a.txt"]});
+    // The person's own click, and what the person allowed with the desktop.
+    for (path, marked) in [
+        ("/api/files/trash/delete", false),
+        ("/api/files/mkdir", true),
+        ("/api/desktop/session/changes", true),
+        ("/api/webstorage/x", true),
+    ] {
+        let (status, got) = send("POST", path, body.clone(), marked).await;
+        assert_eq!((status, got), (200, format!("got {body}")), "{path}");
+    }
+    // Further than that: each time, and the request goes on as it was.
+    let (done, _) = tokio::join!(
+        send("POST", "/api/files/delete", body.clone(), true),
+        answering(Word::Once)
+    );
+    assert_eq!(done.0, 200);
+    let (done, question) = tokio::join!(
+        send("POST", "/api/files/trash/delete", body.clone(), true),
+        answering(Word::Once)
+    );
+    assert_eq!(done, (200, format!("got {body}")));
+    assert_eq!(question.line, "click button “Delete”");
+    assert_eq!(question.kind, None);
+    assert!(question
+        .about
+        .unwrap()
+        .ends_with("POST /api/files/trash/delete"));
+    let server = json!({"path": "/server/etc/x"});
+    let (refused, _) = tokio::join!(
+        send("POST", "/api/files/mkdir", server, true),
+        answering(Word::No)
+    );
+    assert_eq!(refused.0, 403);
+    // And never: its own questions, sign-ins, shells, who may come in.
+    for path in [
+        "/api/cli/asks/x",
+        "/api/auth/password",
+        "/api/visits",
+        "/api/terminal",
+    ] {
+        assert_eq!(send("POST", path, json!({}), true).await.0, 403, "{path}");
+    }
+    assert!(rig.state.cli.asks.open(rig.boss).is_empty());
 }
