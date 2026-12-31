@@ -100,6 +100,9 @@ pub fn allows(app: &str, method: &Method, path: &str) -> bool {
 /// In the place of an app: the account allowed `caller` to let people onto its
 /// desktop while no page of its own is open ([`super::visit`]).
 pub const VISITS: &str = "visits";
+/// The same, for visitors with all the account has
+/// ([`super::visit::Rights::Same`]): it is asked for by itself.
+pub const SAME: &str = "visits-same";
 
 /// Whether the account allowed `caller` to open `app` windows as it.
 pub async fn consented(

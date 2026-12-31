@@ -105,6 +105,10 @@ pub struct SavedWindow {
     pub snap: Option<SnapSlot>,
     #[serde(default)]
     pub minimized: bool,
+    /// Somebody put it partly off the desktop: it stays there on every
+    /// screen. (Any other window is moved to where all of it shows.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hangs: bool,
     /// Scroll positions and typed text inside the window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<WindowView>,
@@ -307,6 +311,7 @@ impl SavedWindow {
             state: WindowState::Normal,
             snap: None,
             minimized: false,
+            hangs: false,
             view: None,
             dialogs: Vec::new(),
         }
@@ -627,6 +632,7 @@ mod tests {
             state: WindowState::Normal,
             snap: None,
             minimized: false,
+            hangs: false,
             view: None,
             dialogs: Vec::new(),
         }

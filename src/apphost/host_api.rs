@@ -8,7 +8,7 @@
 //! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*, 14 those
 //! marked *14*, 15 those marked *15*, 16 those marked *16*, 17 those marked
 //! *17*, 18 those marked *18*, 19 those marked *19*,
-//! 20 those marked *20*, 22 those marked *22*):
+//! 20 those marked *20*, 22 those marked *22*, 23 those marked *23*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -50,7 +50,7 @@
 //! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; *19* adds the Web App Catalog (`/v1/engine/catalog`, `/v1/engine/catalog/{id}`, `POST /v1/engine/apps/{id}/releases/{n}/template`); only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
 //! | GET | `/v1/pro/license` | *20* `{open}`: whether a RAST Pro license opens the asking app on this server; 503 `unavailable` when RAST Pro does not answer |
 //! | GET | `/v1/alerts?after=` | *18* `{epoch, seq, enabled, active, events}`: RAST's own alerts (Control Panel → Alerts: disks, CPU, memory, containers). `active`: those on now (`{key, title, severity, since, notified}`); `events`: those that started or ended since the event numbered `after` (all RAST keeps, the last 200, without it), each `{seq, key, kind: "firing" \| "resolved", severity, title, body, at}`; `seq`: the newest number. The numbers start over when RAST starts again, and `epoch` (RAST's start, ms) then changes. For a package that passes them on, such as to a chat |
-//! | GET, POST | `/v1/users/{id}/visits` | *22* GET `{allowed}`: whether the account lets this app bring people onto its desktop while no page of its own is open; POST `{name, device?, full?, guest?}` → `{id, ticket}`: a visit (docs/API.md, *Visits*), whose ticket signs one browser in within a minute. `guest`: somebody who came by the app's page for people without an account; while that is off, 403 `guests_off`, and turning it off ends these visits. 403 `consent_required` until the account allowed it (`POST /api/auth/window-consents` with `app: "visits"`, its password and 2FA code), 409 with 6 visits there already. RAST Remote only |
+//! | GET, POST | `/v1/users/{id}/visits` | *22* GET `{allowed, same}`: whether the account lets this app bring people onto its desktop while no page of its own is open, and (*23*) with the same access as itself; POST `{name, device?, full?, same?, guest?}` → `{id, ticket}`: a visit (docs/API.md, *Visits*), whose ticket signs one browser in within a minute. `guest`: somebody who came by the app's page for people without an account; while that is off, 403 `guests_off`, and turning it off ends these visits. 403 `consent_required` until the account allowed it (`POST /api/auth/window-consents` with `app: "visits"`, its password and 2FA code), and `same_consent_required` for `same` until it allowed `visits-same`; 409 with 6 visits there already. RAST Remote only |
 //! | POST | `/v1/visits/keep` | *22* `{ids}` → `{visits: [{id, userId, entered}]}`: those named go on (without this for 90 seconds a visit ends); the answer has all visits the app made that are not over |
 //! | DELETE | `/v1/visits/{id}` | *22* `{ended}`: signs that visitor out at once |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
@@ -269,15 +269,21 @@ async fn lets_in(state: &AppState, user: &AuthUser, app: &Arc<App>) -> AppResult
         && window::consented(&state.db, user.id, &app.app_id, window::VISITS).await?)
 }
 
+/// The same for people with all the account has.
+async fn lets_same(state: &AppState, user: &AuthUser, app: &Arc<App>) -> AppResult<bool> {
+    use crate::auth::window;
+    window::consented(&state.db, user.id, &app.app_id, window::SAME).await
+}
+
 async fn visits_allowed(
     State(state): State<AppState>,
     Extension(app): Extension<Arc<App>>,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     let user = acting_user(&state, id).await?;
-    Ok(Json(
-        json!({ "allowed": lets_in(&state, &user, &app).await? }),
-    ))
+    let allowed = lets_in(&state, &user, &app).await?;
+    let same = allowed && lets_same(&state, &user, &app).await?;
+    Ok(Json(json!({ "allowed": allowed, "same": same })))
 }
 
 async fn visit_make(
@@ -292,6 +298,14 @@ async fn visit_make(
         return Ok((
             StatusCode::FORBIDDEN,
             Json(json!({"error": {"code": "consent_required", "message": message}})),
+        )
+            .into_response());
+    }
+    if asked.same && !lets_same(&state, &user, &app).await? {
+        let message = "the account lets this app bring nobody in with all it has";
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "same_consent_required", "message": message}})),
         )
             .into_response());
     }
@@ -397,7 +411,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 22,
+        "hostApi": 23,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,

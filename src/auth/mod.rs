@@ -68,10 +68,15 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
-    /// Administrator rights. Nobody has them who visits: neither on an
-    /// administrator's desktop.
+    /// Administrator rights. Somebody who visits an administrator's desktop
+    /// has them only with all the account has ([`visit::Rights::Same`]).
     pub fn is_admin(&self) -> bool {
-        self.role == Role::Admin && self.visit.is_none()
+        self.role == Role::Admin && !self.is_limited()
+    }
+
+    /// Somebody who visits, with less than the account has.
+    pub fn is_limited(&self) -> bool {
+        self.visit.as_ref().is_some_and(|visit| !visit.same)
     }
 
     /// Who did something, for Activity Logs and jobs: somebody who visits the
@@ -83,9 +88,9 @@ impl AuthUser {
         }
     }
 
-    /// The role as apps with a server of their own hear it: a visitor's.
+    /// The role as apps with a server of their own hear it.
     pub fn acts_as(&self) -> &'static str {
-        if self.visit.is_some() {
+        if self.is_limited() {
             Role::User.as_str()
         } else {
             self.role.as_str()

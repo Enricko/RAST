@@ -5,7 +5,8 @@
 
 import type { ApiClient } from "./api";
 import type { AppDefinition, AppInstance } from "./app";
-import { setPackageAppIcon } from "./icons";
+import { h } from "./dom";
+import { appIconSvg, setPackageAppIcon } from "./icons";
 import { isAddressKind } from "./links";
 import { loadPart } from "./parts";
 import { sdk } from "./sdk";
@@ -45,6 +46,8 @@ export interface PackageWindow {
   widgets?: PackageWidget[] | null;
   /** Tabs on each web app's page that the window module mounts (`default.webAppTabs[name]`). */
   webAppTabs?: PackageWebAppTab[] | null;
+  /** On the desktop of the account somebody visits; it works for the account only. */
+  stays?: boolean;
 }
 
 /** An app's own web addresses: `host` is the name chosen for one, `rast` where RAST has to be open to show them. */
@@ -168,8 +171,34 @@ export function packageWebAppTabs(window: PackageWindow): WebAppTabDefinition[] 
     }));
 }
 
+/** The place of a window that works with the account only: on a visitor's screen it says so. */
+function standIn(window: PackageWindow): AppDefinition {
+  return {
+    id: window.appId,
+    name: window.name,
+    icon: "package",
+    description: window.description,
+    stays: true,
+    ...(window.singleton ? { singleton: true } : {}),
+    ...(window.defaultSize ? { defaultSize: window.defaultSize } : {}),
+    ...(window.minSize ? { minSize: window.minSize } : {}),
+    mount(ctx) {
+      ctx.root.replaceChildren(
+        h(
+          "div",
+          { class: "empty-state" },
+          appIconSvg(window.appId, "package", 40),
+          h("div", { class: "empty-title" }, `${window.name} works on the owner's own screen`),
+          h("div", { class: "empty-detail" }, "They see it here. It decides who may connect, so visitors see its place only."),
+        ),
+      );
+    },
+  };
+}
+
 export function packageAppDefinition(window: PackageWindow): AppDefinition {
   setPackageAppIcon(window.appId, window.icon);
+  if (window.stays) return standIn(window);
   const widgets = packageWidgets(window);
   const webAppTabs = packageWebAppTabs(window);
   // A web browser gets the desktop's links once it can show pages.

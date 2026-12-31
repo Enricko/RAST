@@ -11,12 +11,17 @@
 //!   the account ends it or the sign-in that made it at once, and after
 //!   [`LONGEST`] in any case. Using it extends nothing, and a restart of RAST
 //!   ends all of them.
-//! - **Never an administrator**, also on an administrator's desktop
-//!   (`AuthUser::is_admin`): settings, other accounts, root shells, Docker,
-//!   backups and the server's own files are out of reach. So is the account's
-//!   sign-in ([`allows`]).
-//! - **The account's files**, and its own apps when the account said so
-//!   ([`opens`]): a list of what is open, not of what is closed.
+//! - **What the account chose** ([`Rights`]). Its files; or its own apps too:
+//!   both are a list of what is open, not of what is closed ([`opens`]), and
+//!   nobody has administrator rights with them, also on an administrator's
+//!   desktop (`AuthUser::is_admin`).
+//! - **Or the same as the account itself** ([`Rights::Same`]), as somebody at
+//!   its keyboard: every app, and on an administrator's desktop the server.
+//!   Only an app may bring somebody in with that, and only once the account
+//!   said so with its password ([`window::SAME`]).
+//! - **Never the account's sign-in, nor who else comes in** ([`allows`]): its
+//!   password, second factor, sessions and consents, visits, and the app that
+//!   let the visitor in. The visit ends when the account says so.
 //! - **On its pages as well**: they show what a visitor opens, with the
 //!   account's rights, so windows of closed apps are kept apart
 //!   (`together::closed`).
@@ -57,13 +62,22 @@ pub const HOME_COOKIE: &str = "rast_session_home";
 /// How the user agent of a visit's session begins.
 pub(super) const AGENT: &str = "RAST visit: ";
 
+/// What a visitor has of the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rights {
+    Files,
+    /// The account's own apps too.
+    Apps,
+    /// All the account has itself.
+    Same,
+}
+
 struct Visit {
     user_id: i64,
     by: Maker,
     name: String,
     device: String,
-    /// The account's own apps too.
-    full: bool,
+    rights: Rights,
     /// Came by an app's page for people without an account.
     guest: bool,
     /// It is an administrator's desktop.
@@ -111,6 +125,8 @@ pub struct Scope {
     pub name: String,
     /// The account's own apps too, not only its files.
     pub full: bool,
+    /// All the account has itself, also as an administrator.
+    pub same: bool,
     /// It is an administrator's desktop.
     pub admin: bool,
 }
@@ -123,6 +139,7 @@ pub struct View {
     pub name: String,
     pub device: String,
     pub full: bool,
+    pub same: bool,
     pub since: i64,
     /// Their browser is signed in.
     pub entered: bool,
@@ -160,7 +177,7 @@ pub fn open(
     by: Maker,
     name: &str,
     device: &str,
-    full: bool,
+    rights: Rights,
     guest: bool,
 ) -> Option<(String, String)> {
     let mut all = all();
@@ -181,7 +198,7 @@ pub fn open(
             by,
             name: name.to_string(),
             device: device.to_string(),
-            full,
+            rights,
             guest,
             admin: user.role == super::Role::Admin,
             since: now,
@@ -290,6 +307,15 @@ pub fn end_guests_of(app: &str) -> Vec<Ended> {
     end_where(|visit| visit.guest && matches!(&visit.by, Maker::App(by) if by == app))
 }
 
+/// Those with all the account has: it takes that back.
+pub fn end_same_of(app: &str, user_id: i64) -> Vec<Ended> {
+    end_where(|visit| {
+        visit.user_id == user_id
+            && visit.rights == Rights::Same
+            && matches!(&visit.by, Maker::App(by) if by == app)
+    })
+}
+
 /// A visit as the app that made it sees it.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -355,7 +381,8 @@ pub fn list(user_id: i64) -> Vec<View> {
             id: id.clone(),
             name: visit.name.clone(),
             device: visit.device.clone(),
-            full: visit.full,
+            full: visit.rights != Rights::Files,
+            same: visit.rights == Rights::Same,
             since: visit.since_ms,
             entered: visit.session.is_some(),
         })
@@ -382,7 +409,8 @@ pub fn of(session: &str) -> Option<(Arc<Scope>, Maker)> {
             let scope = Scope {
                 visit: id.clone(),
                 name: visit.name.clone(),
-                full: visit.full,
+                full: visit.rights != Rights::Files,
+                same: visit.rights == Rights::Same,
                 admin: visit.admin,
             };
             (Arc::new(scope), visit.by.clone())
@@ -423,11 +451,17 @@ const THERE: &[&str] = &[
     BROWSER,
 ];
 const BROWSER: &str = "web-browser";
+/// The app that lets people in (`apphost::host_api::may_let_in`): nobody who
+/// came in by it decides there.
+pub const LETS_IN: &str = "remote";
 
 /// Whether a visitor may use this app. An app nobody thought of here is one
 /// of the account's own apps: open with those, and on nobody's desktop who is
 /// an administrator.
 pub fn opens(scope: &Scope, app_id: &str) -> bool {
+    if scope.same {
+        return app_id != LETS_IN;
+    }
     if FILES.contains(&app_id) {
         return true;
     }
@@ -442,6 +476,9 @@ pub fn opens(scope: &Scope, app_id: &str) -> bool {
 /// Whether a visitor hears an event of this kind: those of the desktop and of
 /// files, and those of open apps, whose kinds begin with their name.
 pub fn hears(user: &super::AuthUser, scope: &Scope, kind: &str, data: &serde_json::Value) -> bool {
+    if scope.same {
+        return kind.split('.').next() != Some(LETS_IN);
+    }
     match kind {
         "hello" | "ping" | "resync" | "notice" | "monitor" | "access.changed"
         | "appearance.changed" | "prefs.changed" | "session.changed" | "session.revoked"
@@ -493,8 +530,23 @@ fn gate(name: &str) -> Option<Gate> {
     })
 }
 
-/// Whether a visitor's session may make this request.
-pub fn allows(scope: &Scope, method: &Method, path: &str) -> bool {
+/// What stays the account's own while somebody has all else of it: how it
+/// signs in, and who comes in.
+fn own_only(user_id: i64, method: &Method, path: &str) -> bool {
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    let mut parts = path.trim_matches('/').split('/').skip(1);
+    match (parts.next().unwrap_or_default(), parts.next()) {
+        ("visit" | LETS_IN, _) => true,
+        ("auth" | "setup" | "visits" | "appguests", _) => !read,
+        // (Routes read `%31` as 1: only another account's plain number counts.)
+        ("users", Some(id)) => !read && !id.parse().is_ok_and(|id: i64| id != user_id),
+        _ => false,
+    }
+}
+
+/// Whether a visitor's session may make this request, on the desktop of
+/// account `user_id`.
+pub fn allows(scope: &Scope, user_id: i64, method: &Method, path: &str) -> bool {
     let read = matches!(*method, Method::GET | Method::HEAD);
     // Who is signed in here, leaving, and who else visits.
     if (read && matches!(path, "/api/auth/me" | "/api/visits"))
@@ -502,15 +554,20 @@ pub fn allows(scope: &Scope, method: &Method, path: &str) -> bool {
     {
         return true;
     }
-    // What apps ask of the account's own pages, and the whole session at
-    // once: with it, windows a visitor does not see.
-    if path.starts_with("/api/desktop/requests")
-        || (*method == Method::PUT && path == "/api/desktop/session")
-    {
+    // The whole session at once: with it, windows a visitor does not see, and
+    // what is in them.
+    if *method == Method::PUT && path.starts_with("/api/desktop/session") {
         return false;
     }
     let app = access::middleware::app_for_path(path);
     if app.is_some_and(|app| !opens(scope, app)) {
+        return false;
+    }
+    if scope.same {
+        return !own_only(user_id, method, path);
+    }
+    // What apps ask of the account's own pages.
+    if path.starts_with("/api/desktop/requests") {
         return false;
     }
     let Some(name) = path
@@ -559,13 +616,14 @@ mod tests {
             visit: "v".into(),
             name: "Budi".into(),
             full,
+            same: false,
             admin: true,
         }
     }
 
     fn make(user: &AuthUser, device: &str) -> Option<(String, String)> {
         let by = Maker::Session(user.session_id.clone());
-        open(user, by, "Budi", device, false, false)
+        open(user, by, "Budi", device, Rights::Files, false)
     }
 
     /// A visitor whose browser is gone keeps nothing open, however long the
@@ -574,7 +632,7 @@ mod tests {
     fn a_visitor_who_is_gone_for_long_is_out() {
         let ani = user(9004);
         let by = Maker::App("some-app".into());
-        let (id, ticket) = open(&ani, by, "Budi", "", false, true).unwrap();
+        let (id, ticket) = open(&ani, by, "Budi", "", Rights::Files, true).unwrap();
         assert!(take(&ticket).is_some() && entered(&id, "s-9004"));
         let ids = [id.clone()];
         let ago = |past: Duration| {
@@ -590,9 +648,13 @@ mod tests {
         assert!(lapsed().iter().any(|visit| visit.id == id));
         // Those by a link end together, and nobody else's.
         let by = |app: &str| Maker::App(app.into());
-        open(&ani, by("some-app"), "Dewi", "", false, true).unwrap();
-        open(&ani, by("some-app"), "Budi", "", false, false).unwrap();
-        open(&ani, by("another-app"), "Eko", "", false, true).unwrap();
+        open(&ani, by("some-app"), "Dewi", "", Rights::Files, true).unwrap();
+        open(&ani, by("some-app"), "Budi", "", Rights::Same, false).unwrap();
+        open(&ani, by("some-app"), "Fani", "", Rights::Apps, false).unwrap();
+        open(&ani, by("another-app"), "Eko", "", Rights::Same, true).unwrap();
+        // The account takes back that people have all it has.
+        let same = end_same_of("some-app", 9004);
+        assert_eq!((same.len(), same[0].name.as_str()), (1, "Budi"));
         let names: Vec<String> = end_guests_of("some-app")
             .into_iter()
             .map(|v| v.name)
@@ -682,18 +744,18 @@ mod tests {
                 "/phpmyadmin/",
                 "/somewhere/else",
             ] {
-                assert!(!allows(&budi, &get, path), "GET {path}");
-                assert!(!allows(&budi, &post, path), "POST {path}");
+                assert!(!allows(&budi, 1, &get, path), "GET {path}");
+                assert!(!allows(&budi, 1, &post, path), "POST {path}");
             }
-            assert!(!allows(&budi, &Method::PUT, "/api/desktop/session"));
+            assert!(!allows(&budi, 1, &Method::PUT, "/api/desktop/session"));
             for path in [
                 "/api/visits",
                 "/api/auth/me",
                 "/api/appguests/remote",
                 "/api/system/info",
             ] {
-                assert!(allows(&budi, &get, path), "GET {path}");
-                assert!(!allows(&budi, &post, path), "POST {path}");
+                assert!(allows(&budi, 1, &get, path), "GET {path}");
+                assert!(!allows(&budi, 1, &post, path), "POST {path}");
             }
             for path in [
                 "/api/files/mkdir",
@@ -703,7 +765,7 @@ mod tests {
                 "/api/webstorage/wordcraft",
                 "/api/auth/logout",
             ] {
-                assert!(allows(&budi, &post, path), "POST {path}");
+                assert!(allows(&budi, 1, &post, path), "POST {path}");
             }
             for path in [
                 "/code/",
@@ -712,8 +774,8 @@ mod tests {
                 "/api/webbrowser/x",
                 "/api/mail/send",
             ] {
-                assert_eq!(allows(&budi, &get, path), full, "GET {path}");
-                assert_eq!(allows(&budi, &post, path), full, "POST {path}");
+                assert_eq!(allows(&budi, 1, &get, path), full, "GET {path}");
+                assert_eq!(allows(&budi, 1, &post, path), full, "POST {path}");
             }
             assert!(!opens(&budi, access::SERVER_FILES) && opens(&budi, "files"));
             // On the desktop of somebody who is no administrator, these are theirs.
@@ -729,20 +791,102 @@ mod tests {
                 "/api/mysql/databases",
                 "/api/some-app-of-later/x",
             ] {
-                assert!(!allows(&budi, &get, path), "GET {path}");
-                assert_eq!(allows(&theirs, &get, path), full, "GET {path}");
-                assert_eq!(allows(&theirs, &post, path), full, "POST {path}");
+                assert!(!allows(&budi, 1, &get, path), "GET {path}");
+                assert_eq!(allows(&theirs, 1, &get, path), full, "GET {path}");
+                assert_eq!(allows(&theirs, 1, &post, path), full, "POST {path}");
             }
             // What would be left behind: a link, a ticket to a domain.
             for path in ["/api/links", "/api/links/rules", "/api/domains/enter"] {
-                assert!(!allows(&theirs, &get, path), "GET {path}");
-                assert!(!allows(&theirs, &post, path), "POST {path}");
+                assert!(!allows(&theirs, 1, &get, path), "GET {path}");
+                assert!(!allows(&theirs, 1, &post, path), "POST {path}");
             }
             // An administrator's page would open these.
             for app in ["android", "mysql", "db", "logs", "terminal", "agent", "x"] {
                 assert!(!opens(&budi, app), "{app}");
             }
         }
+    }
+
+    /// Somebody with all the account has does what it does, but for its
+    /// sign-in and who else comes in.
+    #[test]
+    fn the_same_as_the_account_but_for_its_sign_in() {
+        let same = Scope {
+            same: true,
+            ..scope(true)
+        };
+        let user = visitor(&same);
+        assert!(user.is_admin() && user.acts_as() == "admin" && !user.is_limited());
+        assert!(!visitor(&scope(true)).is_admin());
+        let any = [Method::GET, Method::POST, Method::PUT, Method::DELETE];
+        for path in [
+            "/api/users",
+            "/api/users/2",
+            "/api/users/2/password",
+            "/api/settings",
+            "/api/docker/containers",
+            "/api/terminal/sessions",
+            "/api/ai/conversations",
+            "/api/pro/licenses",
+            "/api/packages/install",
+            "/api/desktop/requests/1/claim",
+            "/api/links",
+            "/phpmyadmin/",
+            "/code/",
+        ] {
+            for method in &any {
+                assert!(allows(&same, 1, method, path), "{method} {path}");
+            }
+        }
+        for path in ["/api/visit/enter", "/api/remote/doors", "/api/remote"] {
+            for method in &any {
+                assert!(!allows(&same, 1, method, path), "{method} {path}");
+            }
+        }
+        // The account's own user, in every way a route reads its number.
+        for path in [
+            "/api/auth/password",
+            "/api/auth/2fa",
+            "/api/auth/2fa/disable",
+            "/api/auth/sessions/x",
+            "/api/auth/window-consents",
+            "/api/setup",
+            "/api/users/1",
+            "/api/users/1/password",
+            "/api/users/01/2fa",
+            "/api/users/%31/password",
+            "/api/users/+1/sessions",
+            "/api/visits",
+            "/api/visits/x/keep",
+            "/api/appguests/remote",
+            "/api/appguests/%72emote",
+        ] {
+            assert!(allows(&same, 1, &Method::GET, path), "GET {path}");
+            for method in &any[1..] {
+                assert!(!allows(&same, 1, method, path), "{method} {path}");
+            }
+        }
+        for app in [
+            "controlpanel",
+            "terminal",
+            "agent",
+            "docker",
+            "pro",
+            access::SERVER_FILES,
+        ] {
+            assert!(opens(&same, app), "{app}");
+        }
+        assert!(!opens(&same, "remote"));
+        assert!(!allows(&same, 1, &Method::PUT, "/api/desktop/session"));
+        assert!(allows(
+            &same,
+            1,
+            &Method::POST,
+            "/api/desktop/session/changes"
+        ));
+        let hears = |kind: &str| hears(&user, &same, kind, &serde_json::Value::Null);
+        assert!(hears("security.changed") && hears("notification.created") && hears("ai.message"));
+        assert!(!hears("remote.live") && !hears("remote"));
     }
 
     #[test]

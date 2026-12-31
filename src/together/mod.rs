@@ -176,6 +176,36 @@ pub struct Who {
     /// Somebody the account let in: their visit, which it can end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visit: Option<String>,
+    /// How large its desktop is, in the desktop's pixels: a visitor's page
+    /// shows it in that size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
+    /// Its windows as its taskbar has them, which a visitor's page follows too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bar: Vec<String>,
+}
+
+/// Width and height of a page's desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "[f64; 2]", into = "[f64; 2]")]
+pub struct Size([f64; 2]);
+
+impl From<[f64; 2]> for Size {
+    fn from(size: [f64; 2]) -> Self {
+        Self(size.map(|n| {
+            if n.is_finite() {
+                n.clamp(200.0, 20_000.0)
+            } else {
+                200.0
+            }
+        }))
+    }
+}
+
+impl From<Size> for [f64; 2] {
+    fn from(size: Size) -> Self {
+        size.0
+    }
 }
 
 /// What a page says about itself when it connects.
@@ -189,6 +219,7 @@ pub struct Arrival {
     /// The color it had before.
     pub color: Option<u8>,
     pub visible: bool,
+    pub size: Option<Size>,
     /// Somebody who visits this desktop.
     pub visitor: Option<Scope>,
 }
@@ -205,6 +236,10 @@ pub struct Update {
     pub focus: Option<Option<String>>,
     #[serde(default, deserialize_with = "given")]
     pub follow: Option<Option<u32>>,
+    #[serde(default)]
+    pub size: Option<Size>,
+    #[serde(default)]
+    pub bar: Option<Vec<String>>,
 }
 
 fn given<'de, T, D>(from: D) -> Result<Option<Option<T>>, D::Error>
@@ -307,7 +342,20 @@ struct Person {
 impl Person {
     /// (A window nobody saved yet may be any app's: closed until it is there.)
     fn is_shut(&self, window: &str) -> bool {
-        self.visitor.is_some() && !self.seen.contains(window)
+        self.is_limited() && !self.seen.contains(window)
+    }
+
+    /// Somebody who visits, with less than the account has.
+    fn is_limited(&self) -> bool {
+        self.visitor.as_ref().is_some_and(|scope| !scope.same)
+    }
+
+    /// Which closed windows somebody has open, or works in, stays with them.
+    fn hears_of(&self, who: &Who) -> Who {
+        let mut who = who.clone();
+        who.focus = who.focus.filter(|window| !self.is_shut(window));
+        who.bar.retain(|window| !self.is_shut(window));
+        who
     }
 }
 
@@ -387,7 +435,6 @@ impl Inside {
             .or_else(|| message.get("k"))
             .or_else(|| message.pointer("/at/w"))
             .and_then(Value::as_str);
-        let focus = message.pointer("/who/focus").and_then(Value::as_str);
         for person in &self.people {
             let hears = match to {
                 To::Everyone => true,
@@ -396,17 +443,31 @@ impl Inside {
             };
             let shut = about.is_some_and(|key| {
                 person.is_shut(closed::window_of(key))
-                    || (person.visitor.is_some() && closed::is_server_text(key))
+                    || (person.is_limited() && closed::is_server_text(key))
             });
-            if hears && focus.is_some_and(|window| person.is_shut(window)) {
-                // Which closed window somebody works in stays with them.
-                let mut own = message.clone();
-                own["who"]["focus"] = Value::Null;
-                person.out.push(slot.clone(), own.to_string().into());
-            } else if hears && !shut {
+            if hears && !shut {
                 let text = text.get_or_insert_with(|| message.to_string().into());
                 person.out.push(slot.clone(), text.clone());
             }
+        }
+    }
+
+    /// Somebody came, or tells something new about their page.
+    fn tell_who(&self, to: To, who: &Who) {
+        let all = |who: &Who| json!({"t": "who", "who": who}).to_string().into();
+        let text: Utf8Bytes = all(who);
+        for person in &self.people {
+            if matches!(to, To::Others(from) | To::Watching(from) if person.who.p == from) {
+                continue;
+            }
+            person.out.push(
+                None,
+                if person.is_limited() {
+                    all(&person.hears_of(who))
+                } else {
+                    text.clone()
+                },
+            );
         }
     }
 
@@ -588,9 +649,11 @@ impl Room {
             follow: None,
             browser,
             visit: arrival.visitor.as_ref().map(|scope| scope.visit.clone()),
+            size: arrival.size,
+            bar: Vec::new(),
         };
         let out = Arc::new(Outbox::default());
-        inside.tell(To::Everyone, None, &json!({"t": "who", "who": who}));
+        inside.tell_who(To::Everyone, &who);
         inside.people.push(Person {
             who: who.clone(),
             session: arrival.session,
@@ -631,11 +694,17 @@ impl Room {
         if let Some(follow) = update.follow {
             who.follow = follow;
         }
+        if update.size.is_some() {
+            who.size = update.size;
+        }
+        if let Some(bar) = update.bar {
+            who.bar = bar;
+        }
         let who = who.clone();
         if !who.visible {
             inside.let_go_of(p);
         }
-        inside.tell(To::Others(p), None, &json!({"t": "who", "who": who}));
+        inside.tell_who(To::Others(p), &who);
     }
 
     pub fn point(&self, p: u32, at: &Pointer) {
@@ -911,6 +980,7 @@ impl Room {
     pub fn sight(&self, p: u32, window: &str) -> Sight {
         let inside = lock(&self.inside);
         match inside.people.iter().find(|person| person.who.p == p) {
+            Some(person) if !person.is_limited() && person.closed.contains(window) => Sight::Closed,
             Some(person) if !person.is_shut(window) => Sight::Open,
             Some(person) if !person.closed.contains(window) => Sight::Unknown,
             _ => Sight::Closed,
@@ -1235,17 +1305,10 @@ impl Seat {
             let mut inside = lock(&self.room.inside);
             inside.close_windows(doc.session.as_ref());
             inside.saw(doc.session.as_ref());
-            let shut = |who: &Who| {
-                let mut people = inside.people.iter().filter(|person| person.who.p == self.p);
-                people.any(|person| who.focus.as_deref().is_some_and(|w| person.is_shut(w)))
-            };
-            let mut people = self.room_people(&inside);
-            for who in &mut people {
-                if shut(who) {
-                    who.focus = None;
-                }
+            if let Some(me) = inside.people.iter().find(|person| person.who.p == self.p) {
+                let people = inside.people.iter().map(|person| me.hears_of(&person.who));
+                hello["people"] = json!(people.collect::<Vec<_>>());
             }
-            hello["people"] = json!(people);
         }
         let held: Vec<(String, u32)> = {
             let inside = lock(&self.room.inside);
@@ -1303,14 +1366,6 @@ impl Seat {
                 &json!({"t": "no", "id": id, "error": error, "v": before, "session": self.session_of(&doc)}),
             ),
         }
-    }
-
-    fn room_people(&self, inside: &Inside) -> Vec<Who> {
-        inside
-            .people
-            .iter()
-            .map(|person| person.who.clone())
-            .collect()
     }
 
     /// The session as this page gets it.
@@ -1521,6 +1576,7 @@ mod tests {
             visit: "v".into(),
             name: "Budi".into(),
             full: false,
+            same: false,
             admin: true,
         });
         let (b, out) = room.enter(visits).unwrap();
@@ -1544,10 +1600,49 @@ mod tests {
             room.typing(a, Some(key));
         }
         room.grab(a, "w-cp".into());
+        let bar = json!({"focus": "w-cp", "bar": ["w-cp", "w-fs"], "size": [1512, 860.0]});
+        room.update(a, serde_json::from_value(bar).unwrap());
         let got = heard(&out).await;
-        assert_eq!(kinds(&got), ["all", "text", "in"]);
+        assert_eq!(kinds(&got), ["all", "text", "in", "who"]);
         assert_eq!(got[0]["session"]["windows"].as_array().unwrap().len(), 1);
         assert_eq!(got[1]["k"], "w-fs/input|Name|0");
+        let who = &got[3]["who"];
+        assert!(who.get("focus").is_none());
+        assert_eq!(
+            (&who["bar"], &who["size"]),
+            (&json!(["w-fs"]), &json!([1512.0, 860.0]))
+        );
+    }
+
+    /// With all the account has, they see it all, and nothing of what they do
+    /// in the window of the app that let them in counts.
+    #[tokio::test]
+    async fn a_visitor_with_all_the_account_has_hears_it_all() {
+        let room = Room::new();
+        let (a, _) = room.enter(arrival("p-a")).unwrap();
+        let mut visits = arrival("p-b");
+        visits.visitor = Some(Scope {
+            visit: "v".into(),
+            name: "Budi".into(),
+            full: true,
+            same: true,
+            admin: true,
+        });
+        let (b, out) = room.enter(visits).unwrap();
+        let window = |key: &str, app: &str| json!({"key": key, "appId": app, "state": "normal"});
+        let session: DesktopSession = serde_json::from_value(json!({
+            "version": 1, "windows": [window("w-rr", "remote"), window("w-cp", "controlpanel")],
+        }))
+        .unwrap();
+        room.tell_session(1, &session);
+        assert_eq!(room.sight(b, "w-rr"), Sight::Closed);
+        assert_eq!(room.sight(b, "w-cp"), Sight::Open);
+        assert_eq!(room.sight(b, "w-new"), Sight::Open);
+        room.grab(a, "w-rr".into());
+        room.typing(a, Some("w-cp/path|/server/etc|0"));
+        let got = heard(&out).await;
+        assert_eq!(kinds(&got), ["all", "grab", "in"]);
+        assert_eq!(got[0]["session"]["windows"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

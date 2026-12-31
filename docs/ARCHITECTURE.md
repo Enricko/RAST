@@ -520,7 +520,9 @@ Somebody who **visits** (`src/auth/visit.rs`, docs/API.md) is one more page of
 the account, with a session of their own that reaches less. Because the
 account's pages repeat what the others do, `src/together/closed.rs` keeps the
 windows of apps that are closed to a visitor apart: nothing about them is taken
-from the visitor, and nothing is told to them.
+from the visitor, and nothing is told to them. A visitor with the same access as
+the account sees every window; what is in the one of the app that let them in
+stays with the account.
 
 ## The desktop loads in parts
 

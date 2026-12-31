@@ -59,5 +59,20 @@
     "merged": { "version": 1, "focused": null, "stage": { "w": 1920, "h": 1022 }, "dialogs": [{ "name": "sign-out" }], "windows": [
       { "key": "w-a", "appId": "files", "rect": { "x": 1, "y": 2, "w": 500, "h": 400 }, "state": "snapped", "snap": { "x": 0, "y": 0, "w": 0.5, "h": 1, "group": "g-1" }, "minimized": false }
     ] }
+  },
+  {
+    "name": "a window put over the edge, and one moved back",
+    "session": { "version": 1, "focused": null, "windows": [
+      { "key": "w-a", "appId": "files", "rect": { "x": 40, "y": 30, "w": 900, "h": 600 }, "state": "normal", "minimized": false },
+      { "key": "w-b", "appId": "monitor", "rect": { "x": 40, "y": 700, "w": 900, "h": 600 }, "state": "normal", "minimized": false, "hangs": true }
+    ] },
+    "changes": { "windows": [
+      { "key": "w-a", "place": { "rect": { "x": 40, "y": 640, "w": 900, "h": 600 }, "state": "normal", "minimized": false, "hangs": true } },
+      { "key": "w-b", "place": { "rect": { "x": 40, "y": 30, "w": 900, "h": 600 }, "state": "normal", "minimized": false } }
+    ] },
+    "merged": { "version": 1, "focused": null, "windows": [
+      { "key": "w-a", "appId": "files", "rect": { "x": 40, "y": 640, "w": 900, "h": 600 }, "state": "normal", "minimized": false, "hangs": true },
+      { "key": "w-b", "appId": "monitor", "rect": { "x": 40, "y": 30, "w": 900, "h": 600 }, "state": "normal", "minimized": false }
+    ] }
   }
 ]

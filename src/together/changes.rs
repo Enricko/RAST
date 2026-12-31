@@ -82,6 +82,8 @@ pub struct Placement {
     pub snap: Option<SnapSlot>,
     #[serde(default)]
     pub minimized: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hangs: bool,
 }
 
 /// Text typed into a field (`null`: no longer kept).
@@ -173,6 +175,7 @@ impl WindowChange {
             window.state = place.state;
             window.snap = place.snap.clone();
             window.minimized = place.minimized;
+            window.hangs = place.hangs;
         }
         if let Some(params) = &self.params {
             window.params = params.clone();

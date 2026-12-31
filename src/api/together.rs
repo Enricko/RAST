@@ -57,14 +57,17 @@ use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
-    api::{desktop_requests::page_id, host_terminal::session_valid, terminal::same_origin},
+    api::{
+        desktop::MAX_WINDOWS, desktop_requests::page_id, host_terminal::session_valid,
+        terminal::same_origin,
+    },
     auth::{csrf, AuthUser},
     error::{AppError, AppResult},
     state::AppState,
     together::{
         changes::SessionChanges,
         closed::{is_server_text, window_of},
-        Arrival, Frame, Pointer, Room, Seat, Sight, Update, Words, MAX_BROUGHT, PAGES_EVENT,
+        Arrival, Frame, Pointer, Room, Seat, Sight, Size, Update, Words, MAX_BROUGHT, PAGES_EVENT,
     },
 };
 
@@ -181,13 +184,13 @@ enum Word {
 
 impl Word {
     /// What the window or the file this is about is to a visitor.
-    fn sight(&self, room: &Room, p: u32) -> Sight {
+    fn sight(&self, room: &Room, p: u32, limited: bool) -> Sight {
         match self {
             Self::Text { k, .. }
             | Self::Whole { k, .. }
             | Self::End { k, .. }
             | Self::Forget { k }
-                if is_server_text(k) =>
+                if limited && is_server_text(k) =>
             {
                 Sight::Closed
             }
@@ -250,7 +253,8 @@ impl Early {
     fn known(&mut self, room: &Room, p: u32) -> Vec<Word> {
         let mut known = Vec::new();
         for (word, size, since) in std::mem::take(&mut self.words) {
-            match word.sight(room, p) {
+            // (Only those who are limited wait for a window.)
+            match word.sight(room, p, true) {
                 Sight::Unknown => self.words.push_back((word, size, since)),
                 sight => {
                     self.size -= size;
@@ -279,6 +283,8 @@ struct Start {
     color: Option<u8>,
     #[serde(default)]
     visible: bool,
+    #[serde(default)]
+    size: Option<Size>,
 }
 
 /// Something a person wrote that others see: one line, at most `max` long.
@@ -320,6 +326,7 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
     }
     let visit = user.visit.as_deref().cloned();
     let visitor = visit.is_some();
+    let limited = user.is_limited();
     let arrival = Arrival {
         page: start.page,
         session: user.session_id.clone(),
@@ -331,6 +338,7 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
         device: label(&start.device, MAX_LABEL),
         color: start.color,
         visible: start.visible,
+        size: start.size,
         visitor: visit,
     };
     let Some(seat) = state.together.enter(user.id, arrival) else {
@@ -380,7 +388,8 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser) {
                     }
                     match serde_json::from_str(text.as_str()) {
                         Ok(word) if visitor => {
-                            take_from_visitor(&state, &seat, &mut early, word, text.len()).await
+                            let size = text.len();
+                            take_from_visitor(&state, &seat, limited, &mut early, word, size).await
                         }
                         Ok(word) => take(&state, &seat, visitor, word).await,
                         // A newer page's word, or none: the rest goes on.
@@ -442,6 +451,7 @@ async fn settle(mut sending: tokio::task::JoinHandle<()>) {
 async fn take_from_visitor(
     state: &AppState,
     seat: &Seat,
+    limited: bool,
     early: &mut Early,
     word: Word,
     size: usize,
@@ -449,7 +459,7 @@ async fn take_from_visitor(
     for word in early.known(&seat.room, seat.p) {
         take(state, seat, true, word).await;
     }
-    match word.sight(&seat.room, seat.p) {
+    match word.sight(&seat.room, seat.p, limited) {
         Sight::Open => take(state, seat, true, word).await,
         Sight::Unknown if word.keeps() => early.keep(word, size),
         Sight::Unknown | Sight::Closed => return,
@@ -492,6 +502,10 @@ async fn take(state: &AppState, seat: &Seat, visitor: bool, word: Word) {
                 .filter(|_| !visitor)
                 .map(|name| label(&name, MAX_LABEL));
             update.focus = update.focus.map(|w| w.filter(|w| window(w)));
+            if let Some(bar) = &mut update.bar {
+                bar.retain(|w| window(w));
+                bar.truncate(MAX_WINDOWS);
+            }
             room.update(p, update);
         }
         Word::Say { text } => {

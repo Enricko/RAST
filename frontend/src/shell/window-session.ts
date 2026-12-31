@@ -48,6 +48,8 @@ export interface SavedWindow {
   minimized: boolean;
   /** The snap layout slot when `state` is "snapped". */
   snap?: SnapPlace;
+  /** Somebody put it partly off the desktop: it stays there on every screen. */
+  hangs?: true;
   /** Scroll positions and typed text inside the window. */
   view?: WindowView;
   /** Dialogs open in the window, with what was typed in them. */
@@ -76,6 +78,7 @@ export interface SessionUpdate {
 export function placementOf(window: SavedWindow): WindowPlacement {
   const placement: WindowPlacement = { rect: window.rect, state: window.state, minimized: window.minimized };
   if (window.state === "snapped" && window.snap) placement.snap = { ...window.snap };
+  if (window.hangs) placement.hangs = true;
   return placement;
 }
 

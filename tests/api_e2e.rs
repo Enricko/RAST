@@ -16119,6 +16119,92 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
     assert_eq!(links(false).await.0, StatusCode::OK);
     assert_eq!(me(visitor).await.0, StatusCode::UNAUTHORIZED);
 
+    // With all the account has, on an administrator's desktop: it says so by
+    // itself, and that lets people in too.
+    let desk = format!("/v1/users/{}/visits", chief.user_id);
+    let eko = json!({"name": "Eko", "same": true});
+    let same = || ask("POST", desk.clone(), eko.clone(), remote.clone());
+    let says = || ask("GET", desk.clone(), Value::Null, remote.clone());
+    let back = |what: &str| {
+        let path = format!("/api/auth/window-consents/remote/{what}");
+        let headers = chief.headers_with_csrf();
+        let server = &server;
+        async move { server.request("DELETE", &path, None, headers).await.0 }
+    };
+    for (consent, refused) in [
+        ("visits-same", "consent_required"),
+        ("visits", "consent_required"),
+        ("visits-same", "same_consent_required"),
+    ] {
+        if refused == "consent_required" {
+            assert_eq!(back("visits").await, StatusCode::OK);
+            assert_eq!(says().await.1, json!({"allowed": false, "same": false}));
+        }
+        assert_eq!(same().await.1["error"]["code"], refused);
+        let (status, body) =
+            allow_window(&server, &chief, "remote", consent, ADMIN_PASSWORD, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(says().await.1, json!({"allowed": true, "same": true}));
+    // (No page makes such a visit by itself.)
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/visits",
+            Some(eko.clone()),
+            chief.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, made) = same().await;
+    let (_, headers, _) = enter(made["ticket"].clone()).await;
+    let visitor = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    let (status, _, seen) = me(visitor.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen["user"]["role"], "admin");
+    assert_eq!(seen["visit"], json!({"name": "Eko", "same": true}));
+    let does = |method: &'static str, path: &'static str, body: Option<Value>| {
+        let mut headers = with_cookie(&visitor);
+        let token = seen["csrfToken"].as_str().expect("token");
+        headers.insert("x-csrf-token", token.parse().expect("header"));
+        let server = &server;
+        async move {
+            let (status, _, body) = server.request(method, path, body, headers).await;
+            (status, body)
+        }
+    };
+    assert_eq!(does("GET", "/api/users", None).await.0, StatusCode::OK);
+    let (own, _, _) = server
+        .request("GET", "/api/terminal/status", None, chief.headers())
+        .await;
+    let (theirs, _) = does("GET", "/api/terminal/status", None).await;
+    assert_eq!((own, theirs), (StatusCode::OK, StatusCode::OK));
+    let group = Some(json!({"name": "by-eko"}));
+    assert!(does("POST", "/api/groups", group).await.0.is_success());
+    // Its window stands on their desktop, and is the account's.
+    let (_, windows) = does("GET", "/api/appfiles", None).await;
+    assert_eq!(windows["apps"][0]["stays"], true, "{windows}");
+    let word = Some(json!({"currentPassword": ADMIN_PASSWORD, "newPassword": USER_PASSWORD}));
+    for (method, path, body) in [
+        ("POST", "/api/auth/password", word),
+        ("DELETE", "/api/auth/sessions", None),
+        ("DELETE", "/api/auth/window-consents/remote/visits", None),
+        ("POST", "/api/visits", Some(json!({"name": "Fani"}))),
+        (
+            "PUT",
+            "/api/appguests/remote",
+            Some(json!({"allowed": true})),
+        ),
+        ("GET", "/api/remote/live", None),
+    ] {
+        let (status, body) = does(method, path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    // Taken back, whoever has it is out; others may come in as before.
+    assert_eq!(back("visits-same").await, StatusCode::OK);
+    assert_eq!(me(visitor.clone()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(says().await.1, json!({"allowed": true, "same": false}));
+
     // Taking the consent back signs out whoever came by it, and so does a new password.
     host = server.login("faraway", USER_PASSWORD).await;
     for by_password in [false, true] {

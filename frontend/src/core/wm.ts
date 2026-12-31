@@ -65,6 +65,8 @@ export interface WindowPlacement {
   minimized: boolean;
   /** The slot when `state` is "snapped". */
   snap?: SnapPlace | null;
+  /** Somebody put it partly off the desktop: it stays there on every screen. */
+  hangs?: boolean;
 }
 
 export interface WindowInfo {
@@ -139,6 +141,8 @@ interface WindowRecord {
    * instead of the phone's full-screen layout).
    */
   desktopPlacement: Omit<WindowPlacement, "minimized"> | null;
+  /** Its own place is partly off the desktop because somebody put it there. */
+  hangs: boolean;
   defaultSize: { w: number; h: number };
   resizeCallbacks: Set<() => void>;
   closeCallbacks: Set<() => void>;
@@ -169,6 +173,8 @@ export interface WindowManagerOptions {
 }
 
 const MOBILE_BREAKPOINT = 820;
+
+const sameBox = (a: WindowRect, b: WindowRect): boolean => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
 /** Every window fills the screen here. */
 export function isPhoneScreen(): boolean {
   return stageSize().width <= MOBILE_BREAKPOINT;
@@ -335,6 +341,7 @@ export class WindowManager {
       prevRect: null,
       maximizeButton,
       desktopPlacement: null,
+      hangs: false,
       defaultSize: app.defaultSize ?? DEFAULT_SIZE,
       resizeCallbacks: new Set(),
       closeCallbacks: new Set(),
@@ -777,6 +784,7 @@ export class WindowManager {
       : this.desktopPlacementOf(record);
     const placement: WindowPlacement = { rect: base.rect ? { ...base.rect } : null, state: base.state, minimized: record.minimized };
     if (base.state === "snapped" && base.snap) placement.snap = { ...base.snap };
+    if (base.hangs) placement.hangs = true;
     return placement;
   }
 
@@ -789,6 +797,7 @@ export class WindowManager {
         rect: placement.rect ? { ...placement.rect } : null,
         state: placement.state,
         snap: placement.snap ? { ...placement.snap } : null,
+        hangs: placement.hangs === true,
       };
     } else {
       this.applyPlacement(record, placement, record.defaultSize);
@@ -849,8 +858,8 @@ export class WindowManager {
 
   /**
    * Show a window where somebody at another device has it while they move it.
-   * Their screen may be larger: it stays within reach here. (Where it ends
-   * comes with `arrange`.)
+   * Their screen may be larger: its title bar stays within reach here.
+   * (Where it ends comes with `arrange`.)
    */
   showFrame(id: string, frame: WindowFrame): void {
     const record = this.records.get(id);
@@ -859,7 +868,7 @@ export class WindowManager {
       record.snap.rect = frame.slot;
       this.placeSnapped(record);
     } else if (frame.rect && !record.snap) {
-      this.setRect(record, this.reachable(frame.rect));
+      this.setRect(record, this.inReach(frame.rect));
     }
   }
 
@@ -889,15 +898,17 @@ export class WindowManager {
   }
 
   private desktopPlacementOf(record: WindowRecord): Omit<WindowPlacement, "minimized"> {
-    if (record.maximized) return { rect: record.prevRect ? { ...record.prevRect } : null, state: "maximized" };
+    const { hangs } = record;
+    if (record.maximized) return { rect: record.prevRect ? { ...record.prevRect } : null, state: "maximized", hangs };
     if (record.snap) {
       return {
         rect: record.prevRect ? { ...record.prevRect } : this.rectOf(record),
         state: "snapped",
         snap: { ...record.snap.rect, group: record.snap.group },
+        hangs,
       };
     }
-    return { rect: this.rectOf(record), state: "normal" };
+    return { rect: this.rectOf(record), state: "normal", hangs };
   }
 
   /** Show a window at a saved placement (desktop-sized screens). */
@@ -909,6 +920,7 @@ export class WindowManager {
     record.maximized = false;
     record.snap = null;
     record.prevRect = null;
+    record.hangs = placement.hangs === true;
     record.el.classList.remove("is-maximized", "is-tiled", "is-snapped");
     if (placement.rect) this.setRect(record, placement.rect);
     else this.applyDefaultRect(record, size);
@@ -974,12 +986,29 @@ export class WindowManager {
     }
     // Keep windows reachable after a viewport resize.
     const rect = this.rectOf(record);
-    const next = this.reachable(rect);
-    if (next.x !== rect.x || next.y !== rect.y || next.w !== rect.w || next.h !== rect.h) this.setRect(record, next);
+    const next = record.hangs ? this.inReach(rect) : this.whole(rect);
+    if (!sameBox(next, rect)) this.setRect(record, next);
   }
 
-  /** A window's place on this screen: as large as fits, its title bar within reach. */
-  private reachable(rect: WindowRect): WindowRect {
+  /** Somebody moved or resized a window here: whether it hangs over the edge now. */
+  private settled(record: WindowRecord): void {
+    if (this.isMobile || record.maximized || record.snap) return;
+    const rect = this.rectOf(record);
+    record.hangs = !sameBox(this.whole(rect), rect);
+  }
+
+  /** As far as a window may be dragged: its title bar stays within reach. */
+  private inReach(rect: WindowRect): WindowRect {
+    const bounds = this.bounds();
+    return {
+      ...rect,
+      x: Math.min(Math.max(rect.x, -rect.w + 120), bounds.w - 80),
+      y: Math.min(Math.max(rect.y, 0), bounds.h - 60),
+    };
+  }
+
+  /** Where all of a window shows: as large as fits, moved onto the desktop. */
+  private whole(rect: WindowRect): WindowRect {
     const bounds = this.bounds();
     const w = Math.min(rect.w, bounds.w - 16);
     const h = Math.min(rect.h, bounds.h - 16);
@@ -1628,15 +1657,11 @@ export class WindowManager {
         if (record.maximized || record.snap) tearOff(event);
       }
       this.updateSnap(event.clientX, event.clientY);
-      const bounds = this.bounds();
-      const rect = this.rectOf(record);
-      const maxX = bounds.w - 80;
-      const maxY = bounds.h - 60;
       const f = displayFactor();
-      const x = Math.min(Math.max(originX + (event.clientX - startX) / f, -rect.w + 120), maxX);
-      const y = Math.min(Math.max(originY + (event.clientY - startY) / f, 0), maxY);
-      record.el.style.left = `${Math.round(x)}px`;
-      record.el.style.top = `${Math.round(y)}px`;
+      this.setRect(
+        record,
+        this.inReach({ ...this.rectOf(record), x: originX + (event.clientX - startX) / f, y: originY + (event.clientY - startY) / f }),
+      );
       this.options.onFrame?.(record.id, { rect: this.rectOf(record) });
     };
 
@@ -1648,10 +1673,9 @@ export class WindowManager {
       if (record.titlebar.hasPointerCapture(event.pointerId)) {
         record.titlebar.releasePointerCapture(event.pointerId);
       }
-      if (moved && event.type === "pointerup") {
-        this.applySnap(record);
-        this.emitChange();
-      } else if (moved) {
+      if (moved) {
+        if (event.type === "pointerup") this.applySnap(record);
+        this.settled(record);
         this.emitChange();
       }
       this.hideSnapPreview();
@@ -1667,6 +1691,7 @@ export class WindowManager {
         record.cancelMove = null;
         this.hideSnapPreview();
         record.el.classList.remove("is-dragging");
+        this.settled(record);
         this.emitChange();
         if (held) this.options.onRelease?.(record.id);
       }
@@ -1800,6 +1825,7 @@ export class WindowManager {
         divider = null;
       }
       record.resizeCallbacks.forEach((cb) => cb());
+      this.settled(record);
       this.emitChange();
       for (const id of held) this.options.onRelease?.(id);
       held = [];

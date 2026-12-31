@@ -461,9 +461,10 @@ pub async fn set_password(
     // Nobody comes onto the desktop by what was allowed with the old one:
     // both change together.
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND app_id = ?")
+    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND app_id IN (?, ?)")
         .bind(id)
         .bind(crate::auth::window::VISITS)
+        .bind(crate::auth::window::SAME)
         .execute(&mut *tx)
         .await?;
     let res = sqlx::query(

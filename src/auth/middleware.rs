@@ -163,7 +163,7 @@ pub async fn require_auth(
 
     // A visitor's session (auth::visit) reaches what its account opened.
     if let Some(scope) = &user.visit {
-        if !crate::auth::visit::allows(scope, req.method(), req.uri().path()) {
+        if !crate::auth::visit::allows(scope, user.id, req.method(), req.uri().path()) {
             return Err(AppError::Forbidden("this is closed to visitors"));
         }
     }

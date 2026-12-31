@@ -36,7 +36,7 @@ export function taskbarSlots<W extends TaskbarWindow>(
   for (const appId of pins) {
     if (placed.has(appId)) continue;
     placed.add(appId);
-    const own = windows.filter((win) => win.appId === appId);
+    const own = orderRunning(windows.filter((win) => win.appId === appId), runningOrder);
     if (own.length > 0) {
       for (const win of own) slots.push({ kind: "window", win, pinned: true });
     } else if (canLaunch(appId)) {

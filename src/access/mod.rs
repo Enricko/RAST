@@ -838,8 +838,9 @@ pub async fn app_access(pool: &SqlitePool, user: &AuthUser, app_id: &str) -> App
     // A visitor has what the account opened to them (auth::visit), of what
     // the account has itself.
     if let Some(scope) = &user.visit {
-        let open = crate::auth::visit::opens(scope, app_id) && !app_admin_only(app_id);
-        if !open || scope.admin {
+        let open =
+            crate::auth::visit::opens(scope, app_id) && (scope.same || !app_admin_only(app_id));
+        if !open || (scope.admin && !scope.same) {
             return Ok(AppAccess {
                 app_id: app_id.to_string(),
                 allowed: open,

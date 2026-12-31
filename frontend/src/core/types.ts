@@ -46,7 +46,7 @@ export interface MeResponse {
   /** The one app a window session opens (host API 8). */
   windowApp?: string;
   /** Somebody else works on this account's desktop here, by this name (docs/API.md, Visits). */
-  visit?: { name: string };
+  visit?: { name: string; same?: boolean };
   /** Sign out after this many minutes without input; 0 = never (Control Panel → Security). */
   idleLogoutMinutes?: number;
 }

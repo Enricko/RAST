@@ -9,7 +9,8 @@
 
 import "../../styles/together.css";
 import type { TextOrigin } from "../../core/app";
-import { rectToStage } from "../../core/display";
+import { onDisplayChange, rectToStage, stageSize } from "../../core/display";
+import { showsWindows } from "../../core/display-math";
 import { h } from "../../core/dom";
 import type { ToastCenter } from "../../core/toast";
 import type { WindowFrame, WindowManager, WindowRect } from "../../core/wm";
@@ -48,6 +49,11 @@ export interface TogetherHost {
   lead(key: string): void;
   openPanel(build: () => { el: HTMLElement; dispose(): void }, anchor: HTMLElement): void;
   closePanel(): void;
+  /** The windows as the taskbar has them, and as another screen's has them. */
+  bar(): string[];
+  showBar(keys: string[]): void;
+  /** Lay this desktop out as on a screen of this size. */
+  showScreen(size: { width: number; height: number }): void;
   /** Whether others are on this desktop changed. */
   live(on: boolean): void;
 }
@@ -188,6 +194,11 @@ export function startTogether(host: TogetherHost): Together {
   const beside = (): boolean => line.connected && others().some((who) => who.visible);
   const labelOf = (p: number): string => labelsOf(others()).get(p) ?? "Somebody";
 
+  const sizeHere = (): [number, number] => {
+    const { width, height } = stageSize();
+    return [Math.round(width), Math.round(height)];
+  };
+
   const line = new Line({
     start: () => ({
       csrf: host.csrf(),
@@ -197,6 +208,7 @@ export function startTogether(host: TogetherHost): Together {
       device: deviceName(),
       color: Number(kept(COLOR) ?? -1) >= 0 ? Number(kept(COLOR)) : null,
       visible: document.visibilityState === "visible",
+      size: sizeHere(),
     }),
     heard,
     lost,
@@ -378,7 +390,9 @@ export function startTogether(host: TogetherHost): Together {
     for (const [key, p] of word.held) if (p !== you) hold(key, p);
     toldFocus = undefined;
     toldField = null;
+    toldBar = "";
     peopleChanged();
+    tellBar();
   }
 
   /** The line is gone: this page goes on by itself, and saves as a page alone does. */
@@ -395,8 +409,44 @@ export function startTogether(host: TogetherHost): Together {
 
   // ----------------------------------------------------------- the people
 
+  /**
+   * A visitor's page shows the desktop as the account's own screen has it:
+   * in its size, and with its taskbar. While that screen is away it stays so.
+   */
+  let screen = 0;
+  let shownScreen = "";
+  let shownBar = "";
+  function asTheirs(): void {
+    if (!people.get(you)?.visit) return;
+    const shows = (who: Who | undefined): boolean => Boolean(who && !who.visit && who.size && showsWindows({ width: who.size[0], height: who.size[1] }));
+    const theirs = (followed === null ? undefined : [people.get(followed)].find(shows)) ?? [people.get(screen)].find(shows)
+      ?? others().filter(shows).sort((a, b) => Number(b.visible) - Number(a.visible) || a.p - b.p)[0];
+    if (!theirs?.size) return;
+    screen = theirs.p;
+    const [width, height] = theirs.size;
+    if (shownScreen !== `${width},${height}`) {
+      shownScreen = `${width},${height}`;
+      host.showScreen({ width, height });
+    }
+    const bar = theirs.bar ?? [];
+    if (bar.length && shownBar !== bar.join()) {
+      shownBar = bar.join();
+      host.showBar(bar);
+    }
+  }
+
+  let toldBar = "";
+  function tellBar(): void {
+    if (!line.connected || people.get(you)?.visit) return;
+    const bar = host.bar();
+    if (toldBar === bar.join()) return;
+    toldBar = bar.join();
+    say({ t: "me", bar });
+  }
+
   let toldLive = false;
   function peopleChanged(): void {
+    asTheirs();
     if (toldLive !== others().length > 0) {
       toldLive = !toldLive;
       host.live(toldLive);
@@ -680,6 +730,7 @@ export function startTogether(host: TogetherHost): Together {
     hiddenTimer = window.setTimeout(() => line.close(), ALONE_MS);
   };
   const onOnline = (): void => line.hurry();
+  const offDisplay = onDisplayChange(() => say({ t: "me", size: sizeHere() }));
   const onScroll = (): void => pointers.kick();
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("online", onOnline);
@@ -720,6 +771,7 @@ export function startTogether(host: TogetherHost): Together {
       keyboard.look();
       if (!line.connected) return;
       tellFocus();
+      tellBar();
       pointers.kick();
       panel?.refresh();
     },
@@ -771,6 +823,7 @@ export function startTogether(host: TogetherHost): Together {
       if (animation) window.cancelAnimationFrame(animation);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onOnline);
+      offDisplay();
       host.windows.removeEventListener("scroll", onScroll, true);
       layer.remove();
       frame.remove();

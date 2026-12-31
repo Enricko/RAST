@@ -5,6 +5,10 @@
 //! is typed, a click opens its dialog), with the account's own rights. So
 //! what concerns such a window is neither taken from a visitor nor told to
 //! them; the versions go on as for everybody.
+//!
+//! Somebody with all the account has (`Scope::same`) sees its desktop as it is.
+//! Only the window of the app that let them in stays the account's: they see
+//! and move it, and what is in it is not told to them, nor taken from them.
 
 use std::collections::HashSet;
 
@@ -55,7 +59,8 @@ fn shows_server(params: Option<&Value>, dialogs: &[SavedDialog]) -> bool {
             .any(|dialog| names_server_in(dialog.params.as_ref()))
 }
 
-/// The keys of the windows that are closed to a visitor.
+/// The keys of the windows that are closed to a visitor (with all the account
+/// has: only what is in them).
 pub fn keys(session: Option<&DesktopSession>, scope: &Scope) -> HashSet<String> {
     session.map_or_else(HashSet::new, |session| {
         session
@@ -63,7 +68,7 @@ pub fn keys(session: Option<&DesktopSession>, scope: &Scope) -> HashSet<String> 
             .iter()
             .filter(|window| {
                 !opens(scope, &window.app_id)
-                    || shows_server(window.params.as_ref(), &window.dialogs)
+                    || (!scope.same && shows_server(window.params.as_ref(), &window.dialogs))
             })
             .map(|window| window.key.clone())
             .collect()
@@ -74,6 +79,16 @@ pub fn keys(session: Option<&DesktopSession>, scope: &Scope) -> HashSet<String> 
 pub fn session_for(session: Option<&DesktopSession>, scope: &Scope) -> Option<DesktopSession> {
     let mut session = session?.clone();
     let closed = keys(Some(&session), scope);
+    if scope.same {
+        for window in &mut session.windows {
+            if closed.contains(&window.key) {
+                window.params = None;
+                window.view = None;
+                window.dialogs.clear();
+            }
+        }
+        return Some(session);
+    }
     session
         .windows
         .retain(|window| !closed.contains(&window.key));
@@ -101,6 +116,18 @@ pub fn changes_for(
     scope: &Scope,
 ) -> SessionChanges {
     let mut changes = changes.clone();
+    if scope.same {
+        for window in &mut changes.windows {
+            let app = window.app_id.as_deref();
+            if closed.contains(&window.key) || app.is_some_and(|app| !opens(scope, app)) {
+                window.params = None;
+                window.scroll.clear();
+                window.fields.clear();
+                window.dialogs = None;
+            }
+        }
+        return changes;
+    }
     let shut: HashSet<String> = changes
         .windows
         .iter()
@@ -137,6 +164,9 @@ pub fn changes_from(
 ) -> SessionChanges {
     let closed = keys(session, scope);
     let mut taken = changes_for(changes, &closed, scope);
+    if scope.same {
+        return taken;
+    }
     // New windows take free places: those at the bottom would give way.
     let there = |key: &str| {
         let mut windows = session.iter().flat_map(|session| &session.windows);
@@ -192,6 +222,7 @@ mod tests {
             visit: "v".into(),
             name: "Budi".into(),
             full,
+            same: false,
             admin: false,
         }
     }
@@ -225,6 +256,47 @@ mod tests {
         assert_eq!(seen(false), ["fs"]);
         assert_eq!(seen(true), ["fs", "sh"]);
         assert!(session_for(None, &scope(true)).is_none());
+        // With all the account has: its desktop as it is.
+        let same = Scope {
+            same: true,
+            ..scope(true)
+        };
+        let as_json = |session: &DesktopSession| serde_json::to_value(session).unwrap();
+        let seen = |session| as_json(&session_for(Some(session), &same).unwrap());
+        assert_eq!(seen(&session), as_json(&session));
+        assert!(keys(Some(&session), &same).is_empty());
+        let asked: SessionChanges = serde_json::from_value(json!({
+            "windows": [{"key": "cp", "params": {"path": "/server/etc"}}], "closed": ["sh"],
+            "order": ["cp", "fs"], "dialogs": [{"name": "sign-out"}],
+        }))
+        .unwrap();
+        let taken = changes_from(&asked, Some(&session), &same);
+        assert_eq!(
+            serde_json::to_value(&taken).unwrap(),
+            serde_json::to_value(&asked).unwrap()
+        );
+        // But what is in the window of the app that let them in.
+        let mut session = session.clone();
+        session.windows[1].app_id = "remote".into();
+        assert!(seen(&session)["windows"][1].get("view").is_none());
+        assert_eq!(seen(&session)["windows"][1]["appId"], "remote");
+        let asked: SessionChanges = serde_json::from_value(json!({
+            "windows": [
+                {"key": "cp", "params": {"n": 1}, "dialogs": [{"name": "by-click"}],
+                 "fields": [{"field": "name", "value": "x"}],
+                 "place": {"rect": null, "state": "maximized", "minimized": false}},
+                {"key": "new", "appId": "remote", "params": {"n": 1}},
+            ],
+        }))
+        .unwrap();
+        let taken = changes_from(&asked, Some(&session), &same);
+        assert_eq!(
+            serde_json::to_value(&taken).unwrap(),
+            json!({"windows": [
+                {"key": "cp", "place": {"rect": null, "state": "maximized", "minimized": false}},
+                {"key": "new", "appId": "remote"},
+            ]})
+        );
     }
 
     #[test]

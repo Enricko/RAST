@@ -29,7 +29,7 @@ use crate::{
         self,
         middleware::origin_allowed,
         session,
-        visit::{self, Ended, Maker, HOME_COOKIE},
+        visit::{self, Ended, Maker, Rights, HOME_COOKIE},
         window, AuthUser,
     },
     db,
@@ -151,6 +151,9 @@ pub(crate) struct Open {
     device: String,
     #[serde(default)]
     full: bool,
+    /// With all the account has ([`window::SAME`]).
+    #[serde(default)]
+    pub(crate) same: bool,
     /// Somebody without an account, who came by an app's page for them.
     #[serde(default)]
     pub(crate) guest: bool,
@@ -171,6 +174,10 @@ async fn open(
     user: AuthUser,
     Json(asked): Json<Open>,
 ) -> AppResult<Response> {
+    if asked.same {
+        let message = "an app the account allowed to brings people in with all it has";
+        return Err(AppError::bad_request(message));
+    }
     let by = Maker::Session(user.session_id.clone());
     make(&state, &user, by, &asked)
 }
@@ -187,7 +194,12 @@ pub(crate) fn make(
     if name.is_empty() {
         return Err(AppError::bad_request("a visitor needs a name"));
     }
-    let (id, ticket) = visit::open(user, by, &name, &device, asked.full, asked.guest)
+    let rights = match asked {
+        Open { same: true, .. } => Rights::Same,
+        Open { full: true, .. } => Rights::Apps,
+        _ => Rights::Files,
+    };
+    let (id, ticket) = visit::open(user, by, &name, &device, rights, asked.guest)
         .ok_or(AppError::conflict("too many visitors are here already"))?;
     let mut response = Json(json!({ "id": id, "ticket": ticket })).into_response();
     response

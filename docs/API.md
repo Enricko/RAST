@@ -79,7 +79,7 @@ the account, or an app that the account allowed to. RAST Remote uses this.
 
 | Method | Path | Body / Notes |
 | --- | --- | --- |
-| GET | `/api/visits` | `{visits:[{id, name, device, full, since, entered}], apps}` (`apps`: those that may let people in while no page of the account is open); somebody who visits gets `{you:{name, host}}` |
+| GET | `/api/visits` | `{visits:[{id, name, device, full, same, since, entered}], apps}` (`apps`: those that may let people in while no page of the account is open); somebody who visits gets `{you:{name, host}}` |
 | POST | `/api/visits` | `{name, device?, full?}` → `{id, ticket}`; at most 6 visits at a time (409) |
 | POST | `/api/visits/{id}/keep` | the visit goes on; without it for 90 seconds it ends |
 | DELETE | `/api/visits/{id}` | ends it at once |
@@ -100,6 +100,20 @@ own pages are closed. Taking it back (`DELETE
 /api/auth/window-consents/remote/visits`) signs those visitors out at once, and
 so does a new password.
 
+**The same access as the account** (`same`, `hostApi` 23): only an app may ask
+for such a visit, and only once the account allowed that by itself, with its
+password and 2FA code (`app: "visits-same"`, which includes `visits`; taking
+either back signs these visitors out). The visitor then has what the account
+has: every app, its notifications, all jobs, and on an administrator's desktop
+the server, with users, settings, Docker, backups and a root Terminal. Give it
+to nobody you would not give the account to. These stay the account's own, also
+then (`visit::allows`): `/api/auth/*` but `me` and `logout`, `/api/visits`, the
+account's own entry in `/api/users`, `/api/appguests`, and RAST Remote. That
+keeps the visit's end in the account's hand; it is no wall against an
+administrator's rights, with which somebody can make an account of their own.
+
+What follows is about visits without it.
+
 A visitor reaches the account's files, with File Station, Notepad, WordCraft
 and PdfCraft, and the Resource Monitor. A `full` visit also opens the
 account's other apps; on an administrator's desktop these are Mail, VS Code,
@@ -119,8 +133,17 @@ RAST Deploy. What a visitor sends about a window of a closed app, or one that
 shows the server's own files, is left out, and they hear nothing of it: the
 account's pages would repeat it with the account's rights. Of events they get
 those of the desktop, of files and of open apps (`visit::hears`).
-`GET /api/auth/me` has `visit: {name}`, and `closed: true` for each closed app.
+`GET /api/auth/me` has `visit: {name, same}`, and `closed: true` for each closed
+app.
 Activity Logs name both: `ani (Budi visiting)`.
+
+**The same picture:** a visitor's page lays the desktop out in the size it has on
+the account's screen, and shows all of it, smaller or larger, in the middle of
+its own (`core/display.ts`, `showStageOf`; a phone keeps its own layout). Each
+page says its size and the order of its taskbar on `/api/desktop/live` (`who`:
+`size`, `bar`); before that, and while no page of the account is open, the
+session's `stage` counts. A window somebody put partly off the desktop says so
+(`hangs`) and stays there on every screen.
 
 A page that takes somebody to a desktop posts the ticket and opens `/`. Two
 notes in the tab's `sessionStorage` belong to it, and one in `localStorage`
