@@ -1132,7 +1132,7 @@ A terminal (`.xterm`) keeps the rules every terminal in RAST has.
 
 An app that carries out what a person at another screen does (a visitor on the
 desktop, say) sends the events with `dom.carryOut(target, event)` instead of
-`target.dispatchEvent(event)` (RAST newer than 0.15.2). A page can tell an event
+`target.dispatchEvent(event)` (RAST 0.16.0 or newer). A page can tell an event
 of a program from one of a person, and the desktop passes on only what persons
 do: with `carryOut` the account's other devices follow such a click or text as
 well. `dom.byPerson(event)` says whether an event is a person's.
