@@ -43,7 +43,7 @@ pub async fn list_jobs(
     let offset = (page - 1) * per_page;
     let status_filter = q.status.as_deref().unwrap_or("");
     // Somebody who visits the account sees the jobs they started.
-    let own = user.visit.as_ref().map(|_| user.known_as());
+    let own = user.is_limited().then(|| user.known_as());
     let (total, rows) = if user.is_admin() {
         let total: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE (? = '' OR status = ?)")
@@ -120,7 +120,7 @@ pub async fn list_jobs(
 
 /// Somebody who visits the account has a part in the jobs they started.
 fn theirs(user: &AuthUser, job: &Value) -> bool {
-    user.visit.is_none() || job["username"].as_str() == Some(&user.known_as())
+    !user.is_limited() || job["username"].as_str() == Some(&user.known_as())
 }
 
 /// GET /api/jobs/{id}

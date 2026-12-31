@@ -25,6 +25,10 @@ export interface Who {
   browser: number;
   /** Somebody who was let in: their visit. */
   visit?: string;
+  /** How large its desktop is. */
+  size?: [number, number];
+  /** Its windows as its taskbar has them. */
+  bar?: string[];
 }
 
 /** Where a pointer is: in a window (or on the desktop), at an element there. */

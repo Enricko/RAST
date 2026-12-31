@@ -16,7 +16,7 @@ import {
   type TextSource,
 } from "../core/app";
 import { activeFileDrag, FILES_DRAG_TYPE, hasDragType } from "../apps/files/drag";
-import { displayFactor, rectToStage, stageSize } from "../core/display";
+import { displayFactor, rectToStage, showStageOf, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
 import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, lockFullscreenKeys, onFullscreenChange, toggleFullscreen, unlockFullscreenKeys } from "../core/fullscreen";
@@ -61,7 +61,7 @@ import {
 } from "./panels";
 import type { DesktopController, DesktopOptions, SessionSnapshot, ShellDeps } from "./shared";
 import { openDisplaySettings } from "./display-settings";
-import { dropIndex, fitTaskbar, moveTo, taskbarSlots, type TaskbarDensity } from "./taskbar-order";
+import { dropIndex, fitTaskbar, moveTo, taskbarSlots, type TaskbarDensity, type TaskbarSlot } from "./taskbar-order";
 import { createDesktopIcons } from "./desktop-icons";
 import type { PersonalizeOptions } from "./personalize";
 import { createDesktopFiles, type DesktopFiles } from "./desktop-files";
@@ -75,6 +75,7 @@ import {
   loadSession,
   newWindowKey,
   placementOf,
+  savedRect,
   storableParams,
   type SavedSession,
   type SavedWindow,
@@ -141,6 +142,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   let pinned: string[] = [...DEFAULT_TASKBAR_PINS];
   /** Windows of unpinned apps in the order the user dragged them into (this tab only). */
   let runningOrder: string[] = [];
+  /** The taskbar of the screen this page shows (a visitor's page), until its own is put in order. */
+  let theirBar: string[] = [];
   let panel: HTMLElement | null = null;
   let panelKind: string | null = null;
   let panelCleanup: (() => void) | null = null;
@@ -600,6 +603,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       windowKeys.set(handle.id, restore?.key ?? newWindowKey());
       windowParams.set(handle.id, storableParams(params));
       if (restore) rememberPlace(handle.id, restore.placement);
+      if (theirBar.length) renderTaskbar();
     } else if (params !== undefined) {
       // A singleton shown again with a new place to show.
       windowParams.set(handle.id, storableParams(params));
@@ -669,7 +673,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   // ------------------------------------------------------- desktop session
   function samePlace(a: WindowPlacement, b: WindowPlacement): boolean {
-    if (a.state !== b.state || a.minimized !== b.minimized) return false;
+    if (a.state !== b.state || a.minimized !== b.minimized || !a.hangs !== !b.hangs) return false;
     if (!sameSnap(a.snap, b.snap)) return false;
     if (!a.rect || !b.rect) return a.rect === b.rect;
     return (
@@ -727,7 +731,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       appId,
       rect:
         rect && rect.w > 0 && rect.h > 0
-          ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h) }
+          ? savedRect(rect, placement.hangs ?? false)
           : null,
       state: placement.state,
       minimized: placement.minimized,
@@ -767,7 +771,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       version: 1,
       windows,
       focused,
-      stage: { w: Math.max(1, Math.round(stage.width)), h: Math.max(1, Math.round(stage.height)) },
+      // (That of the account's own desktop: not of a phone, nor of a visitor's page.)
+      stage: me.visit || wm.isMobile ? null : { w: Math.max(1, Math.round(stage.width)), h: Math.max(1, Math.round(stage.height)) },
     };
     const dialogs = desktopDialogs.capture();
     if (dialogs) session.dialogs = dialogs;
@@ -993,6 +998,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       meetPages(pagesOpen);
       return;
     }
+    // Somebody else's desktop is as large as it was on their screen.
+    const stage = me.visit && loaded?.session?.stage;
+    if (stage) showScreen({ width: stage.w, height: stage.h });
     // (On a slow line somebody opened windows already: they are not saved yet.)
     const early = captureSession().windows.map(({ key }) => key);
     const twice = loaded?.session ? restoreSession(loaded.session) : [];
@@ -1072,6 +1080,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
               anchor,
             ),
           closePanel,
+          bar: () => shownBar().flatMap((id) => windowKeys.get(id) ?? []),
+          showBar: (keys) => {
+            theirBar = keys;
+            renderTaskbar();
+          },
+          showScreen,
           live: (on) => {
             othersHere = on;
             for (const listener of [...liveListeners]) {
@@ -1933,9 +1947,23 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       else renderTaskbar();
     } else {
       runningOrder = keys;
+      theirBar = [];
       renderTaskbar();
+      together?.changed();
     }
   }
+
+  /** Lay the desktop out as on a screen of this size: every window where it is there. */
+  function showScreen(size: { width: number; height: number }): void {
+    const places = wm.list().map(({ id, minimized }) => [id, sessionPlacement(id), minimized] as const);
+    if (!showStageOf(size)) return;
+    for (const [id, place, minimized] of places) {
+      if (!place) continue;
+      wm.arrange(id, ownScreen() ? { ...place, minimized } : place);
+      rememberPlace(id, place);
+    }
+  }
+  if (me.visit) disposers.push(() => showStageOf(null));
 
   function activateReorder(state: Reorder): void {
     state.active = true;
@@ -2116,19 +2144,26 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   /** The focused window whose button was last scrolled into view. */
   let revealedWindow: string | null = null;
 
+  const slotsOf = (windows: WindowInfo[]): Array<TaskbarSlot<WindowInfo>> =>
+    taskbarSlots(
+      pinned,
+      windows,
+      (appId) => Boolean(findApp(appId)) && isAppAllowed(appId, store.get().permissions, store.isAdmin()),
+      runningOrder,
+    );
+
+  /** The windows as the taskbar has them. */
+  const shownBar = (): string[] => slotsOf(wm.list()).flatMap((slot) => (slot.kind === "window" ? [slot.win.id] : []));
+
   function renderTaskbar(): void {
     if (disposed) return;
     const scrolled = { left: taskbarApps.scrollLeft, top: taskbarApps.scrollTop };
     taskbarApps.replaceChildren();
     if (reorder?.active) return;
     const windows = wm.list();
-    runningOrder = runningOrder.filter((id) => windows.some((win) => win.id === id));
-    const slots = taskbarSlots(
-      pinned,
-      windows,
-      (appId) => Boolean(findApp(appId)) && isAppAllowed(appId, store.get().permissions, store.isAdmin()),
-      runningOrder,
-    );
+    const led = theirBar.map(idOfKey).filter((id): id is string => id !== null);
+    runningOrder = [...led, ...runningOrder.filter((id) => !led.includes(id))].filter((id) => windows.some((win) => win.id === id));
+    const slots = slotsOf(windows);
     let shownWindows = 0;
     for (const [index, slot] of slots.entries()) {
       if (slot.kind === "launcher") {

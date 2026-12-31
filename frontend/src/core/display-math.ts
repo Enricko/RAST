@@ -34,6 +34,9 @@ export interface DisplayGeometry {
   /** On-screen CSS pixels per desktop pixel (the <body> transform; 1 = none). */
   factor: number;
   scale: number;
+  /** Where it begins on this screen, when it is smaller than that (default 0, 0). */
+  left?: number;
+  top?: number;
 }
 
 export interface ScreenDisplay {
@@ -94,12 +97,50 @@ export function computeGeometry(viewport: ViewportMetrics, scale: number): Displ
   };
 }
 
+/** From this width on a desktop shows windows; below, one app at a time. */
+const LEAST_WIDTH = 821;
+/** Another screen's desktop is made this much smaller at most. */
+const LEAST_SHARE = 0.5;
+
+/** Whether a desktop of this size shows windows, so that a visitor's page may take it over. */
+export function showsWindows(size: { width: number; height: number }): boolean {
+  return size.width >= LEAST_WIDTH && size.height > 0;
+}
+
+/**
+ * The geometry that shows a desktop of another screen's size here: all of it,
+ * as large as fits, in the middle. Every window is where it is there. Null:
+ * this screen is too small for it, and has its own layout.
+ */
+export function geometryShowing(
+  viewport: ViewportMetrics,
+  own: DisplayGeometry,
+  size: { width: number; height: number },
+): DisplayGeometry | null {
+  if (!showsWindows(size) || !showsWindows(own)) return null;
+  let factor = Math.min(viewport.cssWidth / size.width, viewport.cssHeight / size.height);
+  if (!(factor >= own.factor * LEAST_SHARE)) return null;
+  // (Rounded sizes of the same screen: exactly as it is there.)
+  if (Math.abs(factor - own.factor) < own.factor * 0.002) factor = own.factor;
+  const beside = (room: number, taken: number): number => Math.max(0, Math.round((room - taken * factor) / 2));
+  return {
+    ...own,
+    width: size.width,
+    height: size.height,
+    factor,
+    left: beside(viewport.cssWidth, size.width),
+    top: beside(viewport.cssHeight, size.height),
+  };
+}
+
 /** True when two geometries lay the desktop out differently (sub-pixel noise ignored). */
 export function geometryChanged(a: DisplayGeometry, b: DisplayGeometry): boolean {
   return (
     Math.abs(a.width - b.width) >= 0.5 ||
     Math.abs(a.height - b.height) >= 0.5 ||
     Math.abs(a.factor - b.factor) > 1e-6 ||
+    (a.left ?? 0) !== (b.left ?? 0) ||
+    (a.top ?? 0) !== (b.top ?? 0) ||
     a.scale !== b.scale ||
     a.resolutionWidth !== b.resolutionWidth ||
     a.resolutionHeight !== b.resolutionHeight

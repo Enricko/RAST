@@ -10,6 +10,7 @@ import {
   createSessionSaver,
   newWindowKey,
   placementOf,
+  savedRect,
   storableParams,
   type SavedSession,
   type SavedWindow,
@@ -665,4 +666,14 @@ test("connected, changes go out at once and typed words after a pause", () => {
   } finally {
     mock.timers.reset();
   }
+});
+
+test("a window over the edge is saved so that every version reads its place", () => {
+  for (const x of [532, 0, -20]) {
+    const at = (hangs: boolean): SavedWindow => ({ key: "w", appId: "files", rect: savedRect({ x: x + 0.2, y: 496, w: 900, h: 600 }, hangs), state: "normal", minimized: false });
+    assert.deepEqual(placementOf(at(false)), { rect: { x, y: 496, w: 900, h: 600 }, state: "normal", minimized: false });
+    assert.deepEqual(placementOf(at(true)), { rect: { x, y: 496, w: 900, h: 600 }, state: "normal", minimized: false, hangs: true });
+    assert.ok(Math.abs((at(true).rect?.x ?? 0) - x) <= 0.5);
+  }
+  assert.equal(placementOf({ key: "w", appId: "files", rect: null, state: "normal", minimized: false }).hangs, undefined);
 });

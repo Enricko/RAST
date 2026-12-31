@@ -5,6 +5,7 @@ import {
   defaultScaleFor,
   formatScale,
   geometryChanged,
+  geometryShowing,
   normalizeScale,
   parseStoredDisplay,
   scaleOptionsFor,
@@ -108,4 +109,28 @@ test("the scale list includes the recommended and current scale", () => {
   assert.ok(options.includes(2.63));
   assert.ok(options.includes(1));
   assert.deepEqual(options, [...options].sort((a, b) => a - b));
+});
+
+test("a desktop of another screen is shown whole, in its own size and in the middle", () => {
+  const here = (cssWidth: number, cssHeight: number, dpr = 1) => {
+    const viewport = { cssWidth, cssHeight, devicePixelRatio: dpr };
+    const own = computeGeometry(viewport, dpr);
+    return { own, shown: (width: number, height: number) => geometryShowing(viewport, own, { width, height }) };
+  };
+  // The same screen: exactly as it is.
+  const mac = here(1512, 860, 2);
+  assert.deepEqual(mac.shown(1512, 860), { ...mac.own, left: 0, top: 0 });
+  // A wider one: smaller, with room above and below.
+  const wide = mac.shown(1920, 960);
+  assert.equal(wide?.width, 1920);
+  assert.equal(wide?.factor, 1512 / 1920);
+  assert.deepEqual([wide?.left, wide?.top], [0, 52]);
+  assert.ok(wide && geometryChanged(mac.own, wide));
+  // A smaller one is larger here, with room beside it.
+  const small = here(1920, 1000).shown(1200, 800);
+  assert.deepEqual([small?.factor, small?.left, small?.top], [1.25, 210, 0]);
+  // A phone keeps its own layout, and so does a page beside one.
+  assert.equal(here(390, 800).shown(1512, 860), null);
+  assert.equal(mac.shown(390, 800), null);
+  assert.equal(mac.shown(6000, 3000), null);
 });

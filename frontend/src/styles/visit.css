@@ -1,4 +1,10 @@
 /* Somebody visits this desktop from their browser (shell/visit.ts). */
+
+/* Beside a desktop shown in the size it has on the account's screen. */
+html[data-display-shown] {
+  background: #0b0e13;
+}
+
 .visit-panel {
   position: absolute;
   z-index: 690;

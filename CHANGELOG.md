@@ -11,12 +11,21 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Somebody you invite can have the same access as you.** For an invitation of
+  RAST Remote you can choose "Everything, the same as me": the person then sees
+  your desktop as you do, with every app and setting, and on an administrator's
+  desktop the whole server with Terminal. RAST asks for your password before the
+  first one. Your password, your sign-in and RAST Remote itself stay yours, and
+  taking it back in Control Panel → Profile signs them out at once (host API 23).
+- **A visitor sees your desktop exactly as you have it:** the same windows at the
+  same places and in the same size, the taskbar in the same order, on a screen of
+  any size. It follows when you resize your browser.
 - **Somebody can work on your real desktop from their own browser.** With RAST
   Remote, a person you give control is signed in to your desktop itself for the
   visit, so everything is as fast and as sharp as on your own second device. You
   see their pointer and what they do, and one click ends it. They reach
   your files, and your other apps (such as Mail, VS Code and RAST Code) when you
-  allow it. Nobody is an administrator while they visit: your password, other
+  allow it. Unless you give them the same access as you, nobody is an administrator while they visit: your password, other
   accounts, settings, Docker, backups and the server's own files stay closed, on
   an administrator's desktop also Terminal and RAST AI. A visit ends by itself when your page is gone for 90 seconds, and Activity Logs
   name the visitor.
@@ -205,6 +214,8 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **A window you put partly off the desktop stays there on your other screens.**
+  They moved it back to where all of it showed.
 - **A window opened before the desktop had loaded is saved like any other.** On a
   slow line it stayed on that one screen, and was gone after a reload.
 - **Signing out ends open connections at once.** A shell in Terminal, VS Code and

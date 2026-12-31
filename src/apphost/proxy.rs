@@ -481,6 +481,13 @@ pub async fn windows(State(state): State<AppState>, user: AuthUser) -> AppResult
             let mut window = window_view(&state, &app, user.is_admin());
             window["site"] = site::addresses(&state, &app).await;
             out.push(window);
+        } else if app.app_id == crate::auth::visit::LETS_IN
+            && user.visit.as_ref().is_some_and(|visit| visit.same)
+        {
+            // It is on the desktop they see, and works with the account only.
+            let mut window = window_view(&state, &app, false);
+            window["stays"] = json!(true);
+            out.push(window);
         }
     }
     Ok(Json(json!({ "apps": out })))
@@ -581,6 +588,11 @@ pub async fn web_files(
 }
 
 pub(crate) async fn may_open(state: &AppState, user: &AuthUser, app: &App) -> AppResult<bool> {
+    // (Also with an administrator's rights: some stay the account's own.)
+    let visit = user.visit.as_ref();
+    if visit.is_some_and(|visit| !crate::auth::visit::opens(visit, &app.app_id)) {
+        return Ok(false);
+    }
     if app.spec.window.admin_only && !user.is_admin() {
         return Ok(false);
     }

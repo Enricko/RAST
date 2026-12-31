@@ -12,6 +12,7 @@ import {
   defaultScaleFor,
   emptyStoredDisplay,
   geometryChanged,
+  geometryShowing,
   normalizeScale,
   parseStoredDisplay,
   scaleOptionsFor,
@@ -30,6 +31,9 @@ export interface DisplayInfo extends DisplayGeometry {
   recommended: number;
   options: number[];
 }
+
+/** The size of the desktop this page shows, when it is on another screen (a visitor's page). */
+let shown: { width: number; height: number } | null = null;
 
 type Listener = (geometry: DisplayGeometry) => void;
 
@@ -89,17 +93,19 @@ function viewportSize(): { width: number; height: number } {
 /** Recompute the desktop size and apply it to the page. */
 export function applyDisplay(): void {
   const viewport = viewportSize();
-  const next = computeGeometry(
-    { cssWidth: viewport.width, cssHeight: viewport.height, devicePixelRatio: window.devicePixelRatio || 1 },
-    screenEntry().scale,
-  );
+  const metrics = { cssWidth: viewport.width, cssHeight: viewport.height, devicePixelRatio: window.devicePixelRatio || 1 };
+  const own = computeGeometry(metrics, screenEntry().scale);
+  const next = (shown && geometryShowing(metrics, own, shown)) || own;
   const root = document.documentElement;
   const body = document.body;
   if (body) {
     body.style.width = `${next.width}px`;
     body.style.height = `${next.height}px`;
-    body.style.transform = next.factor === 1 ? "" : `scale(${next.factor})`;
+    const [left, top] = [next.left ?? 0, next.top ?? 0];
+    const beside = left || top ? `translate(${left}px, ${top}px) ` : "";
+    body.style.transform = next.factor === 1 && !beside ? "" : `${beside}scale(${next.factor})`;
   }
+  root.toggleAttribute("data-display-shown", next !== own);
   root.style.setProperty("--stage-w", `${next.width}px`);
   root.style.setProperty("--stage-h", `${next.height}px`);
   root.style.setProperty("--vw", `${next.width / 100}px`);
@@ -161,6 +167,14 @@ export function setDisplayScale(scale: number): void {
   applyDisplay();
 }
 
+/** Lay the desktop out as on a screen of this size (null: as this one is); whether that changed it. */
+export function showStageOf(size: { width: number; height: number } | null): boolean {
+  shown = size;
+  const before = geometry;
+  if (started) applyDisplay();
+  return geometryChanged(before, geometry);
+}
+
 export function onDisplayChange(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -178,18 +192,24 @@ export function stageSize(): { width: number; height: number } {
 
 /** Convert a pointer/client position into desktop coordinates. */
 export function clientToStage(clientX: number, clientY: number): { x: number; y: number } {
-  const f = geometry.factor;
-  return { x: clientX / f, y: clientY / f };
+  const { factor: f, left = 0, top = 0 } = geometry;
+  return { x: (clientX - left) / f, y: (clientY - top) / f };
+}
+
+/** Where a place on the desktop is on the screen. */
+export function stageToClient(x: number, y: number): { x: number; y: number } {
+  const { factor: f, left = 0, top = 0 } = geometry;
+  return { x: x * f + left, y: y * f + top };
 }
 
 /** Convert a getBoundingClientRect() result into desktop coordinates. */
 export function rectToStage(rect: DOMRectReadOnly): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
-  const f = geometry.factor;
+  const { factor: f, left = 0, top = 0 } = geometry;
   return {
-    left: rect.left / f,
-    top: rect.top / f,
-    right: rect.right / f,
-    bottom: rect.bottom / f,
+    left: (rect.left - left) / f,
+    top: (rect.top - top) / f,
+    right: (rect.right - left) / f,
+    bottom: (rect.bottom - top) / f,
     width: rect.width / f,
     height: rect.height / f,
   };

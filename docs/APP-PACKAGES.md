@@ -1069,6 +1069,10 @@ while no page of the account is open (`/v1/users/{id}/visits`,
 `/v1/visits/keep`, `/v1/visits/{id}`): only for accounts that allowed it with
 their password (docs/API.md, *Visits*).
 
+`hostApi` 23 lets it ask for a visit with the same access as the account
+(`same: true`), for accounts that allowed that too; `GET /v1/users/{id}/visits`
+says so in `same`.
+
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").
 

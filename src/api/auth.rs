@@ -388,6 +388,8 @@ pub struct MeResponse {
 pub struct VisitDto {
     /// The visitor's name.
     pub name: String,
+    /// They have all the account has.
+    pub same: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -466,7 +468,7 @@ pub async fn me(
     let policy = totp::enforcement_policy(&state.db).await;
     let must_setup_two_factor = policy.applies_to(record.role) && !record.two_factor_enabled;
     let mut shown = UserDto::from(record);
-    if user.visit.is_some() {
+    if user.is_limited() {
         // The page offers a visitor what they have.
         shown.role = auth::Role::User;
     }
@@ -495,6 +497,7 @@ pub async fn me(
         window_app: scope.map(|scope| scope.app),
         visit: user.visit.as_ref().map(|visit| VisitDto {
             name: visit.name.clone(),
+            same: visit.same,
         }),
     }))
 }
@@ -1192,10 +1195,10 @@ async fn window_consent_view(state: &AppState, user: &AuthUser) -> AppResult<ser
                 "caller": caller,
                 "callerName": app_label(&caller),
                 "app": app,
-                "appName": if app == auth::window::VISITS {
-                    "Your desktop, for people you let in".to_string()
-                } else {
-                    app_label(&app)
+                "appName": match app.as_str() {
+                    auth::window::VISITS => "Your desktop, for people you let in".to_string(),
+                    auth::window::SAME => "All you can do, for people you let in with that".to_string(),
+                    app => app_label(app),
                 },
                 "createdAt": created_at,
             })
@@ -1247,7 +1250,8 @@ async fn allow_window(
         .apps
         .get(&body.caller)
         .ok_or_else(|| AppError::bad_request("no such app opens windows on this server"))?;
-    let visits = body.app == auth::window::VISITS;
+    let same = body.app == auth::window::SAME;
+    let visits = same || body.app == auth::window::VISITS;
     if visits {
         if !crate::apphost::host_api::may_let_in(&caller) {
             return Err(AppError::bad_request("this app lets nobody in"));
@@ -1310,17 +1314,23 @@ async fn allow_window(
     }
     // (Only while the password is the one that was given: a new one takes back
     // what was allowed with it.)
-    sqlx::query(
-        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at)
-         SELECT id, ?, ?, ? FROM users WHERE id = ? AND password_hash = ?",
-    )
-    .bind(&caller.app_id)
-    .bind(&body.app)
-    .bind(db::now_ms())
-    .bind(user.id)
-    .bind(&hash)
-    .execute(&state.db)
-    .await?;
+    // (Whoever lets people in with all the account has lets people in.)
+    let all = [body.app.as_str(), auth::window::VISITS];
+    let mut tx = state.db.begin().await?;
+    for app in &all[..if same { 2 } else { 1 }] {
+        sqlx::query(
+            "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at)
+             SELECT id, ?, ?, ? FROM users WHERE id = ? AND password_hash = ?",
+        )
+        .bind(&caller.app_id)
+        .bind(app)
+        .bind(db::now_ms())
+        .bind(user.id)
+        .bind(&hash)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     if !auth::window::consented(&state.db, user.id, &caller.app_id, &body.app).await? {
         return Err(AppError::Forbidden("your password changed meanwhile"));
     }
@@ -1334,8 +1344,13 @@ async fn allow_window(
             .success()
             .detail(if visits {
                 format!(
-                    "{} may let people onto the desktop",
-                    app_label(&caller.app_id)
+                    "{} may let people onto the desktop{}",
+                    app_label(&caller.app_id),
+                    if same {
+                        " with the same access as the account"
+                    } else {
+                        ""
+                    }
                 )
             } else {
                 format!(
@@ -1356,15 +1371,27 @@ async fn withdraw_window(
     user: AuthUser,
     Path((caller, app)): Path<(String, String)>,
 ) -> AppResult<Json<serde_json::Value>> {
-    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND caller = ? AND app_id = ?")
-        .bind(user.id)
-        .bind(&caller)
-        .bind(&app)
-        .execute(&state.db)
-        .await?;
+    // (Nobody at all is nobody with all the account has.)
+    let same = if app == auth::window::VISITS {
+        auth::window::SAME
+    } else {
+        app.as_str()
+    };
+    sqlx::query(
+        "DELETE FROM window_consents WHERE user_id = ? AND caller = ? AND app_id IN (?, ?)",
+    )
+    .bind(user.id)
+    .bind(&caller)
+    .bind(&app)
+    .bind(same)
+    .execute(&state.db)
+    .await?;
     let ended = auth::window::end_sessions(&state.db, user.id, &caller, &app).await?;
     if app == auth::window::VISITS {
         let visits = auth::visit::end_of_app(&caller, None, Some(user.id));
+        super::visits::over(&state, visits, "the account withdrew its consent").await;
+    } else if app == auth::window::SAME {
+        let visits = auth::visit::end_same_of(&caller, user.id);
         super::visits::over(&state, visits, "the account withdrew its consent").await;
     }
     sessions_changed(&state, user.id);

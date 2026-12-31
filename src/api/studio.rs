@@ -484,7 +484,7 @@ async fn current_session_user(
         .await
         .ok()??;
     // An app window's session reaches its own app's routes only.
-    if record.window.is_some() || record.visit.is_some() {
+    if record.window.is_some() || record.visit.as_ref().is_some_and(|visit| !visit.same) {
         return None;
     }
     let row = sqlx::query("SELECT id, role, active FROM users WHERE id = ?")

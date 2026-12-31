@@ -29,7 +29,7 @@ use crate::{
         self,
         middleware::origin_allowed,
         session,
-        visit::{self, Ended, Maker, HOME_COOKIE},
+        visit::{self, Ended, Maker, Rights, HOME_COOKIE},
         window, AuthUser,
     },
     db,
@@ -89,7 +89,7 @@ pub(crate) async fn over(state: &AppState, visits: Vec<Ended>, why: &str) {
 
 /// Whether whoever made visits to this account still may; an app also has to
 /// be there, and open to the account.
-async fn goes_on(state: &AppState, user_id: i64, by: &Maker) -> AppResult<bool> {
+async fn goes_on(state: &AppState, user_id: i64, by: &Maker, same: bool) -> AppResult<bool> {
     if let Maker::App(app) = by {
         let Some(app) = state.apps.get(app) else {
             return Ok(false);
@@ -104,7 +104,7 @@ async fn goes_on(state: &AppState, user_id: i64, by: &Maker) -> AppResult<bool> 
             return Ok(false);
         }
     }
-    visit::goes_on(&state.db, user_id, by).await
+    visit::goes_on(&state.db, user_id, by, same).await
 }
 
 /// Visits nobody keeps end by themselves.
@@ -113,9 +113,9 @@ pub fn watch(state: AppState) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             over(&state, visit::lapsed(), "nobody kept it open").await;
-            for (user_id, by) in visit::makers() {
-                if matches!(goes_on(&state, user_id, &by).await, Ok(false)) {
-                    let ended = visit::end_by(user_id, &by);
+            for (user_id, by, same) in visit::makers() {
+                if matches!(goes_on(&state, user_id, &by, same).await, Ok(false)) {
+                    let ended = visit::end_by(user_id, &by, same);
                     over(&state, ended, "the account's sign-in or consent ended").await;
                 }
             }
@@ -151,6 +151,9 @@ pub(crate) struct Open {
     device: String,
     #[serde(default)]
     full: bool,
+    /// With all the account has ([`window::SAME`]).
+    #[serde(default)]
+    pub(crate) same: bool,
     /// Somebody without an account, who came by an app's page for them.
     #[serde(default)]
     pub(crate) guest: bool,
@@ -171,6 +174,10 @@ async fn open(
     user: AuthUser,
     Json(asked): Json<Open>,
 ) -> AppResult<Response> {
+    if asked.same {
+        let message = "an app the account allowed to brings people in with all it has";
+        return Err(AppError::bad_request(message));
+    }
     let by = Maker::Session(user.session_id.clone());
     make(&state, &user, by, &asked)
 }
@@ -187,7 +194,12 @@ pub(crate) fn make(
     if name.is_empty() {
         return Err(AppError::bad_request("a visitor needs a name"));
     }
-    let (id, ticket) = visit::open(user, by, &name, &device, asked.full, asked.guest)
+    let rights = match asked {
+        Open { same: true, .. } => Rights::Same,
+        Open { full: true, .. } => Rights::Apps,
+        _ => Rights::Files,
+    };
+    let (id, ticket) = visit::open(user, by, &name, &device, rights, asked.guest)
         .ok_or(AppError::conflict("too many visitors are here already"))?;
     let mut response = Json(json!({ "id": id, "ticket": ticket })).into_response();
     response
@@ -296,6 +308,9 @@ async fn enter(
     );
     let ip = auth::client_ip(&headers, peer, &state.config).to_string();
     let new = session::create_visit(&state.db, user_id, &ip, &agent).await?;
+    let same = visit::list(user_id)
+        .iter()
+        .any(|visit| visit.id == id && visit.same);
     if !visit::entered(&id, &new.session_id) {
         session::revoke(&state.db, &new.session_id).await?;
         return Err(gone());
@@ -345,7 +360,15 @@ async fn enter(
         .anonymous(account.username)
         .success()
         .ip(ip)
-        .detail(agent.trim_start_matches("RAST visit: "));
+        .detail(format!(
+            "{}{}",
+            agent.trim_start_matches("RAST visit: "),
+            if same {
+                ", with the same access as the account"
+            } else {
+                ""
+            }
+        ));
     audit::record_with_events(&state.db, &state.events, log).await;
     changed(&state, user_id);
     Ok(response)

@@ -9496,6 +9496,7 @@ async fn a_web_app_is_served_from_its_releases() {
 
 #[tokio::test]
 async fn a_web_app_is_packaged_from_its_own_pages() {
+    let _list = APP_LIST.lock().await;
     let server = TestServer::start().await;
     server
         .create_user("admin", ADMIN_PASSWORD, Role::Admin)
@@ -10557,7 +10558,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 22);
+    assert_eq!(info["hostApi"], 23);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -12466,7 +12467,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 22);
+    assert_eq!(info["hostApi"], 23);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13826,7 +13827,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 22);
+    assert_eq!(info["hostApi"], 23);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -15983,10 +15984,15 @@ fn with_cookie(cookie: &str) -> HeaderMap {
     headers
 }
 
+/// The list of installed apps is one for the whole program: tests that change
+/// it take turns.
+static APP_LIST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// An app lets people in while no page of the account is open: with the
 /// account's consent (its password), for as long as the app says so.
 #[tokio::test]
 async fn an_app_brings_visitors_in_with_the_accounts_consent() {
+    let _list = APP_LIST.lock().await;
     let server = TestServer::start().await;
     server
         .create_user("faraway", USER_PASSWORD, Role::User)
@@ -15999,7 +16005,7 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
         let folder = server.state.config.data_dir.join("apps/remote");
         rast::apphost::App::for_tests_in_package("remote", package, spec, folder)
     };
-    // (One list for all tests of this program: no other one looks at it.)
+    // (One list for all tests of this program.)
     rast::access::set_package_apps(vec![rast::access::PackageApp {
         id: "remote".into(),
         name: "RAST Remote".into(),
@@ -16118,6 +16124,107 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
     assert_eq!(me(visitor.clone()).await.0, StatusCode::OK);
     assert_eq!(links(false).await.0, StatusCode::OK);
     assert_eq!(me(visitor).await.0, StatusCode::UNAUTHORIZED);
+
+    // With all the account has, on an administrator's desktop: it says so by
+    // itself, and that lets people in too.
+    let desk = format!("/v1/users/{}/visits", chief.user_id);
+    let eko = json!({"name": "Eko", "same": true});
+    let same = || ask("POST", desk.clone(), eko.clone(), remote.clone());
+    let says = || ask("GET", desk.clone(), Value::Null, remote.clone());
+    let back = |what: &str| {
+        let path = format!("/api/auth/window-consents/remote/{what}");
+        let headers = chief.headers_with_csrf();
+        let server = &server;
+        async move { server.request("DELETE", &path, None, headers).await.0 }
+    };
+    for (consent, refused) in [
+        ("visits-same", "consent_required"),
+        ("visits", "consent_required"),
+        ("visits-same", "same_consent_required"),
+    ] {
+        if refused == "consent_required" {
+            assert_eq!(back("visits").await, StatusCode::OK);
+            assert_eq!(says().await.1, json!({"allowed": false, "same": false}));
+        }
+        assert_eq!(same().await.1["error"]["code"], refused);
+        let (status, body) =
+            allow_window(&server, &chief, "remote", consent, ADMIN_PASSWORD, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(says().await.1, json!({"allowed": true, "same": true}));
+    // (No page makes such a visit by itself.)
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/visits",
+            Some(eko.clone()),
+            chief.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, made) = same().await;
+    let (_, headers, _) = enter(made["ticket"].clone()).await;
+    let visitor = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    let (status, _, seen) = me(visitor.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen["user"]["role"], "admin");
+    assert_eq!(seen["visit"], json!({"name": "Eko", "same": true}));
+    let does = |method: &'static str, path: &'static str, body: Option<Value>| {
+        let mut headers = with_cookie(&visitor);
+        let token = seen["csrfToken"].as_str().expect("token");
+        headers.insert("x-csrf-token", token.parse().expect("header"));
+        let server = &server;
+        async move {
+            let (status, _, body) = server.request(method, path, body, headers).await;
+            (status, body)
+        }
+    };
+    assert_eq!(does("GET", "/api/users", None).await.0, StatusCode::OK);
+    let (own, _, _) = server
+        .request("GET", "/api/terminal", None, chief.headers())
+        .await;
+    let (theirs, _) = does("GET", "/api/terminal", None).await;
+    assert_eq!((own, theirs), (StatusCode::OK, StatusCode::OK));
+    let group = Some(json!({"name": "by-eko"}));
+    assert!(does("POST", "/api/groups", group).await.0.is_success());
+    // Its window stands on their desktop, and is the account's.
+    let (_, windows) = does("GET", "/api/appfiles", None).await;
+    assert_eq!(windows["apps"][0]["stays"], true, "{windows}");
+    let word = Some(json!({"currentPassword": ADMIN_PASSWORD, "newPassword": USER_PASSWORD}));
+    for (method, path, body) in [
+        ("POST", "/api/auth/password", word),
+        ("DELETE", "/api/auth/sessions", None),
+        ("DELETE", "/api/auth/window-consents/remote/visits", None),
+        ("POST", "/api/visits", Some(json!({"name": "Fani"}))),
+        (
+            "PUT",
+            "/api/appguests/remote",
+            Some(json!({"allowed": true})),
+        ),
+        ("GET", "/api/remote/live", None),
+    ] {
+        let (status, body) = does(method, path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    let logs = does("GET", "/api/logs?limit=20", None).await.1.to_string();
+    assert!(
+        logs.contains("Eko, with the same access as the account")
+            || logs.contains("Eko (), with the same access as the account"),
+        "{logs}"
+    );
+    // The consent counts at every request, also when it went while they came in.
+    let (_, made) = same().await;
+    let (_, headers, _) = enter(made["ticket"].clone()).await;
+    let late = format!("rast_session={}", cookies_set(&headers)["rast_session"]);
+    assert_eq!(me(late.clone()).await.0, StatusCode::OK);
+    let forget = "DELETE FROM window_consents WHERE app_id = 'visits-same'";
+    sqlx::query(forget).execute(&server.state.db).await.unwrap();
+    assert_eq!(me(late).await.0, StatusCode::UNAUTHORIZED);
+    // Taken back, whoever has it is out; others may come in as before.
+    allow_window(&server, &chief, "remote", "visits-same", ADMIN_PASSWORD, "").await;
+    assert_eq!(back("visits-same").await, StatusCode::OK);
+    assert_eq!(me(visitor.clone()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(says().await.1, json!({"allowed": true, "same": false}));
 
     // Taking the consent back signs out whoever came by it, and so does a new password.
     host = server.login("faraway", USER_PASSWORD).await;

@@ -40,8 +40,8 @@ async fn list_notifications(
     user: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<Value>> {
-    // They are for the account itself, not for somebody who visits it.
-    if user.visit.is_some() {
+    // They are for the account itself, not for somebody with less than it has.
+    if user.is_limited() {
         return Ok(Json(json!({ "items": [], "unreadCount": 0 })));
     }
     let limit = query.limit.unwrap_or(50);

@@ -242,6 +242,8 @@ export interface AppDefinition {
   description: string;
   adminOnly?: boolean;
   singleton?: boolean;
+  /** On somebody else's desktop: its window is there, and works on theirs only. */
+  stays?: boolean;
   /** With `singleton`: opening it shows the window there is, and the person may ask for more windows. */
   extraWindows?: boolean;
   defaultSize?: { w: number; h: number };
