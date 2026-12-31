@@ -5,7 +5,7 @@
 //   429 responses may carry a Retry-After header; it is exposed as
 //   ApiError.retryAfterSecs so the UI can show a precise countdown.
 
-import { changeSent } from "./requests";
+import { changeSent, madeBy } from "./requests";
 import type { FileEntry } from "./types";
 
 /** Clients that stand for another one (a window's own, shell/window-hold.ts). */
@@ -258,6 +258,7 @@ export class ApiClient {
       xhr.open("POST", url);
       xhr.setRequestHeader("Content-Type", handlers.contentType || file.type || "application/octet-stream");
       xhr.setRequestHeader("X-CSRF-Token", this.csrfToken);
+      for (const [name, value] of Object.entries(madeBy(url))) xhr.setRequestHeader(name, value);
       xhr.withCredentials = true;
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable && handlers.onProgress) {

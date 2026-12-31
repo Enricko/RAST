@@ -22,6 +22,8 @@ export interface CliAsk {
   from: string;
   /** What can be allowed for a while ("docker restart"); null: asked about every time. */
   kind: string | null;
+  /** What it means, where the command does not say it. */
+  about: string | null;
 }
 
 export type CliAnswer = "once" | "awhile" | "no";
@@ -37,7 +39,7 @@ export function readAsks(value: unknown): CliAsk[] {
   return list.flatMap((one: Record<string, unknown> | null) => {
     const [id, line] = [text(one?.id), text(one?.line)];
     if (!one || !id || !line) return [];
-    return [{ id, line, input: text(one.input), cwd: text(one.cwd) ?? "", from: text(one.from) ?? "RAST", kind: text(one.kind) }];
+    return [{ id, line, input: text(one.input), cwd: text(one.cwd) ?? "", from: text(one.from) ?? "RAST", kind: text(one.kind), about: text(one.about) }];
   });
 }
 
@@ -79,16 +81,20 @@ export function mountCliAsks(parent: HTMLElement, api: Pick<ApiClient, "get" | "
   const cardOf = (ask: CliAsk): HTMLElement => {
     const card = h("div", { class: "cli-ask", role: "group", ariaLabel: `${ask.from} asks` });
     card.append(
-      h("div", { class: "cli-ask-from" }, h("strong", {}, ask.from), " wants to run"),
+      h("div", { class: "cli-ask-from" }, h("strong", {}, ask.from), ask.cwd ? " wants to run" : " wants to"),
       h("code", { class: "cli-ask-line" }, ask.line),
     );
     if (ask.input) card.append(h("pre", { class: "cli-ask-input" }, ask.input));
+    if (ask.about) card.append(h("div", { class: "cli-ask-about" }, ask.about));
     const row = h("div", { class: "cli-ask-row" });
     for (const { answer: said, label } of answersFor(ask)) {
       const button = h("button", { class: `btn btn-sm ${said === "once" ? "btn-primary" : "btn-ghost"}`, type: "button" }, label);
       // Neither the click nor the card takes the keyboard from the window in front.
       button.addEventListener("mousedown", (event) => event.preventDefault());
-      button.addEventListener("click", () => void answer(ask, said, card));
+      // Only a real click: an AI program that uses the desktop (shell/hand) answers nothing.
+      button.addEventListener("click", (event) => {
+        if (event.isTrusted) void answer(ask, said, card);
+      });
       row.append(button);
     }
     card.append(row);

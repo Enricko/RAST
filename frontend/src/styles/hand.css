@@ -1,0 +1,40 @@
+/* An AI program uses the desktop (shell/hand): its pointer is one of
+   together.css, and a bar says so and stops it. */
+/* Over menus and panels as well: it is what opens them. */
+.hand-layer {
+  z-index: 1100;
+}
+
+.hand-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 640;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 6px 5px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-solid);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.hand-bar[hidden] {
+  display: none;
+}
+
+.hand-bar .btn {
+  border-radius: 999px;
+}
+
+.hand-bar-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #0ea5e9;
+}

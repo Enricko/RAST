@@ -64,6 +64,11 @@ pub fn router(state: AppState) -> Router {
 /// program (RAST AI's tests mount `/api/ai/*` this way).
 pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
     let protected = signed_in(&state, extra)
+        // What an AI program's click made the page send.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::cli::hand::check,
+        ))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()

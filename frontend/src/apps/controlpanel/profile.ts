@@ -208,7 +208,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   twoFactorCard.id = "security";
 
   function showRecoveryCodesModal(codes: string[], title = "Save your recovery codes"): void {
-    const grid = h("div", { class: "recovery-codes-grid" });
+    const grid = h("div", { class: "recovery-codes-grid", dataset: { hand: "off" } });
     for (const code of codes) {
       grid.appendChild(h("code", { class: "recovery-code-item mono" }, code));
     }
@@ -263,7 +263,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       return;
     }
 
-    const qrBox = h("div", { class: "twofa-qr-box" });
+    const qrBox = h("div", { class: "twofa-qr-box", dataset: { hand: "off" } });
     qrBox.innerHTML = setup.qrSvg;
 
     const copySecretBtn = h(
@@ -315,7 +315,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       qrBox,
       h(
         "div",
-        { class: "twofa-secret-row" },
+        { class: "twofa-secret-row", dataset: { hand: "off" } },
         h(
           "div",
           { class: "twofa-secret-text" },

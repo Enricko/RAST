@@ -10,6 +10,30 @@ let sent = 0;
 const holds = new Set<(path: string) => boolean>();
 const listeners = new Set<() => void>();
 
+/** Somebody else than the person makes this page send changes (shell/hand). */
+export interface ChangeMaker {
+  /** What they did, for the server (null: nothing now). */
+  by(): string | null;
+  sent(answer: Promise<unknown>): void;
+}
+let maker: ChangeMaker | null = null;
+const MARK = "X-RAST-Hand";
+/** (The person's answers to the account's questions are never somebody else's.) */
+const ANSWERS = /^\/api\/cli\b/;
+
+export function changedBy(somebody: ChangeMaker): () => void {
+  maker = somebody;
+  return () => {
+    if (maker === somebody) maker = null;
+  };
+}
+
+/** What a change to `address` says about who made it. */
+export function madeBy(address: string): Record<string, string> {
+  const what = ANSWERS.test(pathOf(address)) ? null : (maker?.by() ?? null);
+  return what === null ? {} : { [MARK]: what };
+}
+
 /** Requests that change something, sent by this page so far. */
 export const changesSent = (): number => sent;
 
@@ -55,6 +79,14 @@ export function countChanges(target: Window & typeof globalThis = window): void 
       const path = pathOf(request?.url ?? String(input));
       if ([...holds].some((refuses) => refuses(path))) return Promise.reject(refusal());
       changeSent();
+      const mark = madeBy(request?.url ?? String(input));
+      if (mark[MARK] !== undefined) {
+        const headers = new Headers(init?.headers ?? request?.headers);
+        headers.set(MARK, mark[MARK]);
+        const answer = send.call(target, input, { ...init, headers });
+        maker?.sent(answer);
+        return answer;
+      }
     }
     return send.call(target, input, init);
   };

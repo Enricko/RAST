@@ -49,6 +49,8 @@ pub struct Question {
     /// The kind of command (`docker restart`) that can be allowed for a
     /// while; none for one that is asked about every time.
     pub kind: Option<String>,
+    /// What it means, where the command does not say it.
+    pub about: Option<String>,
 }
 
 struct Waiting {
@@ -250,6 +252,7 @@ mod tests {
             cwd: "/".into(),
             from: "code".into(),
             kind: kind.map(String::from),
+            about: None,
         }
     }
 

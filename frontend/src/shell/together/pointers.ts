@@ -71,10 +71,14 @@ export class Pointers {
   private last = 0;
   private timer: number | undefined;
 
-  constructor(private readonly host: PointerHost) {}
+  /** `pace`: how slowly they glide (a hand that jumps to things is hard to follow). */
+  constructor(
+    private readonly host: PointerHost,
+    private readonly pace?: number,
+  ) {}
 
   /** Somebody is here, by this name and color. */
-  show(p: number, name: string, color: number): void {
+  show(p: number, name: string, color: number | "ai"): void {
     let hand = this.hands.get(p);
     if (!hand) {
       const label = h("span", { class: "together-name" });
@@ -213,7 +217,7 @@ export class Pointers {
       y: Math.min(Math.max(spot.y, 0), stage.height - 4),
     };
     const jump = !hand.shown || calm() || (hand.at.w !== undefined && this.host.carries(hand.p, hand.at.w));
-    const [x, y] = jump ? [target.x, target.y] : [glide(hand.x, target.x, ms), glide(hand.y, target.y, ms)];
+    const [x, y] = jump ? [target.x, target.y] : [glide(hand.x, target.x, ms, this.pace), glide(hand.y, target.y, ms, this.pace)];
     if (!hand.shown) {
       hand.shown = true;
       hand.el.hidden = false;

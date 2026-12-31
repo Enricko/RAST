@@ -135,6 +135,12 @@ enum Word {
         at: Pointer,
     },
     Off,
+    /// An AI program uses this page: its name and its pointer (none: done).
+    Hand {
+        name: String,
+        #[serde(default)]
+        at: Option<Pointer>,
+    },
     Grab {
         w: String,
     },
@@ -210,7 +216,7 @@ impl Word {
     fn window(&self) -> Option<&str> {
         match self {
             Self::Grab { w } | Self::Move { w, .. } | Self::Drop { w } => Some(w),
-            Self::At { at } => at.w.as_deref(),
+            Self::At { at } | Self::Hand { at: Some(at), .. } => at.w.as_deref(),
             Self::Text { k, .. }
             | Self::Whole { k, .. }
             | Self::End { k, .. }
@@ -482,6 +488,10 @@ async fn take(state: &AppState, seat: &Seat, visitor: bool, word: Word) {
     match word {
         Word::At { at } if at.is_valid() => room.point(p, &at),
         Word::Off => room.stop_pointing(p),
+        // (The account's own pages: a visitor's hand is their own.)
+        Word::Hand { name, at } if !visitor && at.as_ref().is_none_or(Pointer::is_valid) => {
+            room.hand(p, &label(&name, MAX_LABEL), at.as_ref());
+        }
         Word::Grab { w } if window(&w) => room.grab(p, w),
         Word::Move { w, frame } if window(&w) && frame.is_valid() => room.moving(p, &w, &frame),
         Word::Drop { w } if window(&w) => room.let_go(p, &w),

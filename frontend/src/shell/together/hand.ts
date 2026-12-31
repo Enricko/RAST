@@ -3,6 +3,7 @@
 // a web page app), which the page itself hears nothing of.
 
 import { clientToStage } from "../../core/display";
+import { isProgram } from "../../core/dom";
 import type { Pointer } from "./line";
 import { SpotNames, type Box, type Spot } from "./place";
 
@@ -59,7 +60,7 @@ export class Hand {
       this.cleanup.push(() => target.removeEventListener(type, handler as EventListener, options));
     };
     const mouse = (event: PointerEvent): void => {
-      if (event.pointerType === "touch") return;
+      if (event.pointerType === "touch" || isProgram(event)) return;
       const el = event.type === "pointermove" && event.buttons ? document.elementFromPoint(event.clientX, event.clientY) : event.target;
       if (el instanceof Element) this.move({ spot: clientToStage(event.clientX, event.clientY), el, down: (event.buttons & 1) === 1, touch: false });
     };

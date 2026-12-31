@@ -29,6 +29,47 @@ Paths may be the workspace's (`./a.txt`, `/home/alice/a.txt`) or RAST's
 This `rast` is not the server's own `rast` (`rast backup`, `rast doctor`),
 which runs outside of workspaces.
 
+## The person's desktop
+
+`rast desktop` uses the desktop in front of the person, who sees it happen:
+
+```console
+$ rast desktop open files /Downloads
+w1 files — File Station — /Downloads is open
+$ rast desktop look
+w1 files — File Station — /Downloads
+22 field "Search" = ""
+46 item "Report 2026.txt"
+$ rast desktop click 46 --double
+double-click item “Report 2026.txt” in File Station
+in front now: w2 notepad — Report 2026.txt — Notepad
+```
+
+A look is text, not a picture: the words of a window, and a number for each
+thing that can be used. A number stays with its thing, also when a list draws
+itself anew. `rast desktop --help` has the rest: `close`, `left`, `type`,
+`key`, `scroll`, `drag`. A web page app (WordCraft) has commands of its own:
+`rast window wordcraft ui.inspect`.
+
+- **The person sees it:** a pointer with the program's name goes to each
+  thing first, on all of their open pages, and a bar says who uses the desktop.
+  **Stop** takes back every permission and keeps the desktop for 30 seconds.
+- **They come first:** nothing is done while they type.
+- **They are asked:** opening and arranging windows shows itself. Closing,
+  looking, clicking and typing need their word, once or for an hour.
+- **What a click causes** is marked by the page (`X-RAST-Hand`) and goes
+  through the same rules as a command (`src/cli/hand.rs`): what is asked about
+  every time, and every deletion, brings its own question with the name of what
+  was clicked. The mark ends with the person's own next click or key.
+- **Closed:** RAST's questions (they take real clicks only), passwords and
+  two-factor codes, Terminal, VS Code, RAST Code, RAST AI, RAST Remote and
+  phpMyAdmin. A window that shows the server's own files or a container's
+  settings is asked about each time.
+
+It works in the page the person has open; with none open, the other commands
+still do. `X-Agent` in the client's request (`claude`, `codex`) gives the
+pointer its name and proves nothing.
+
 ## Who it speaks for
 
 A workspace has a socket of its own (`<data_dir>/cli/<program>/<account>/`,
@@ -66,9 +107,9 @@ asked about is in Activity Logs as `cli.run`.
 
 | Route | |
 | --- | --- |
-| `GET /api/cli/asks` | `{asks:[{id, line, input, cwd, from, kind}]}`: what waits for the account's word |
+| `GET /api/cli/asks` | `{asks:[{id, line, input, cwd, from, kind, about}]}`: what waits for the account's word |
 | `POST /api/cli/asks/{id}` | `{answer: "once" \| "awhile" \| "no"}` |
-| `DELETE /api/cli/asks` | takes back what was allowed for a while, and every question |
+| `DELETE /api/cli/asks` | takes back what was allowed for a while, and every question; `rast desktop` rests for 30 seconds |
 
 The live event `cli.ask` says that the list changed.
 

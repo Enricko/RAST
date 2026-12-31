@@ -26,6 +26,8 @@ export interface ClaimedRequest {
   method: string;
   params: unknown;
   window: string | null;
+  /** An AI program of the account's own workspace asks: its name. */
+  hand?: string | null;
 }
 
 /** One method of a batch. */
@@ -59,6 +61,9 @@ export interface WindowAnswer {
 
 /** Hand one method to the account's window of `app` (`window`: only that one). */
 export type WindowRequest = (app: string, method: string, params: unknown, window: string | null) => Promise<WindowAnswer>;
+
+/** What the account's own workspace asks: of the desktop, or of a window with the hand's name on it. */
+export type HandRequest = (claimed: ClaimedRequest, request: WindowRequest) => Promise<WindowAnswer>;
 
 /** Methods of one batch at most. */
 export const MAX_BATCH_CALLS = 60;
@@ -154,6 +159,7 @@ export async function takeRequest(
   request: WindowRequest,
   event: DesktopRequestEvent,
   hidden: () => boolean,
+  hand?: HandRequest,
 ): Promise<void> {
   const id = typeof event.id === "string" ? event.id : "";
   if (!id) return;
@@ -170,7 +176,7 @@ export async function takeRequest(
   }
   let body: Record<string, unknown>;
   try {
-    const answer = await runRequest(request, claimed);
+    const answer = await (claimed.hand && hand ? hand(claimed, request) : runRequest(request, claimed));
     body = { page: PAGE_ID, ok: true, result: answer.result ?? null, ...(answer.window ? { window: answer.window } : {}) };
   } catch (error) {
     const code = codeOf(error);

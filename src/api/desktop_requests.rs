@@ -102,6 +102,7 @@ struct Pending {
     /// Only this page may take it.
     page: Option<String>,
     window: Option<String>,
+    hand: Option<String>,
     claimed: Option<String>,
     on_claim: Option<oneshot::Sender<String>>,
     on_answer: Option<oneshot::Sender<Value>>,
@@ -116,6 +117,10 @@ pub struct Ask {
     pub page: Option<String>,
     pub window: Option<String>,
     pub wait: Duration,
+    /// Asked by the account's command line for somebody of this name
+    /// ([`crate::cli::hand`]): only the account's own pages take it, and what
+    /// it makes them send is marked.
+    pub hand: Option<String>,
 }
 
 /// A page's stream is open while this lives.
@@ -261,6 +266,7 @@ impl Desk {
                     params: ask.params,
                     page: ask.page.clone(),
                     window: ask.window,
+                    hand: ask.hand,
                     claimed: None,
                     on_claim: Some(claim_tx),
                     on_answer: Some(answer_tx),
@@ -306,7 +312,8 @@ impl Desk {
 
     /// A page takes a request: what it asks (none when another page took
     /// it, it names another page, or it no longer waits).
-    pub fn claim(&self, user_id: i64, id: &str, page: &str) -> Option<Value> {
+    /// `visitor`: the page is somebody's who visits the account's desktop.
+    pub fn claim(&self, user_id: i64, id: &str, page: &str, visitor: bool) -> Option<Value> {
         let mut inner = self.lock();
         if !inner.page_here(user_id, page, Instant::now()) {
             return None;
@@ -314,6 +321,7 @@ impl Desk {
         let pending = inner.requests.get_mut(id)?;
         if pending.user_id != user_id
             || pending.claimed.is_some()
+            || (visitor && pending.hand.is_some())
             || pending.page.as_deref().is_some_and(|only| only != page)
         {
             return None;
@@ -325,6 +333,7 @@ impl Desk {
             "method": pending.method,
             "params": std::mem::take(&mut pending.params),
             "window": pending.window,
+            "hand": pending.hand,
         }))
     }
 
@@ -383,7 +392,7 @@ async fn claim(
     }
     state
         .desk
-        .claim(user.id, &id, &body.page)
+        .claim(user.id, &id, &body.page, user.visit.is_some())
         .map(Json)
         .ok_or_else(|| AppError::conflict("another page took it, or it no longer waits"))
 }
@@ -464,6 +473,7 @@ mod tests {
             page: page.map(str::to_string),
             window: Some("w-1".into()),
             wait: Duration::from_secs(5),
+            hand: None,
         }
     }
 
@@ -513,13 +523,13 @@ mod tests {
         let id = heard(&mut rx).await;
         // Not another account's page.
         let _stranger = desk.connect(8, "p-three").unwrap();
-        assert!(desk.claim(8, &id, "p-three").is_none());
-        let taken = desk.claim(7, &id, "p-one").unwrap();
+        assert!(desk.claim(8, &id, "p-three", false).is_none());
+        let taken = desk.claim(7, &id, "p-one", false).unwrap();
         assert_eq!(taken["method"], "engine.execute");
         assert_eq!(taken["params"]["command"], "file.save");
         assert_eq!(taken["window"], "w-1");
         // The first page has it.
-        assert!(desk.claim(7, &id, "p-two").is_none());
+        assert!(desk.claim(7, &id, "p-two", false).is_none());
         assert!(!desk.answer(7, &id, "p-two", json!({"ok": true})));
         let body = AnswerBody {
             page: "p-one".into(),
@@ -550,8 +560,8 @@ mod tests {
             tokio::spawn(async move { desk.ask(&events, 7, ask(Some("p-two"))).await })
         };
         let id = heard(&mut rx).await;
-        assert!(desk.claim(7, &id, "p-one").is_none());
-        assert!(desk.claim(7, &id, "p-two").is_some());
+        assert!(desk.claim(7, &id, "p-one", false).is_none());
+        assert!(desk.claim(7, &id, "p-two", false).is_some());
         let body = AnswerBody {
             page: "p-two".into(),
             ok: false,
@@ -589,7 +599,7 @@ mod tests {
             tokio::spawn(async move { desk.ask(&events, 7, ask(None)).await })
         };
         let id = heard(&mut rx).await;
-        assert!(desk.claim(7, &id, "p-one").is_some());
+        assert!(desk.claim(7, &id, "p-one", false).is_some());
         drop(page);
         desk.lock().pages.get_mut("p-one").unwrap().left =
             Some(Instant::now() - GONE_AFTER - Duration::from_secs(1));

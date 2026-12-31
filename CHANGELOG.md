@@ -18,6 +18,11 @@ this file by `scripts/changelog-section.sh`.
   allow it, once or for an hour; what reaches further (accounts, settings, security,
   software, deleting) is asked about every time, and sign-ins and shells stay closed.
   Apps from App Center can bring commands of their own ([docs/CLI.md](docs/CLI.md)).
+- **An AI program can use your desktop, and you watch it.** With `rast desktop` it opens
+  and closes apps, reads what a window shows, clicks, types and drags. You see its
+  pointer by name, on every screen of yours, and Stop ends it. You allow it once or for
+  an hour; deleting, sharing and settings are still asked about each time. Passwords,
+  shells, other AI programs' chats and RAST's own questions stay out of its reach.
 - **Somebody you invite can have the same access as you.** For an invitation of
   RAST Remote you can choose "Everything, the same as me": the person then sees
   your desktop as you do, with every app and setting, and on an administrator's

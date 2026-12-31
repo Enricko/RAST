@@ -1134,6 +1134,7 @@ async fn desktop_request(
         page: body.page,
         window: body.window,
         wait,
+        hand: None,
     };
     Ok(Json(state.desk.ask(&state.events, user.id, ask).await))
 }

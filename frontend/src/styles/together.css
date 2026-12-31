@@ -44,6 +44,11 @@
   --who: #b91c1c;
 }
 
+/* An AI program that uses the desktop (shell/hand). */
+[data-color="ai"] {
+  --who: #0369a1;
+}
+
 /* ---------------------------------------------------------------- pointers */
 
 .together-layer {

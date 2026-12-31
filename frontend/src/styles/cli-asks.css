@@ -51,6 +51,11 @@
   color: var(--text-dim);
 }
 
+.cli-ask-about {
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+
 .cli-ask-row {
   display: flex;
   flex-wrap: wrap;

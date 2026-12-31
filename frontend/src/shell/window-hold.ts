@@ -17,6 +17,9 @@ const BUSY_MS = 1_000;
 /** What of `ApiClient` changes something on the server. */
 const CHANGES = new Set<PropertyKey>(["post", "put", "patch", "del", "upload", "uploadRaw"]);
 
+/** Answers with a container's environment in them (as `guarded_read` in src/cli/gate.rs). */
+const SETTINGS = /^\/api\/(docker\/containers\/[^/?]+|docker\/images\/inspect|apps\/(?!catalog\b)[^/?]+)(\?|$)/;
+
 export class WindowHold {
   private until = 0;
   private busyUntil = 0;
@@ -54,6 +57,13 @@ export class WindowHold {
     if (this.on) this.until = Date.now() + HOLD_MS;
   }
 
+  private shown = false;
+
+  /** The window asked the server for what a container is run with: it stays in its sight. */
+  get guarded(): boolean {
+    return this.shown;
+  }
+
   /** `api` for the window's app. */
   guard<T extends object>(api: T): T {
     const guarded = new Proxy(api, {
@@ -61,6 +71,7 @@ export class WindowHold {
         const value: unknown = Reflect.get(target, name, target);
         if (typeof value !== "function") return value;
         return (...all: unknown[]): unknown => {
+          if (all.some((one) => typeof one === "string" && SETTINGS.test(one))) this.shown = true;
           const changes = CHANGES.has(name) || (name === "request" && !/^(GET|HEAD)$/i.test(String(all[0])));
           if (changes && this.on) return Promise.reject(refusal());
           return (value as (...all: unknown[]) => unknown).apply(target, all);
