@@ -78,6 +78,16 @@
     {"name": "ls", "args": "[words] --folder=<folder>", "about": "Conversations (inbox, starred, sent, drafts, all, spam, trash)", "do": "GET /api/mail/threads", "as": {"words": "q"}, "show": {"rows": "threads", "columns": ["threadId", "date:time", "unread", "participants", "subject"]}},
     {"name": "read", "args": "<thread>", "about": "One conversation (marks it read)", "do": "GET /api/mail/threads/{thread}"}
   ]},
+  {"name": "mysql", "app": "mysql", "about": "This account's own MySQL server", "commands": [
+    {"name": "status", "about": "Whether it runs, and the options file for `mysql --defaults-file=`", "do": "GET /api/mysql/status"},
+    {"name": "start", "about": "Switch it on (it stays on)", "do": "POST /api/mysql/start"},
+    {"name": "stop", "about": "Switch it off (its databases stay)", "do": "POST /api/mysql/stop", "show": {"done": "off"}}
+  ]},
+  {"name": "android", "app": "android", "about": "This account's Android phone (administrators); adb reaches it", "commands": [
+    {"name": "status", "about": "Whether the emulator is installed", "do": "GET /api/android/status"},
+    {"name": "start", "about": "Turn the phone's program on", "do": "POST /api/android/start"},
+    {"name": "stop", "about": "Turn the phone off (its data stays)", "do": "POST /api/android/stop", "show": {"done": "off"}}
+  ]},
   {"name": "system", "about": "This RAST and its server", "commands": [
     {"name": "info", "about": "Versions, counts and storage (administrators)", "do": "GET /api/system/info"},
     {"name": "health", "about": "The parts of RAST and whether they work (administrators)", "do": "GET /api/system/components"},

@@ -24,6 +24,10 @@ use crate::{
 /// How often idle workspaces are looked for.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 
+/// The app whose windows are VS Code's too: the `assistant` package's coding
+/// agents work in the person's VS Code, and go on while its window is there.
+pub const CHATS_APP: &str = "assistant";
+
 /// Reasons to stop that the worker's list alone gives.
 const UPDATED: &str = "the package was updated";
 const ENDED: &str = "not running anymore";
@@ -580,7 +584,12 @@ pub(super) async fn unused(
             (!switched_on(state, program, owner).await.ok()?).then_some("switched off")
         }
         StopWhen::WindowClosed(grace) => {
-            if window_open(state, owner, program.app_id).await.ok()? {
+            let mut open = window_open(state, owner, program.app_id).await.ok()?;
+            // RAST AI 2 shows its chats in the person's VS Code.
+            if program.id == CODE.id && !open {
+                open = window_open(state, owner, CHATS_APP).await.ok()?;
+            }
+            if open {
                 // The time without a window counts from the last look that
                 // saw one.
                 workspaces.touch_at(owner, now);
