@@ -9,8 +9,8 @@ behind TLS and restrict who can reach it.
 
 | Version | Supported |
 | --- | --- |
-| `0.15.x` | ✅ Current release series |
-| `< 0.15` | ❌ Update to the newest release |
+| `0.16.x` | ✅ Current release series |
+| `< 0.16` | ❌ Update to the newest release |
 
 Security fixes are released for the current minor series. Upgrade with the
 installer or `rast update`; see [docs/OPERATIONS.md](docs/OPERATIONS.md#updates).

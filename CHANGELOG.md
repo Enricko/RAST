@@ -9,6 +9,48 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.16.0] - 2026-12-31
+
+One desktop for several people and devices at once, live and the same on each;
+overload protection, so that one program no longer takes the server down;
+Security with an overview, ports, and domains for any program; a File Station
+with tabs, several windows and Undo; and a command line for the AI programs
+that work in VS Code. RAST is also much lighter, for the server and for the
+browser. The database moves to schema 55.
+
+### Highlights
+
+- **Several people on one desktop, live**, as in Figma: pointers with names,
+  windows that move while somebody drags them, and text as it is typed. Every
+  screen of an account shows the same, one to one.
+- **Overload protection** limits the one program that takes all memory, disk or
+  processor, and everything else goes on as before.
+- **Security** checks the server and leads to each fix, shows every open port
+  with its program and who can reach it, and takes back a firewall change that
+  locked you out.
+- **Domains** for any program or container of the server.
+- **File Station**: tabs, several windows side by side, Undo, color tags,
+  Columns, Gallery and Quick look, and files dragged to your computer and into
+  apps.
+- **`rast` in VS Code's terminal** reads and does what RAST's apps do, for you
+  and for AI programs such as Claude Code and Codex, which can also use the
+  desktop while you watch. You allow what changes something.
+- **Lighter**: a first visit loads 315 KB in place of 1.9 MB, and a server with
+  nobody looking rests.
+- **Ready for RAST Remote**, an app of RAST Pro that lets a colleague onto your
+  desktop.
+
 ### Added
 
 - **RAST has a command line in VS Code.** Type `rast` in its terminal: `rast files find
@@ -37,10 +79,11 @@ this file by `scripts/changelog-section.sh`.
   visit, so everything is as fast and as sharp as on your own second device. You
   see their pointer and what they do, and one click ends it. They reach
   your files, and your other apps (such as Mail, VS Code and RAST Code) when you
-  allow it. Unless you give them the same access as you, nobody is an administrator while they visit: your password, other
-  accounts, settings, Docker, backups and the server's own files stay closed, on
-  an administrator's desktop also Terminal and RAST AI. A visit ends by itself when your page is gone for 90 seconds, and Activity Logs
-  name the visitor.
+  allow it. Unless you give them the same access as you, nobody is an
+  administrator while they visit: your password, other accounts, settings,
+  Docker, backups and the server's own files stay closed, on an administrator's
+  desktop also Terminal and RAST AI. A visit ends by itself when your page is
+  gone for 90 seconds, and Activity Logs name the visitor.
 - **Your desktop can stay open to people you chose, with your browser closed.**
   You allow RAST Remote to let them in once, with your password; a new password,
   or a click in Control Panel → Profile, takes it back and signs them out. A
@@ -155,7 +198,6 @@ this file by `scripts/changelog-section.sh`.
   everything is there instead of asking for root's password. The first terminal
   after the update waits while RAST builds the new image (about 1.4 GB); an
   open VS Code or RAST Code gets it when it next starts.
-
 - **Notepad has Open recent**: File → Open recent lists the text files you opened
   last, whichever app opened them; files opened or saved in Notepad join File
   Station's Recent files.
@@ -295,8 +337,7 @@ this file by `scripts/changelog-section.sh`.
   and in apps from App Center.
 - **RAST restarts in seconds, every time.** A request left open, such as a
   paused download, an app that was slow to stop or a download of RAST's own in
-  the background kept RAST waiting until
-  systemd ended it after 30 seconds, with the desktop away meanwhile. Requests
+  the background kept RAST waiting until systemd ended it after 30 seconds, with the desktop away meanwhile. Requests
   now get 3 seconds to finish and all apps together 3 more, and RAST no longer
   starts an app again while it stops itself.
 - **RAST's log** no longer gets a warning for every subfolder of a deleted
@@ -318,16 +359,22 @@ this file by `scripts/changelog-section.sh`.
   `tests/e2e/package.json` asks for 1.66.1 instead: `npm ci` there installs it.
   It is a development tool and was never part of RAST itself.
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Update with Control Panel → Update or `sudo rast update`. The database moves
+  from schema 53 to 55 at the first start; to go back to 0.15.x afterwards,
+  restore the backup made before the update.
+- Overload protection and the changes under Security work through RAST's root
+  helper. Where Terminal is on, press **Restart helper** once in Control Panel →
+  Update after the update, at a moment when open root shells may close: the
+  helper runs the version before until then.
+- The first terminal after the update waits while RAST builds the new image for
+  terminals, VS Code and RAST Code (about 1.4 GB).
+- App Center → Installed shows how much old versions of apps take and removes
+  them after one click. From then on RAST does it by itself.
+- For programs that use the API: every firewall change waits for
+  `POST /api/security/guard/keep` and is taken back after a minute without it
+  ([docs/API.md](docs/API.md)).
 
 ## [0.15.2] - 2026-12-25
 
