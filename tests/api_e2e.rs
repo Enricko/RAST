@@ -9496,6 +9496,7 @@ async fn a_web_app_is_served_from_its_releases() {
 
 #[tokio::test]
 async fn a_web_app_is_packaged_from_its_own_pages() {
+    let _list = APP_LIST.lock().await;
     let server = TestServer::start().await;
     server
         .create_user("admin", ADMIN_PASSWORD, Role::Admin)
@@ -10557,7 +10558,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 22);
+    assert_eq!(info["hostApi"], 23);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -12466,7 +12467,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 22);
+    assert_eq!(info["hostApi"], 23);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13826,7 +13827,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 22);
+    assert_eq!(info["hostApi"], 23);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -15983,10 +15984,15 @@ fn with_cookie(cookie: &str) -> HeaderMap {
     headers
 }
 
+/// The list of installed apps is one for the whole program: tests that change
+/// it take turns.
+static APP_LIST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// An app lets people in while no page of the account is open: with the
 /// account's consent (its password), for as long as the app says so.
 #[tokio::test]
 async fn an_app_brings_visitors_in_with_the_accounts_consent() {
+    let _list = APP_LIST.lock().await;
     let server = TestServer::start().await;
     server
         .create_user("faraway", USER_PASSWORD, Role::User)
@@ -15999,7 +16005,7 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
         let folder = server.state.config.data_dir.join("apps/remote");
         rast::apphost::App::for_tests_in_package("remote", package, spec, folder)
     };
-    // (One list for all tests of this program: no other one looks at it.)
+    // (One list for all tests of this program.)
     rast::access::set_package_apps(vec![rast::access::PackageApp {
         id: "remote".into(),
         name: "RAST Remote".into(),
@@ -16175,9 +16181,9 @@ async fn an_app_brings_visitors_in_with_the_accounts_consent() {
     };
     assert_eq!(does("GET", "/api/users", None).await.0, StatusCode::OK);
     let (own, _, _) = server
-        .request("GET", "/api/terminal/status", None, chief.headers())
+        .request("GET", "/api/terminal", None, chief.headers())
         .await;
-    let (theirs, _) = does("GET", "/api/terminal/status", None).await;
+    let (theirs, _) = does("GET", "/api/terminal", None).await;
     assert_eq!((own, theirs), (StatusCode::OK, StatusCode::OK));
     let group = Some(json!({"name": "by-eko"}));
     assert!(does("POST", "/api/groups", group).await.0.is_success());
