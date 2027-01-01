@@ -126,6 +126,39 @@ async function main(): Promise<void> {
   await wait(400);
   check("Ctrl+V with text on the clipboard stays ^V", typed() === "\x16", JSON.stringify(typed()));
 
+  // The Paste button, where the browser allows one look at the clipboard for
+  // each tap (an iPhone): a text, a picture, and a clipboard kept closed.
+  const own = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  let looks = 1;
+  // (The test's clock does not wait while a real Blob is read.)
+  const written = (text: string) => ({ text: async () => text }) as Blob;
+  const holds = (items: Array<Record<string, Blob>>): void => {
+    looks = 1;
+    const look = (): void => {
+      if (looks-- < 1) throw new DOMException("one look for a tap", "NotAllowedError");
+    };
+    const clipboard = {
+      read: async () => (look(), items.map((parts) => ({ types: Object.keys(parts), getType: async (type: string) => parts[type] }))),
+      readText: async () => (look(), (await items[0]?.["text/plain"]?.text()) ?? ""),
+    };
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+  };
+  sent.length = 0;
+  holds([{ "text/plain": written("echo phone") }]);
+  await view.pasteFromClipboard();
+  check("the Paste button brings a text with one look at the clipboard", typed() === "echo phone" && toasts.length === 0, [typed(), toasts]);
+  sent.length = 0;
+  holds([{ "image/png": picture() }]);
+  await view.pasteFromClipboard();
+  check("and a picture, as its path", /\/rast-paste\/\d{8}-\d{6}-image(-\d)?\.png $/.test(typed()) && toasts.length === 0, [typed(), toasts]);
+  sent.length = 0;
+  holds([]);
+  looks = 0;
+  await view.pasteFromClipboard();
+  check("a clipboard kept closed is said", typed() === "" && toasts.length === 1, [typed(), toasts]);
+  toasts.length = 0;
+  if (own) Object.defineProperty(navigator, "clipboard", own);
+
   // Files from File Station dropped: their paths, quoted for the shell.
   sent.length = 0;
   const station = new DataTransfer();

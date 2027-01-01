@@ -76,7 +76,8 @@ who typed in a shell in the last seconds keeps it in view.
   Station or the desktop are typed as their own paths. Ctrl+V with no
   picture on the clipboard stays the program's own key (vim, the shell). On
   a Mac, Ctrl+V reads the clipboard with your browser's permission; ⌘V
-  needs none. VS Code's terminals do the same.
+  needs none. On a phone, **Paste** in the toolbar brings a picture too.
+  VS Code's terminals and RAST Code's do the same.
 - **Text size**: Ctrl+= and Ctrl+- (Ctrl+0 goes back to 13 px), or the gear.
 - **Settings** (gear): text size, colours (dark, light or the desktop's),
   cursor shape and copy on select. They are kept per browser.

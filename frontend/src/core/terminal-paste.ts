@@ -175,29 +175,41 @@ export async function uploadForTerminal(api: ApiClient, files: readonly File[], 
   return paths;
 }
 
-/** Pictures on the clipboard, read with the browser's permission (none: empty). */
-export async function clipboardPictures(clipboard: Pick<Clipboard, "read"> | undefined): Promise<File[]> {
-  if (!clipboard?.read) return [];
-  let items: ClipboardItems;
+/** What the clipboard holds: pictures, or else text. */
+export interface ClipboardFound {
+  pictures: File[];
+  text: string;
+  /** The browser kept it closed (no permission, or no secure page). */
+  closed: boolean;
+}
+
+/**
+ * The clipboard, read with the browser's permission. It is asked for once:
+ * an iPhone shows its Paste bubble for each time, and allows one for a tap.
+ * Text beside a picture (a copied page or table) makes it a text.
+ */
+export async function readClipboard(clipboard: Partial<Pick<Clipboard, "read" | "readText">> | undefined): Promise<ClipboardFound> {
+  const pictures: File[] = [];
+  let text = "";
   try {
-    items = await clipboard.read();
-  } catch {
-    return [];
-  }
-  const found: File[] = [];
-  for (const item of items) {
-    // Text with it (a copied page) is pasted as text, with the paste key.
-    if (item.types.includes("text/plain")) return [];
-    const type = item.types.find((one) => one.startsWith("image/"));
-    if (!type) continue;
-    try {
-      const blob = await item.getType(type);
-      found.push(new File([blob], `image.${EXTENSIONS[type] ?? "png"}`, { type }));
-    } catch {
-      /* gone meanwhile */
+    if (!clipboard?.read) {
+      if (!clipboard?.readText) return { pictures, text, closed: true };
+      return { pictures, text: await clipboard.readText(), closed: false };
     }
+    for (const item of await clipboard.read()) {
+      const type = item.types.find((one) => one.startsWith("image/"));
+      if (item.types.includes("text/plain")) text += await (await item.getType("text/plain")).text();
+      else if (type) pictures.push(new File([await item.getType(type)], `image.${EXTENSIONS[type] ?? "png"}`, { type }));
+    }
+  } catch {
+    return { pictures: [], text: "", closed: true };
   }
-  return found;
+  return { pictures: text ? [] : pictures, text, closed: false };
+}
+
+/** Pictures on the clipboard (none: empty). */
+export async function clipboardPictures(clipboard: Pick<Clipboard, "read"> | undefined): Promise<File[]> {
+  return clipboard?.read ? (await readClipboard(clipboard)).pictures : [];
 }
 
 /** What a key pressed in a terminal means for pasting. */
@@ -283,7 +295,7 @@ export class TerminalPaste {
     private readonly toast: Toasts,
     private readonly target: PasteTarget,
     private readonly platform: Platform = detectPlatform(),
-    private readonly clipboard: () => Pick<Clipboard, "read"> | undefined = () => navigator.clipboard,
+    private readonly clipboard: () => Pick<Clipboard, "read" | "readText"> | undefined = () => navigator.clipboard,
   ) {}
 
   /**
@@ -361,6 +373,16 @@ export class TerminalPaste {
     if (!pictures.length) return false;
     await this.files(pictures);
     return true;
+  }
+
+  /**
+   * A Paste menu or button: pictures are typed as paths here; text and a
+   * closed clipboard are the host's.
+   */
+  async pasteClipboard(): Promise<ClipboardFound> {
+    const found = await readClipboard(this.clipboard());
+    if (found.pictures.length) await this.files(found.pictures);
+    return found;
   }
 
   dispose(): void {
