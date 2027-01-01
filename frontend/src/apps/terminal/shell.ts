@@ -495,20 +495,18 @@ export function mountShell(options: ShellOptions): ShellView {
   async function pasteFromClipboard(): Promise<void> {
     if (phase !== "ready") return;
     // A copied picture is typed as its path.
-    if (await files.pastePictures()) {
-      term?.focus();
-      return;
-    }
-    let text = "";
-    try {
-      text = await navigator.clipboard.readText();
-    } catch {
+    const found = await files.pasteClipboard();
+    if (found.closed) {
       // The browser keeps the clipboard to itself (no permission, or no
-      // secure page): its own paste key still works.
-      ctx.toast.info("Press Ctrl+Shift+V to paste here");
+      // secure page): its own paste key still works, where there is one.
+      ctx.toast.info(
+        window.matchMedia("(pointer: coarse)").matches
+          ? "The browser kept the clipboard closed: allow it for this page, then paste again."
+          : "Press Ctrl+Shift+V to paste here",
+      );
       return;
     }
-    if (text) term?.paste(text);
+    if (found.text) term?.paste(found.text);
     term?.focus();
   }
 

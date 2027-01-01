@@ -8,6 +8,7 @@ import {
   pasteKey,
   prefersFiles,
   rastPathsOf,
+  readClipboard,
   shellQuote,
   typedPaths,
 } from "../src/core/terminal-paste";
@@ -103,4 +104,24 @@ test("File Station drags give their absolute paths only", () => {
   assert.deepEqual(rastPathsOf(data("not json")), []);
   assert.deepEqual(rastPathsOf(data("")), []);
   assert.deepEqual(rastPathsOf(null), []);
+});
+
+test("the clipboard is asked for once: pictures, or the text beside them", async () => {
+  let asked = 0;
+  const item = (parts: Record<string, string>) => ({ types: Object.keys(parts), getType: async (type: string) => new Blob([parts[type] ?? ""], { type }) });
+  const read = async (...items: unknown[]) => {
+    const clipboard = { read: async () => ((asked += 1), items as ClipboardItems), readText: async () => ((asked += 1), "asked twice") };
+    const { pictures, text, closed } = await readClipboard(clipboard);
+    return [pictures.map((one) => one.name), text, closed];
+  };
+  assert.deepEqual(await read(item({ "image/png": "x" }), item({ "image/jpeg": "y" })), [["image.png", "image.jpg"], "", false]);
+  assert.deepEqual(await read(item({ "text/plain": "a\tb", "image/png": "x" })), [[], "a\tb", false]);
+  assert.deepEqual(await read(item({ "text/plain": "words" })), [[], "words", false]);
+  assert.deepEqual(await read(), [[], "", false]);
+  assert.equal(asked, 4);
+  const refused = async () => Promise.reject(new DOMException("no", "NotAllowedError"));
+  assert.deepEqual(await readClipboard({ read: refused, readText: async () => "never" }), { pictures: [], text: "", closed: true });
+  // An older browser gives text only; a page without HTTPS nothing.
+  assert.deepEqual(await readClipboard({ readText: async () => "words" }), { pictures: [], text: "words", closed: false });
+  assert.deepEqual(await readClipboard(undefined), { pictures: [], text: "", closed: true });
 });

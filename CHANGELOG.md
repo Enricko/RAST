@@ -9,6 +9,14 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Paste button of Terminal on a phone** (`core/terminal-paste.ts`): RAST
+  asked the browser for the clipboard twice, once for pictures and once for
+  text, and an iPhone allows one answer for a tap, so text stayed out. Now it
+  asks once. Where the browser keeps the clipboard closed, RAST says how to
+  open it instead of naming keys a phone does not have.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
