@@ -47,6 +47,8 @@ use crate::{
 
 const QUICK: Duration = Duration::from_secs(30);
 const START: Duration = Duration::from_secs(60);
+/// How long its container may take to go.
+const LEAVE: Duration = Duration::from_secs(2 * 60);
 /// How long RAST may take to fetch the builder itself.
 const FETCH: Duration = Duration::from_secs(15 * 60);
 /// How long a builder without work keeps running.
@@ -630,6 +632,22 @@ impl Builder {
         )))
     }
 
+    /// Take the builder's container away; what it keeps stays in its volume.
+    /// It lets go of many mounts, which takes a busy server a while.
+    async fn gone(&self) -> Result<(), Refusal> {
+        let _ = self
+            .docker(args(&["stop", "--time", "10", &self.name]), START)
+            .await;
+        let gone = self.docker(args(&["rm", "-f", &self.name]), LEAVE).await?;
+        match gone.success {
+            true => Ok(()),
+            false => Err(unavailable(format!(
+                "RAST's builder is still being replaced; deploy again in a minute ({})",
+                stderr_summary(&gone)
+            ))),
+        }
+    }
+
     /// Have the builder running, as this RAST runs it.
     async fn ready(&self) -> Result<(), Refusal> {
         let _one = self.setup.lock().await;
@@ -657,7 +675,9 @@ impl Builder {
         let started = match Next::of(found.success, made == label, running == "true", used) {
             Next::Make => {
                 self.fetched(BUILDKIT).await?;
-                let _ = self.docker(args(&["rm", "-f", &self.name]), QUICK).await;
+                if found.success {
+                    self.gone().await?;
+                }
                 Some(self.docker(run, START).await?)
             }
             Next::Start => Some(self.docker(args(&["start", &self.name]), START).await?),
