@@ -838,8 +838,9 @@ impl WebApps {
         app: &str,
         release: u32,
         root: &str,
-        config: &str,
+        (config, versions): (&str, &[String]),
     ) -> Result<Value, Refusal> {
+        images::clean_versions(versions).map_err(|why| Refusal::new("invalid", why))?;
         if config.len() > MAX_PLAN_CONFIG || config.contains('\0') {
             return Err(Refusal::new("invalid", "not a plan's settings"));
         }
@@ -853,6 +854,7 @@ impl WebApps {
             labels,
             folder: &folder,
             user: &format!("{}:{}", folders.uid, folders.gid),
+            versions,
         };
         let looked = self.builder.look(&look, config).await?;
         let said: String = looked.said.chars().take(MAX_SAID).collect();
@@ -1679,9 +1681,10 @@ async fn handle(apps: Arc<WebApps>, stream: UnixStream) {
             release,
             root,
             config,
+            versions,
         }) => {
             let planned = tokio::select! {
-                planned = apps.plan(&app, release, &root, &config) => Some(planned),
+                planned = apps.plan(&app, release, &root, (&config, &versions)) => Some(planned),
                 () = gone(&mut reader) => None,
             };
             apps.builder.rest_later();

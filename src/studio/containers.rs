@@ -204,6 +204,9 @@ pub enum Request {
         root: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         config: String,
+        /// The versions it had before ([`super::images::clean_versions`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        versions: Vec<String>,
     },
     /// Remove the images made for one release, or for every one of the app.
     DropImages {

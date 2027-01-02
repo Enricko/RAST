@@ -57,6 +57,27 @@ pub fn clean_target(target: &str) -> Result<String, String> {
     Ok(target.to_string())
 }
 
+/// The most versions a look is told of.
+const MAX_VERSIONS: usize = 50;
+
+/// The versions an app had before (`node@22.11.0`), for a look at what it is
+/// now: it keeps those its project does not choose.
+pub fn clean_versions(versions: &[String]) -> Result<(), String> {
+    let plain = |one: &String| {
+        let signs = |b: u8| b.is_ascii_alphanumeric() || b"@:._/+-".contains(&b);
+        one.len() <= 128
+            && one.bytes().all(signs)
+            && one.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && one
+                .split_once('@')
+                .is_some_and(|(_, version)| !version.is_empty())
+    };
+    if versions.len() > MAX_VERSIONS || !versions.iter().all(plain) {
+        return Err("give versions as name@version, such as node@22.11.0".into());
+    }
+    Ok(())
+}
+
 /// What stays out of a build, as the file the builder reads it from.
 pub fn ignore_file(lines: &[String]) -> Result<String, String> {
     let bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
@@ -240,6 +261,17 @@ mod tests {
         assert_eq!(clean_target("").unwrap(), "");
         assert!(clean_target("--flag").is_err());
         assert!(clean_target("a b").is_err());
+    }
+
+    #[test]
+    fn versions_are_names_with_a_version() {
+        let all =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|one| one.to_string()).collect() };
+        assert!(clean_versions(&all(&["node@22.11.0", "npm:prettier@3.1", "php@8.2.37"])).is_ok());
+        for bad in ["node", "node@", "--env@1", "a b@1", "$(x)@1"] {
+            assert!(clean_versions(&all(&[bad])).is_err(), "{bad}");
+        }
+        assert!(clean_versions(&all(&["a@1"; 51])).is_err());
     }
 
     #[test]

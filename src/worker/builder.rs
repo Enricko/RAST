@@ -100,7 +100,7 @@ exit $code"#;
 /// plan to the output. What RAST wants otherwise comes as a file of its own,
 /// so the project's folder stays as it is.
 const LOOK_INSIDE: &str = r#"set -u
-set -- prepare /project --plan-out /tmp/plan.json --info-out /tmp/info.json
+set -- prepare /project --plan-out /tmp/plan.json --info-out /tmp/info.json "$@"
 if [ -n "${RAST_PLAN_CONFIG:-}" ]; then
   printf '%s' "$RAST_PLAN_CONFIG" >/tmp/rast.json
   set -- "$@" --config-file ../tmp/rast.json
@@ -329,6 +329,8 @@ pub(super) struct Look<'a> {
     pub(super) folder: &'a Path,
     /// The releases' owner (`uid:gid`), who may read the folder.
     pub(super) user: &'a str,
+    /// The versions the app had before.
+    pub(super) versions: &'a [String],
 }
 
 /// `docker run` for a look: it reads the project's files and asks for
@@ -368,7 +370,17 @@ fn look_args(look: &Look<'_>, image: &str) -> Vec<OsString> {
     source.push(look.folder);
     source.push(",target=/project,readonly");
     run.push(source);
-    run.extend(args(&["--entrypoint", "/bin/sh", image, "-c", LOOK_INSIDE]));
+    run.extend(args(&[
+        "--entrypoint",
+        "/bin/sh",
+        image,
+        "-c",
+        LOOK_INSIDE,
+        "rast",
+    ]));
+    for version in look.versions {
+        run.extend(args(&["--previous", version]));
+    }
     run
 }
 
@@ -980,8 +992,10 @@ mod tests {
             labels: vec![("rast.web".into(), "build".into())],
             folder: Path::new("/var/lib/rast/webapps/a/releases/2/app/web"),
             user: "993:980",
+            versions: &["node@22.11.0".into()],
         };
         let args = words(&look_args(&look, "rast-planner:1"));
+        assert!(args.ends_with(" rast --previous node@22.11.0"), "{args}");
         for part in [
             "--user 993:980",
             "--cap-drop ALL",

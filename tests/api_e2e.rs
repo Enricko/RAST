@@ -14756,7 +14756,8 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
 
     // What it is, and how it is built and started.
     let config = json!({"packages": {"node": "22"}});
-    let (status, body) = ask("plan", json!({"root": "web", "config": config})).await;
+    let looked = json!({"root": "web", "config": config, "versions": ["node@22.11.0"]});
+    let (status, body) = ask("plan", looked).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(body["plan"]["deploy"]["startCommand"], "node server.js");
@@ -14769,6 +14770,7 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
     );
     let told: Value = serde_json::from_str(seen["config"].as_str().unwrap()).unwrap();
     assert_eq!(told, config);
+    assert_eq!(seen["versions"], json!(["node@22.11.0"]));
     let (status, body) = ask("plan", json!({"root": "empty"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -14861,15 +14863,19 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
         ),
         ("plan", json!({"root": "a/../../x"}), "bad_root"),
         ("plan", json!({"config": "text"}), "bad_config"),
+        ("plan", json!({"versions": ["--env@x"]}), "bad_versions"),
     ] {
         let (status, body) = ask(step, input.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{step} {input}: {body}");
         assert_eq!(body["error"]["code"], code, "{step} {input}");
     }
     // As before, without a text: the one in its files.
-    let (status, body) = host_call(&server, &pro, "POST", &format!("{base}/image"), None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["code"], "no_dockerfile");
+    for before in [None, Some(json!({}))] {
+        let uri = format!("{base}/image");
+        let (status, body) = host_call(&server, &pro, "POST", &uri, before).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "no_dockerfile");
+    }
 }
 
 #[tokio::test]

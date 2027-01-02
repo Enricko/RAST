@@ -2051,6 +2051,9 @@ struct PlanInput {
     /// What Railpack is told besides, as its `railpack.json`.
     #[serde(default)]
     config: Value,
+    /// The versions it had before, as `name@version`.
+    #[serde(default)]
+    versions: Vec<String>,
 }
 
 /// POST …/plan: what the release's files are, and how to build and start
@@ -2068,6 +2071,7 @@ async fn plan_release(
         Value::Object(_) => input.config.to_string(),
         _ => return Err(bad("bad_config", "the config is an object")),
     };
+    images::clean_versions(&input.versions).map_err(|why| bad("bad_versions", &why))?;
     let busy = hold(&state, &project).await?;
     owner_of(&state, &project).await?;
     let release = release_of(&state, &project, number).await?;
@@ -2079,6 +2083,7 @@ async fn plan_release(
         release: number,
         root,
         config,
+        versions: input.versions,
     };
     let stop = state.studio.stoppable(&project.id, number);
     let planned = tokio::select! {
@@ -2139,9 +2144,15 @@ async fn build_image(
     body: axum::body::Bytes,
 ) -> Answer {
     let project = engine_app(&state, &app, &id).await?;
-    if !body.iter().all(u8::is_ascii_whitespace) {
-        let input = serde_json::from_slice(&body)
-            .map_err(|error| bad("bad_request", &format!("send {{dockerfile, …}}: {error}")))?;
+    let wrong =
+        |error: serde_json::Error| bad("bad_request", &format!("send {{dockerfile, …}}: {error}"));
+    // A package from before host API 24 sends nothing, or `{}`.
+    let asked: Value = match body.iter().all(u8::is_ascii_whitespace) {
+        true => Value::Null,
+        false => serde_json::from_slice(&body).map_err(wrong)?,
+    };
+    if asked.as_object().is_some_and(|asked| !asked.is_empty()) {
+        let input = serde_json::from_value(asked).map_err(wrong)?;
         return build_from_text(&state, &project, number, input).await;
     }
     let busy = hold(&state, &project).await?;
