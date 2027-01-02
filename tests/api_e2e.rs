@@ -14619,6 +14619,7 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                         let text = request["from"]["dockerfile"].as_str().unwrap_or_default();
                         if text.contains("RUN slowly") {
                             // Until RAST stops waiting for it.
+                            asked.lock().unwrap().push(json!({"do": "building"}));
                             let gone = rest.read(&mut [0u8; 1]).await;
                             asked
                                 .lock()
@@ -15004,32 +15005,25 @@ async fn host_api_24_stops_a_build() {
             host_call(&server, &pro, "POST", &uri, Some(text)).await
         })
     };
-    let mut stopping = json!(false);
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        stopping = stop().await.1["stopping"].clone();
-        if stopping == true {
-            break;
+    let heard = async |what: &str| {
+        for _ in 0..200 {
+            let asked: Vec<Value> = asked.lock().unwrap().clone();
+            if asked.iter().any(|one| one["do"] == what) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    }
-    assert_eq!(stopping, true);
+        false
+    };
+    // Once the worker builds: before that it has nothing to stop.
+    assert!(heard("building").await, "the worker never built");
+    assert_eq!(stop().await.1["stopping"], true);
     let (status, body) = build.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], false, "{body}");
     assert_eq!(body["error"], "the build was stopped");
     // The worker hears it too, and stops the build itself.
-    for _ in 0..100 {
-        if asked
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|one| one["do"] == "stopped")
-        {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("the worker still builds");
+    assert!(heard("stopped").await, "the worker still builds");
 }
 
 #[tokio::test]
