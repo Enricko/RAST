@@ -337,7 +337,8 @@ to the newest version, with one click, and RAST saves every database first.
 **For each account** is the MySQL app, which gives an account a server of its
 own to try things in. See [MySQL and phpMyAdmin](MYSQL.md).
 
-Click a card for its page: **Install**, **Update**, other versions (**Make
+Click a card for its page: pictures of it at work (click one to see it large;
+the arrow keys go to the next), **Install**, **Update**, other versions (**Make
 default**, **Remove**) and details. Every package comes from a signed
 catalog and is checked before it runs. Administrators, and groups an
 administrator allows, manage packages; everyone else sees what is there.

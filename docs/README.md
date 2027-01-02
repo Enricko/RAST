@@ -34,6 +34,7 @@ Everything about RAST, by what you want to do. New here? Start with the
 | [HTTP API](API.md) | Every route of RAST's API |
 | [Realtime events](REALTIME.md) | The live event stream and each event |
 | [Package icons](PACKAGE-ICONS.md) | Icons for runtimes, apps and the catalog |
+| [App Center's pictures](APP-CENTER-PICTURES.md) | What apps, tools and components look like, and how to add a picture |
 | [`rast-package.schema.json`](rast-package.schema.json) | JSON Schema of a package manifest |
 | [Example app](example-app/) | A tiny Docker Compose app and a script that deploys it through the API |
 | [rast-packages](https://github.com/Enricko/rast-packages) | The official catalog: runtimes, RAST AI and the Craft apps |

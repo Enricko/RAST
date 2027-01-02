@@ -9,6 +9,27 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **App Center shows what you install** (`apps/packages/previews.ts`, `gallery.ts`):
+  the page of every app, developer tool and server component has pictures of it
+  at work, and a click shows them over the whole window; the arrow keys go to
+  the next. Apps have a picture on their card, and so has the app on Home.
+  Each page now has its actions at the top, the pictures, and beside them what
+  it is with its version, size, license and source. Cards are wide enough for
+  whole names. The pictures come with RAST; a package from GitHub shows its
+  icon instead. See [docs/APP-CENTER-PICTURES.md](docs/APP-CENTER-PICTURES.md).
+
+### Fixed
+
+- **Composer 2.11 installs again** (`packages/sandbox.rs`): App Center checks a
+  tool in a sandbox where no program may make memory executable. PHP's regular
+  expressions want such memory, and Composer 2.11 takes PHP's warning about it
+  for an error, so its check failed with "Allocation of JIT memory failed". The
+  checks now run PHP without that compiler. In Terminal and for your projects
+  PHP works as before.
+- RAST AI has its own icon in App Center's lists, as on the desktop.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

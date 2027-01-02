@@ -366,6 +366,7 @@ pub(super) fn read_version(
                 .env("LANG", "C.UTF-8")
                 // No JIT under the RAST service; no toolchain downloads.
                 .env("NODE_OPTIONS", "--jitless")
+                .env("PHP_INI_SCAN_DIR", sandbox::php_without_jit(&home)?)
                 .env("GOTOOLCHAIN", "local")
                 .env("GOENV", "off"),
             &confinement,

@@ -921,6 +921,7 @@ pub fn run_checks(
         None => format!("{}:/usr/local/bin:/usr/bin:/bin", bin_path.display()),
     };
     let confinement = sandbox::Confinement::with_peers(root, home, untrusted, &peers)?;
+    let php_settings = sandbox::php_without_jit(home)?;
     // Runtime env hints (JAVA_HOME, DOTNET_ROOT, …) apply to the checks too;
     // {root} is the staging or final prefix. They are set before the fixed
     // entries, so a hint can never replace PATH/HOME/TMPDIR.
@@ -961,6 +962,7 @@ pub fn run_checks(
                 // The RAST service forbids writable+executable memory; V8-based
                 // runtimes run without JIT for their checks.
                 .env("NODE_OPTIONS", "--jitless")
+                .env("PHP_INI_SCAN_DIR", &php_settings)
                 .env("npm_config_update_notifier", "false")
                 .env("npm_config_cache", home.join("npm-cache"))
                 // Java finds its home folder in the account database, not in
@@ -1796,6 +1798,30 @@ mod tests {
         let manifest = manifest_for("1.0.0", "demo 1.0.0");
         let checks = run_checks(&manifest, &root, &home, false, None).unwrap();
         assert_eq!(checks[0].output, "demo 1.0.0 nosystem=1");
+    }
+
+    /// Composer stops at PHP's warning that it may not have executable memory
+    /// for its regular expressions: the checks turn them off, after the
+    /// settings PHP was built with.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "package checks run only on Linux")]
+    fn checks_run_php_without_executable_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let demo = root.join("bin/demo");
+        fs::write(
+            &demo,
+            "#!/bin/sh\ncase \"$PHP_INI_SCAN_DIR\" in :/*) ;; *) exit 1 ;; esac\n\
+             echo \"demo 1.0.0 $(cat \"${PHP_INI_SCAN_DIR#:}\"/*.ini)\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&demo, fs::Permissions::from_mode(0o755)).unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let manifest = manifest_for("1.0.0", "demo 1.0.0");
+        let checks = run_checks(&manifest, &root, &home, false, None).unwrap();
+        assert_eq!(checks[0].output, "demo 1.0.0 pcre.jit=0");
     }
 
     #[test]

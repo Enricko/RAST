@@ -73,6 +73,20 @@ pub fn stopped_without_jit(error: &str) -> bool {
         .any(|parts| parts.iter().all(|part| error.contains(part)))
 }
 
+/// The `PHP_INI_SCAN_DIR` of a check: PHP's own folders of settings, and after
+/// them one in the check's `home` that turns off its compiled regular
+/// expressions, for which it would need executable memory. PHP goes on without
+/// them and only warns, but Composer (2.11 and later) makes every warning an
+/// error.
+pub fn php_without_jit(home: &Path) -> Result<String, String> {
+    let dir = home.join("php-settings");
+    fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(dir.join("rast.ini"), "pcre.jit=0\n"))
+        .map_err(|e| format!("cannot write PHP's settings for the check: {e}"))?;
+    // An empty entry stands for the folders PHP was built with.
+    Ok(format!(":{}", dir.display()))
+}
+
 /// Whether this process, and so every check it starts, is refused memory that
 /// is writable and executable. Asked of the kernel once: systemd sets the
 /// limit up in different ways, and all of them refuse this mapping.

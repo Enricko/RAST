@@ -19,6 +19,7 @@ import { confirmDialog, contextMenu, copyText, errorMessage, modal, type Context
 import { AppLifecycle } from "../../components/lifecycle";
 import { watchJob } from "../../components/jobs";
 import { banner, emptyBlock, renderLoadFailure } from "../../components/states";
+import { gallery, showPicture } from "./gallery";
 import { openGithubImport } from "./github";
 import {
   appTileLine,
@@ -52,6 +53,7 @@ import {
   worksWithNote,
   type TileState,
 } from "./format";
+import { picturesOf } from "./preview-files";
 import {
   componentIcon,
   featuredPackage,
@@ -162,6 +164,10 @@ class PackageCenterApp {
   private readonly pickerVersion = new Map<string, string>();
   private readonly pickerDefault = new Map<string, boolean>();
 
+  /** The picture that shows on the page that is open. */
+  private shown: { id: string; at: number } | null = null;
+  private showPicture!: (about: { id: string; name: string; at: number }) => void;
+
   constructor(ctx: AppContext) {
     this.ctx = ctx;
     this.lc = new AppLifecycle(ctx);
@@ -250,6 +256,16 @@ class PackageCenterApp {
     // Dialogs that were open (a reload, another device) open again.
     this.shareSettings = sharedDialog(this.ctx, "settings", () => this.openSettings());
     this.shareVersions = sharedDialog(this.ctx, "versions", (p) => this.openVersionDialog(p), (p) => ({ packageId: p.id }), ({ packageId }) => this.overview?.packages.find((p) => p.id === packageId));
+    this.showPicture = sharedDialog(
+      this.ctx,
+      "picture",
+      ({ id, name, at }: { id: string; name: string; at: number }) => {
+        const pictures = picturesOf(id);
+        showPicture({ name, pictures, at, within: this.ctx.root, onChoose: (next) => this.choosePicture(id, next) });
+      },
+      (about) => about,
+      (about) => (typeof about.id === "string" && typeof about.name === "string" && typeof about.at === "number" && picturesOf(about.id).length ? (about as { id: string; name: string; at: number }) : undefined),
+    );
     this.ctx.onDialog("github-import", () => this.openImport());
     this.ctx.onDialog("consumer-edit", (params) => {
       const wanted = (params ?? {}) as { packageId?: unknown; consumerId?: unknown };
@@ -1084,20 +1100,19 @@ class PackageCenterApp {
       event.stopPropagation();
       this.openDetail(p.id);
     });
-    const kicker = state.action === "update" ? "Update ready" : isInstalled(p) ? "Installed" : "Featured app";
+    const picture = picturesOf(p.id)[0];
     const banner = h(
       "section",
-      { class: "ac-feature", dataset: { packageId: p.id }, ariaLabel: `${kicker}: ${p.name}` },
+      { class: `ac-feature${picture ? "" : " is-icon"}`, dataset: { packageId: p.id }, ariaLabel: p.name },
       h(
         "div",
         { class: "ac-feature-text" },
-        h("div", { class: "ac-feature-kicker" }, kicker),
-        h("h2", { class: "ac-feature-name" }, p.name),
+        h("div", { class: "ac-feature-who" }, this.iconEl(p, "tile"), h("h2", { class: "ac-feature-name" }, p.name)),
         h("p", { class: "ac-feature-desc" }, shortDescription(p.description, 170)),
         h("div", { class: "ac-feature-actions" }, this.tileAction(p, state), details),
         this.progressEl(p, "hero"),
       ),
-      h("div", { class: "ac-feature-art", ariaHidden: true }, this.iconEl(p, "hero")),
+      h("div", { class: "ac-feature-art", ariaHidden: true }, picture ? this.picture(picture.large) : this.iconEl(p, "hero")),
     );
     banner.addEventListener("click", (event) => {
       if ((event.target as HTMLElement).closest("button, a")) return;
@@ -1173,9 +1188,11 @@ class PackageCenterApp {
   private cardShell(o: {
     dataset: Record<string, string>;
     icon: HTMLElement;
+    /** Apps have their picture above the rest; `null`: none yet. */
+    cover?: HTMLElement | null;
     name: string;
-    publisher: string;
-    verified: boolean;
+    /** Said when it is not RAST's own catalog. */
+    publisher: string | null;
     description: string;
     meta: string;
     metaTitle?: string;
@@ -1192,7 +1209,8 @@ class PackageCenterApp {
     });
     const card = h(
       "article",
-      { class: `ac-card${o.compact ? " is-compact" : ""}`, dataset: o.dataset },
+      { class: `ac-card${o.compact ? " is-compact" : ""}${o.cover ? " has-cover" : ""}`, dataset: o.dataset },
+      o.cover ?? null,
       h(
         "div",
         { class: "ac-card-head" },
@@ -1201,16 +1219,11 @@ class PackageCenterApp {
           "div",
           { class: "ac-card-titles" },
           name,
-          h("div", { class: "ac-card-pub" }, o.verified ? iconSvg("shield", 12) : null, h("span", {}, o.publisher)),
+          h("div", { class: `ac-card-meta${o.metaKind ? ` is-${o.metaKind}` : ""}`, title: o.metaTitle ?? o.meta }, o.publisher ? `${o.publisher} · ${o.meta}` : o.meta),
         ),
-      ),
-      o.description && !o.compact ? h("p", { class: "ac-card-desc", title: o.description }, o.description) : null,
-      h(
-        "div",
-        { class: "ac-card-foot" },
-        h("span", { class: `ac-card-meta${o.metaKind ? ` is-${o.metaKind}` : ""}`, title: o.metaTitle ?? o.meta }, o.meta),
         o.action,
       ),
+      o.description && !o.compact ? h("p", { class: "ac-card-desc", title: o.description }, o.description) : null,
       o.progress,
     );
     card.addEventListener("click", (event) => {
@@ -1220,14 +1233,30 @@ class PackageCenterApp {
     return card;
   }
 
+  private picture(src: string): HTMLImageElement {
+    const img = h("img", { class: "ac-picture" });
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.draggable = false;
+    img.src = src;
+    return img;
+  }
+
+  /** The top of an app's card: its picture, or its icon while there is none. */
+  private cover(id: string, icon: () => HTMLElement): HTMLElement {
+    const first = picturesOf(id)[0];
+    return h("div", { class: `ac-cover${first ? "" : " is-icon"}`, ariaHidden: true }, first ? this.picture(first.small) : icon());
+  }
+
   private packageCard(p: PackageView): HTMLElement {
     const state = tileState(p);
     return this.cardShell({
       dataset: { packageId: p.id },
       icon: this.iconEl(p, "tile"),
+      cover: isAppPackage(p) ? this.cover(p.id, () => this.iconEl(p, "hero")) : null,
       name: p.name,
-      publisher: publisherText(p),
-      verified: p.official,
+      publisher: p.official ? null : publisherText(p),
       description: shortDescription(p.description),
       meta: state.action === "update" ? `Update ${state.subtitle}` : state.action === "install" ? `Version ${state.subtitle}` : state.subtitle,
       metaTitle: tileTitle(p, state),
@@ -1245,9 +1274,9 @@ class PackageCenterApp {
     return this.cardShell({
       dataset: pkg ? { appId: app.id, packageId: pkg.id } : { appId: app.id },
       icon: this.appIconEl(app, "tile"),
+      cover: compact ? null : this.cover(app.id, () => this.appIconEl(app, "hero")),
       name: app.name,
-      publisher: "RAST",
-      verified: true,
+      publisher: null,
       description: shortDescription(app.description || pkg?.description || ""),
       meta: appTileLine(app, pkg),
       metaKind: state?.action === "update" ? "update" : app.installed ? "installed" : "install",
@@ -1263,8 +1292,7 @@ class PackageCenterApp {
       dataset: { componentId: c.id },
       icon: this.componentIconEl(c, "tile"),
       name: c.name,
-      publisher: c.publisher ?? "Ubuntu",
-      verified: true,
+      publisher: null,
       description: shortDescription(c.summary),
       meta: componentState(c),
       metaKind: c.installed === "all" ? "installed" : "install",
@@ -1520,27 +1548,24 @@ class PackageCenterApp {
     }
     const status = c.installed === "all" ? "Installed" : c.installed === "some" ? "Partly installed" : "Not installed";
     content.append(
-      h(
-        "section",
-        { class: "pkg-hero" },
-        this.componentIconEl(c, "hero"),
-        h(
-          "div",
-          { class: "pkg-hero-body" },
-          h("div", { class: "pkg-hero-publisher" }, iconSvg("shield", 13), `${c.publisher ?? "Ubuntu"} · Server component`),
-          h("h2", { class: "pkg-hero-name" }, c.name),
-          h("div", { class: `pkg-hero-status is-${c.installed === "all" ? "installed" : "available"}` }, c.version ? `${status} · ${c.version}` : status),
-          this.componentAction(c, "hero"),
-          this.componentProgress(c, "hero"),
-        ),
-      ),
-      this.facts([
-        ["Status", c.installed === "all" ? "Installed" : c.installed === "some" ? "Partly installed" : "Not installed"],
-        ["Version", c.version ?? "—"],
-        ["From", c.publisher ?? "Ubuntu"],
-        ["Kind", "Server component"],
-      ]),
-      aboutSection(c.about),
+      ...this.pageTop({
+        id: `component:${c.id}`,
+        name: c.name,
+        icon: (size) => this.componentIconEl(c, size),
+        publisher: h("span", { class: "pkg-hero-publisher" }, iconSvg("shield", 13), `${c.publisher ?? "Ubuntu"} · Server component`),
+        status: { kind: c.installed === "all" ? "installed" : "available", text: status },
+        actions: this.componentAction(c, "hero"),
+        progress: this.componentProgress(c, "hero"),
+        about: c.about,
+        facts: [
+          ["Version", c.version ?? "—"],
+          ["Used by", c.usedBy],
+          ["From", c.from ?? "Ubuntu's package archive, with apt (signed by Ubuntu)"],
+          ["Installs", c.packages.length ? c.packages.join(", ") : "Everything is installed"],
+          ["Updates", c.from ? "With the server's other package updates" : "With the server's other Ubuntu updates"],
+          ["Who installs it", "Administrators (Terminal must be on: the install runs as root)"],
+        ],
+      }),
       h(
         "section",
         { class: "pkg-section" },
@@ -1558,21 +1583,6 @@ class PackageCenterApp {
             ),
           ),
         ),
-      ),
-    );
-    const items: Array<[string, string]> = [
-      ["Used by", c.usedBy],
-      ["From", c.from ?? "Ubuntu's package archive, with apt (signed by Ubuntu)"],
-      ["Installs", c.packages.length ? c.packages.join(", ") : "Everything is installed"],
-      ["Updates", c.from ? "With the server's other package updates" : "With the server's other Ubuntu updates"],
-      ["Who installs it", "Administrators (Terminal must be on: the install runs as root)"],
-    ];
-    content.appendChild(
-      h(
-        "section",
-        { class: "pkg-section" },
-        h("h3", { class: "pkg-section-title" }, "Other information"),
-        h("dl", { class: "pkg-info" }, ...items.map(([k, v]) => h("div", { class: "pkg-info-item" }, h("dt", {}, k), h("dd", {}, v)))),
       ),
     );
   }
@@ -1629,47 +1639,30 @@ class PackageCenterApp {
       return;
     }
     const kind = app.removable ? "Optional" : "Built-in";
+    const version = this.ctx.store.get().version;
     content.append(
-      h(
-        "section",
-        { class: "pkg-hero" },
-        this.appIconEl(app, "hero"),
-        h(
-          "div",
-          { class: "pkg-hero-body" },
-          h("div", { class: "pkg-hero-publisher" }, iconSvg("shield", 13), `RAST · ${kind}`),
-          h("h2", { class: "pkg-hero-name" }, app.name),
-          h("div", { class: `pkg-hero-status is-${app.installed ? "installed" : "available"}` }, app.installed ? "Installed" : "Not installed"),
-          this.appActions(app),
-        ),
-      ),
-      this.facts([
-        ["Status", app.installed ? "Installed" : "Not installed"],
-        ["Version", this.ctx.store.get().version ? `RAST ${this.ctx.store.get().version}` : "—"],
-        ["Developer", "RAST"],
-        ["Kind", app.removable ? "Optional app" : "Built-in app"],
-      ]),
-      aboutSection(app.description),
+      ...this.pageTop({
+        id: app.id,
+        name: app.name,
+        icon: (size) => this.appIconEl(app, size),
+        publisher: h("span", { class: "pkg-hero-publisher" }, iconSvg("shield", 13), `RAST · ${kind}`),
+        status: { kind: app.installed ? "installed" : "available", text: app.installed ? "Installed" : "Not installed" },
+        actions: this.appActions(app),
+        progress: null,
+        about: app.description,
+        facts: [
+          ["Version", version ? `RAST ${version}` : "Comes with RAST"],
+          ["Kind", app.removable ? "Optional app" : "Built-in app"],
+          ["Updates", "Together with RAST"],
+          ["Developer", "RAST"],
+          ...(app.removable ? ([["When uninstalled", uninstallKeeps(app)]] as Array<[string, string]>) : []),
+        ],
+      }),
     );
     if (app.id === DOCKER_APP) {
       const engine = this.overview.components?.find((c) => c.id === DOCKER_COMPONENT);
       if (engine) content.appendChild(this.dockerEngineSection(engine));
     }
-    const items: Array<[string, string]> = [
-      ["Developer", "RAST"],
-      ["Version", this.ctx.store.get().version ? `RAST ${this.ctx.store.get().version}` : "Comes with RAST"],
-      ["Type", app.removable ? "Optional: can be uninstalled" : "Built-in: always installed"],
-      ["Updates", "Updated together with RAST"],
-    ];
-    if (app.removable) items.push(["When uninstalled", uninstallKeeps(app)]);
-    content.appendChild(
-      h(
-        "section",
-        { class: "pkg-section" },
-        h("h3", { class: "pkg-section-title" }, "Other information"),
-        h("dl", { class: "pkg-info" }, ...items.map(([k, v]) => h("div", { class: "pkg-info-item" }, h("dt", {}, k), h("dd", {}, v)))),
-      ),
-    );
   }
 
   private appActions(app: AppPackage): HTMLElement | null {
@@ -1770,12 +1763,12 @@ class PackageCenterApp {
       return el;
     }
     if (p.packageType === "app") {
-      // App-type packages without a manifest icon get a neutral app glyph
-      // rather than a letter monogram.
+      // Without an icon in its manifest a package has its app's (RAST AI), or
+      // a neutral app glyph rather than a letter monogram.
       const appEl = h(
         "div",
         { class: `pkg-icon pkg-icon-${size} is-app`, ariaHidden: true },
-        iconSvg("apps", size === "hero" ? 54 : 34),
+        appIconSvg((p.official && p.appId) || "", "apps", size === "hero" ? 54 : 34),
       );
       return appEl;
     }
@@ -1865,25 +1858,78 @@ class PackageCenterApp {
     );
   }
 
-  /** The strip of key facts under a page's header, as app stores show them. */
-  private facts(items: Array<[string, string]>): HTMLElement {
-    return h(
-      "dl",
-      { class: "ac-facts" },
-      ...items.map(([label, value]) => h("div", { class: "ac-fact" }, h("dt", {}, label), h("dd", { title: value }, value))),
-    );
+  /**
+   * The top of every page: what it is and what to do with it, and below that
+   * its pictures with what it is for and its facts beside them.
+   */
+  private pageTop(o: {
+    id: string;
+    name: string;
+    icon: (size: "tile" | "hero") => HTMLElement;
+    publisher: HTMLElement;
+    status: { kind: string; text: string };
+    notes?: Array<HTMLElement | null>;
+    actions: HTMLElement | null;
+    progress: HTMLElement | null;
+    about: string | null;
+    facts: Array<[string, Node | string]>;
+  }): HTMLElement[] {
+    const pictures = picturesOf(o.id);
+    const at = this.shown?.id === o.id ? this.shown.at : 0;
+    const choose = (next: number): void => {
+      this.shown = { id: o.id, at: next };
+    };
+    return [
+      h(
+        "section",
+        { class: "pkg-hero" },
+        o.icon("hero"),
+        h(
+          "div",
+          { class: "pkg-hero-body" },
+          h("h2", { class: "pkg-hero-name" }, o.name),
+          h("div", { class: "pkg-hero-line" }, o.publisher, h("span", { class: `pkg-hero-status is-${o.status.kind}` }, o.status.text)),
+          ...(o.notes ?? []),
+        ),
+        o.actions,
+        o.progress,
+      ),
+      h(
+        "div",
+        { class: "ac-show" },
+        gallery({ name: o.name, pictures, at, icon: o.icon("hero"), onChoose: choose, onOpen: (i) => this.showPicture({ id: o.id, name: o.name, at: i }) }),
+        h(
+          "div",
+          { class: "ac-show-side" },
+          o.about ? h("p", { class: "pkg-about" }, o.about) : null,
+          h("dl", { class: "ac-facts" }, ...o.facts.map(([label, value]) => h("div", { class: "ac-fact" }, h("dt", {}, label), h("dd", { title: typeof value === "string" ? value : "" }, value)))),
+        ),
+      ),
+    ];
   }
 
-  private packageFacts(p: PackageView): HTMLElement {
+  /** The page behind the large picture goes along. */
+  private choosePicture(id: string, at: number): void {
+    this.main.querySelectorAll<HTMLElement>(".ac-gallery .ac-thumb")[at]?.click();
+    this.shown = { id, at };
+  }
+
+  private packageFacts(p: PackageView): Array<[string, Node | string]> {
     const size = installedSize(p);
-    const version = p.defaultVersion ?? p.installed[0]?.version ?? p.system?.version ?? p.latest?.version ?? "—";
-    return this.facts([
-      [p.installed.length || p.system ? "Installed" : "Newest", version],
-      ["Size", size > 0 ? formatBytes(size) : p.latest?.artifact ? `${formatBytes(p.latest.artifact.size)} download` : "—"],
+    const newest = p.latest?.version;
+    const facts: Array<[string, Node | string]> = [];
+    if (isInstalled(p)) facts.push(["Installed", installedText(p)]);
+    if (newest && newest !== (p.defaultVersion ?? p.installed[0]?.version)) facts.push(["Newest", newest]);
+    if (size > 0) facts.push(["Size", formatBytes(size)]);
+    else if (p.latest?.artifact) facts.push(["Download", formatBytes(p.latest.artifact.size)]);
+    facts.push(
       ["Category", isAppPackage(p) ? "App" : toolCategoryLabel(toolCategory(p))],
-      ["Developer", p.publisher.name],
-      ["License", p.license ?? "—"],
-    ]);
+      ["Developer", p.publisher.url ? externalLink(p.publisher.url, p.publisher.name) : p.publisher.name],
+      ["Source", p.official ? "Official RAST catalog" : p.sourceRepo ? externalLink(`https://github.com/${p.sourceRepo}`, p.sourceRepo) : "Installed by hand"],
+    );
+    if (p.license) facts.push(["License", p.license]);
+    if (p.homepage) facts.push(["Homepage", externalLink(p.homepage, linkLabel(p.homepage))]);
+    return facts;
   }
 
   private renderDetail(): void {
@@ -1904,13 +1950,11 @@ class PackageCenterApp {
     }
     const p = detail.package;
     const sections: Array<HTMLElement | null> = [
-      this.hero(p),
+      ...this.hero(p),
       p.appId && p.installed.length > 0 ? this.serverNotice(p.appId) : null,
-      this.packageFacts(p),
       ...(p.hostService || p.hostOffer ? [this.wholeServerSection(p), this.eachAccountSection(p)] : []),
-      p.description ? aboutSection(p.description) : null,
-      this.infoSection(p),
       p.hostService || p.hostOffer ? null : this.versionsSection(p),
+      this.terminalSection(p),
       this.technicalSection(p),
       this.consumersSection(p),
       this.historySection(detail.jobs),
@@ -1919,8 +1963,7 @@ class PackageCenterApp {
     this.main.scrollTop = scroll;
   }
 
-  private hero(p: PackageView): HTMLElement {
-    const status = statusLine(p);
+  private hero(p: PackageView): HTMLElement[] {
     const beside = worksWithNote(p, this.overview?.packages ?? []);
     const pending = updateSummary(p);
     const publisher = p.official
@@ -1928,23 +1971,22 @@ class PackageCenterApp {
       : p.source === "local"
         ? h("div", { class: "pkg-hero-publisher", title: "Packaged locally in Web Apps" }, iconSvg("package", 13), `${p.publisher.name} · Custom App`)
         : h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("github", 13), `${p.sourceRepo ?? p.publisher.name} · Third-party`);
-    return h(
-      "section",
-      { class: "pkg-hero" },
-      this.iconEl(p, "hero"),
-      h(
-        "div",
-        { class: "pkg-hero-body" },
-        publisher,
-        h("h2", { class: "pkg-hero-name" }, p.name),
-        h("div", { class: `pkg-hero-status is-${status.kind}` }, status.text),
+    return this.pageTop({
+      id: p.id,
+      name: p.name,
+      icon: (size) => this.iconEl(p, size),
+      publisher,
+      status: statusLine(p),
+      notes: [
         beside ? h("div", { class: "pkg-hero-note" }, iconSvg("info", 13), beside) : null,
         pending.kind === "detected" ? h("div", { class: "pkg-hero-note" }, iconSvg("clock", 13), pending.text) : null,
         p.unavailableReason && p.installed.length === 0 ? h("div", { class: "pkg-hero-note is-warn" }, p.unavailableReason) : null,
-        this.heroActions(p),
-        this.progressEl(p, "hero"),
-      ),
-    );
+      ],
+      actions: this.heroActions(p),
+      progress: this.progressEl(p, "hero"),
+      about: p.description || null,
+      facts: this.packageFacts(p),
+    });
   }
 
   /** One main button (Update, Install or Up to date) and a menu for the rest. */
@@ -2013,11 +2055,9 @@ class PackageCenterApp {
     return items;
   }
 
-  private infoSection(p: PackageView): HTMLElement {
+  /** Which version runs where commands are typed. */
+  private terminalSection(p: PackageView): HTMLElement | null {
     const items: Array<[string, Node | string]> = [];
-    items.push(["Developer", p.publisher.url ? externalLink(p.publisher.url, p.publisher.name) : p.publisher.name]);
-    items.push(["Installed version", installedText(p)]);
-    items.push(["Newest version", p.latest?.version ?? "—"]);
     if (!isAppPackage(p) || p.terminal) {
       items.push(["In the terminal", this.terminalText(p)]);
     }
@@ -2028,14 +2068,11 @@ class PackageCenterApp {
         h("span", {}, everywhere.text, everywhere.sub ? h("span", { class: "pkg-info-sub" }, everywhere.sub) : null),
       ]);
     }
-    items.push(["Source", p.official ? "Official RAST catalog" : externalLink(`https://github.com/${p.sourceRepo ?? ""}`, p.sourceRepo ?? "GitHub")]);
-    items.push(["Category", p.packageType === "runtime" ? "Runtime" : isAppPackage(p) ? "App" : p.packageType]);
-    if (p.license) items.push(["License", p.license]);
-    if (p.homepage) items.push(["Homepage", externalLink(p.homepage, linkLabel(p.homepage))]);
+    if (!items.length) return null;
     return h(
       "section",
       { class: "pkg-section" },
-      h("h3", { class: "pkg-section-title" }, "Other information"),
+      h("h3", { class: "pkg-section-title" }, "On the command line"),
       h("dl", { class: "pkg-info" }, ...items.map(([k, v]) => h("div", { class: "pkg-info-item" }, h("dt", {}, k), h("dd", {}, v)))),
     );
   }
@@ -2853,10 +2890,6 @@ function tileTitle(p: PackageView, state: TileState): string {
 }
 
 /** A page's "About" text. */
-function aboutSection(text: string): HTMLElement {
-  return h("section", { class: "pkg-section ac-about" }, h("h3", { class: "pkg-section-title" }, "About"), h("p", { class: "pkg-about" }, text));
-}
-
 function installedText(p: PackageView): string {
   const def = p.installed.find((v) => v.isDefault);
   const others = p.installed.filter((v) => v !== def).map((v) => v.version);

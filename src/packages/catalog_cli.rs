@@ -4299,7 +4299,11 @@ fn run_check(
     hints: &[(String, String)],
 ) -> Result<String, String> {
     // RAST runs under MemoryDenyWriteExecute; check the same way.
-    let environment = check_environment(root, home, hints);
+    let mut environment = check_environment(root, home, hints);
+    environment.push((
+        "PHP_INI_SCAN_DIR".to_string(),
+        super::sandbox::php_without_jit(home)?,
+    ));
     let captured = run_capture(
         &root.join(executable),
         args,
