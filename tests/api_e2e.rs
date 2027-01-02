@@ -15175,6 +15175,22 @@ async fn host_api_25_runs_programs_beside_a_release() {
     );
     assert!(visit(&server, "/app/shop/").await.1.contains("one"));
 
+    // A command at set times keeps nobody from deploying; another one does.
+    for (apart, meanwhile) in [(true, StatusCode::OK), (false, StatusCode::CONFLICT)] {
+        let input = json!({"command": "sleep 900", "apart": apart, "minutes": 60, "log": false});
+        let (ran, live) = tokio::join!(ask(two, "exec", input), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let path = format!("{app}/live");
+            let input = json!({"release": two});
+            host_call(&server, &pro, "POST", &path, Some(input)).await
+        });
+        assert_eq!(ran.1["ok"], true, "{}", ran.1);
+        assert_eq!(live.0, meanwhile, "{}", live.1);
+    }
+    let told = asked.lock().unwrap().clone();
+    let told = told.iter().rfind(|one| one["do"] == "exec").unwrap();
+    assert_eq!(told["minutes"], 60, "{told}");
+
     // A stop ends all of it.
     host_call(&server, &pro, "POST", &format!("{app}/stop"), None).await;
     assert_eq!(

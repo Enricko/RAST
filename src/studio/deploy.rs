@@ -1343,6 +1343,7 @@ async fn run_before_live(
         release: number,
         command: command.to_string(),
         image: image.to_string(),
+        minutes: None,
     };
     let ran = state
         .studio

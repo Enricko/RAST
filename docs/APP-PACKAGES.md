@@ -1108,6 +1108,10 @@ package sends `port` with each `run` of that release.
 with their release: `live`, `stop`, `fail` and removing the release take them
 along.
 
+`exec` takes `apart: true` for a command at set times: the app may be deployed
+while it runs, and it ends with the release it runs in. `minutes` (at most
+360) is how long it may take, 10 without it.
+
 `run` takes two more words. `background: true` is for an app without pages,
 such as a bot: it is well when it keeps running for ten seconds, `check` says
 whether it runs, and its address says that it works in the background.

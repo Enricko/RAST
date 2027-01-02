@@ -45,9 +45,9 @@ use crate::{
     server_mysql::Place,
     studio::{
         containers::{
-            app_dir, check_env, control_socket, log_line, release_dir, valid_app, valid_part,
-            ImageFrom, ImageOutput, Listed, Program, Request, APP_MOUNT, APP_PORT, BUILD_TIMEOUT,
-            DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
+            app_dir, check_env, control_socket, exec_timeout, log_line, release_dir, valid_app,
+            valid_part, ImageFrom, ImageOutput, Listed, Program, Request, APP_MOUNT, APP_PORT,
+            BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
         },
         images, mysql,
         plan::{DOCKERFILE, LANGUAGE_IMAGES},
@@ -1626,6 +1626,7 @@ impl WebApps {
                 release,
                 command,
                 image,
+                minutes,
             } => {
                 if !valid_app(&app) {
                     return Err(Refusal::new("invalid", "not a web app"));
@@ -1654,7 +1655,7 @@ impl WebApps {
                 };
                 let output = self
                     .sandbox
-                    .docker(exec, EXEC_TIMEOUT)
+                    .docker(exec, exec_timeout(minutes))
                     .await
                     .map_err(unavailable)?;
                 let mut text = output.stdout;

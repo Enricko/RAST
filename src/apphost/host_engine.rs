@@ -52,7 +52,7 @@
 //! | GET, POST | `/v1/engine/apps/{id}/releases/{n}/programs` | (25) POST `{items: [{name, command}], env?, limits?}` → `{ok, release, error?, program?}`: these are the app's background programs from now on, in the place of any other release's; each runs in a container like the release's own, with its image and database, and has to stay up for a few seconds (`program` names the one that did not). GET `{items: [{name, running, restarts, code}]}` |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/pages` | `{publicDir?}` → `{ok, release, error?}`: it is pages, served from that folder of it (found as Web Apps finds it when left out) |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/check` | `{path?}` → `{running, healthy, status}`: asks it once, as the check after a start does |
-//! | POST | `/v1/engine/apps/{id}/releases/{n}/exec` | `{command, snapshot?, log?}` → `{ok, output, release}`: runs `command` in its running container; `snapshot`: a copy of `/data` is kept first; `log` (default `true`): the command and its output go to its log |
+//! | POST | `/v1/engine/apps/{id}/releases/{n}/exec` | `{command, snapshot?, log?}` → `{ok, output, release}`: runs `command` in its running container; `snapshot`: a copy of `/data` is kept first; `log` (default `true`): the command and its output go to its log; (25) `apart`: the app may be deployed meanwhile, for a command at set times; `minutes`: how long it may take, 10 without it |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/stage` | `{release}`: it waits for promotion, at its staging address; the one staged before it stops |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/stop` | `{release}`: its container stops; not the live one |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/fail` | `{error}` → `{release}`: it failed, for that reason; its container stops |
@@ -2850,6 +2850,11 @@ struct ExecInput {
     #[serde(default)]
     snapshot: bool,
     log: Option<bool>,
+    /// Beside everything else: the app may be deployed meanwhile.
+    #[serde(default)]
+    apart: bool,
+    /// How long it may take ([`containers::MAX_EXEC_MINUTES`] at most).
+    minutes: Option<u32>,
 }
 
 /// POST …/exec: a command in the release's running container.
@@ -2862,7 +2867,10 @@ async fn exec(
     let project = engine_app(&state, &app, &id).await?;
     let command = clean_command(&input.command, true)?;
     let log = input.log.unwrap_or(true);
-    let busy = hold(&state, &project).await?;
+    let busy = match input.apart {
+        true => None,
+        false => Some(hold(&state, &project).await?),
+    };
     owner_of(&state, &project).await?;
     let release = release_of(&state, &project, number).await?;
     if state.studio.port_again(&project.id, number).await.is_none() {
@@ -2893,6 +2901,7 @@ async fn exec(
         release: number,
         command,
         image: release.image.clone(),
+        minutes: input.minutes,
     };
     let ran = state.studio.client.call(&request).await;
     drop(busy);
