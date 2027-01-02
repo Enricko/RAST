@@ -1710,6 +1710,9 @@ pub(crate) async fn start_programs(
 ) -> Result<(), (String, String)> {
     let all = |why: String| (String::new(), why);
     end_programs(state, id, None).await.map_err(all)?;
+    if programs.is_empty() {
+        return Ok(());
+    }
     let started = async {
         for (name, request) in programs {
             let started = start_container(state, request).await;

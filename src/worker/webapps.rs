@@ -57,8 +57,10 @@ use crate::{
 
 const QUICK: Duration = Duration::from_secs(30);
 const START: Duration = Duration::from_secs(60);
-/// What an app gets to finish its requests before it is ended.
+/// What an app gets to finish its requests before it is ended, in seconds.
 const STOP_GRACE: u32 = 10;
+/// A background program gets longer: the worker of a queue ends its job.
+const PROGRAM_GRACE: u32 = 30;
 pub(super) const NETWORK: &str = "rast-web";
 const LABEL: &str = "rast.web";
 const LABEL_APP: &str = "rast.web.app";
@@ -231,6 +233,12 @@ fn database_dir(
 
 fn container(app: &str, release: u32) -> String {
     format!("rast-web-{app}-{release}")
+}
+
+/// Whether a container of an app is one of its background programs.
+fn is_program(name: &str) -> bool {
+    name.rsplit_once("-p-")
+        .is_some_and(|(release, part)| valid_part(part) && !release.is_empty())
 }
 
 /// The container of a release's background program `part`; of the release
@@ -1359,7 +1367,30 @@ impl WebApps {
         }
         let host = Host::read();
         let limits = limits.on_with_min(host, MIN_WEB_APP_MEMORY_MB);
-        let name = container(app, release);
+        let mut answer = self
+            .resize_container(&container(app, release), limits, host)
+            .await?;
+        // Its background programs have the same limits, each for itself.
+        for one in self.list().await? {
+            if one.app != app || one.release != release || one.part.is_empty() {
+                continue;
+            }
+            let name = container_of(app, release, &one.part);
+            let program = self.resize_container(&name, limits, host).await?;
+            if program["memory"] == "next-start" {
+                answer["memory"] = "next-start".into();
+            }
+        }
+        tracing::info!(%app, release, limits = %limits.describe(), "changed a web app's limits");
+        Ok(answer)
+    }
+
+    async fn resize_container(
+        &self,
+        name: &str,
+        limits: Limits,
+        host: Host,
+    ) -> Result<Value, Refusal> {
         let failed = |why: String| {
             Refusal::new(
                 "unavailable",
@@ -1370,7 +1401,7 @@ impl WebApps {
         let seen = self
             .sandbox
             .docker(
-                args(&["container", "inspect", "--format", format, &name]),
+                args(&["container", "inspect", "--format", format, name]),
                 QUICK,
             )
             .await
@@ -1426,7 +1457,7 @@ impl WebApps {
             let mut update = args(&["update"]);
             update.extend(mem_args.iter().cloned());
             update.extend(cpu_args.iter().cloned());
-            update.push(name.clone().into());
+            update.push(name.into());
             let output = self
                 .sandbox
                 .docker(update, QUICK)
@@ -1438,7 +1469,7 @@ impl WebApps {
                     if !cpu_args.is_empty() {
                         let mut cpu_only = args(&["update"]);
                         cpu_only.extend(cpu_args);
-                        cpu_only.push(name.clone().into());
+                        cpu_only.push(name.into());
                         let retry = self
                             .sandbox
                             .docker(cpu_only, QUICK)
@@ -1452,7 +1483,6 @@ impl WebApps {
                     return Err(failed(stderr_summary(&output)));
                 }
             }
-            tracing::info!(%app, release, limits = %limits.describe(), memory_mode, "changed a web app's limits");
         }
         Ok(json!({
             "running": true,
@@ -1460,20 +1490,30 @@ impl WebApps {
         }))
     }
 
-    /// Docker stops all of them at the same time.
+    /// Docker stops all of them at the same time, and a background program
+    /// gets longer than a server.
     async fn end(&self, names: &[String]) {
         if names.is_empty() {
             return;
         }
-        let grace = STOP_GRACE.to_string();
-        let words = |first: &[&str]| {
+        let words = |first: &[&str], names: &[String]| {
             let mut words = args(first);
             words.extend(names.iter().map(OsString::from));
             words
         };
-        let stop = words(&["stop", "-t", &grace]);
-        let _ = self.sandbox.docker(stop, QUICK).await;
-        let _ = self.sandbox.docker(words(&["rm", "-f"]), QUICK).await;
+        let stop = async |names: Vec<String>, grace: u32| {
+            if !names.is_empty() {
+                let words = words(&["stop", "-t", &grace.to_string()], &names);
+                let wait = QUICK + Duration::from_secs(grace.into());
+                let _ = self.sandbox.docker(words, wait).await;
+            }
+        };
+        let (programs, servers) = names.iter().cloned().partition(|name| is_program(name));
+        tokio::join!(stop(servers, STOP_GRACE), stop(programs, PROGRAM_GRACE));
+        let _ = self
+            .sandbox
+            .docker(words(&["rm", "-f"], names), QUICK)
+            .await;
     }
 
     /// The background programs of a release, and how they do.
@@ -2265,7 +2305,9 @@ mod tests {
 
         for name in ["queue", "mail-2", "a"] {
             assert!(valid_part(name), "{name}");
+            assert!(is_program(&container_of(APP, 2, name)), "{name}");
         }
+        assert!(!is_program(&container(APP, 2)));
         for name in ["", "-a", "a b", "Queue", "../x", "a_b", &"a".repeat(25)] {
             assert!(!valid_part(name), "{name}");
         }
