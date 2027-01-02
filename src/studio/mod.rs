@@ -20,6 +20,7 @@ pub mod dotenv;
 pub mod fingerprint;
 pub mod found;
 pub mod git;
+pub mod images;
 pub mod mysql;
 pub mod package;
 pub mod plan;

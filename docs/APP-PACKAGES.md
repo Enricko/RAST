@@ -955,7 +955,7 @@ RAST serves itself), and goes live:
 | `POST /v1/engine/apps/{id}/live` | `{release, others?}` → `{app}`: people get this release from now on. `others: "keep"` leaves the other releases running, for going back quickly: send it again without `others` once this one proved itself. The others then stop, except a staged one, and this one also starts again with the server. 409 `not_ready` before it ran or its pages were found, `not_running`, `failed`, `no_files` |
 | `GET /v1/engine/apps/{id}/folder` | `{fingerprint}`, as from `/v1/webapps/{id}/folder` |
 | `GET /v1/engine/apps/{id}/env` | (`hostApi` 17) `{given, files}`: the variables RAST adds for the live release's database, and the project's `.env` files, as Web Apps shows them |
-| `GET /v1/engine/apps/{id}/disk` | (`hostApi` 17) `{bytes}`: what its releases and its data use |
+| `GET /v1/engine/apps/{id}/disk` | (`hostApi` 17) `{bytes}`: what its releases and its data use; (`hostApi` 24) `images`: what the images made for it take, each layer once, or `null` while RAST cannot tell |
 | `GET /v1/engine/mysql?ownerId=` | the MySQL servers an app of this administrator may use, with their databases |
 | `POST /v1/engine/apps/{id}/domains` | `{domain, record?}` → `{app, domains}`: adds a domain and checks it; `record: true` makes its DNS record too when RAST has a Cloudflare token (`recordMade`, or `recordError`) |
 | `POST /v1/engine/apps/{id}/domains/{domain}/check` | `{app, domains}` after a new check |
@@ -1072,6 +1072,29 @@ their password (docs/API.md, *Visits*).
 `hostApi` 23 lets it ask for a visit with the same access as the account
 (`same: true`), for accounts that allowed that too; `GET /v1/users/{id}/visits`
 says so in `same`.
+
+`hostApi` 24 lets the app engine build a project in any language: RAST looks at
+it with [Railpack](https://railpack.com) and builds images with a BuildKit of
+its own, so nothing has to be installed for a language, and Docker needs no
+`buildx`.
+
+| Route | Does |
+| --- | --- |
+| `POST /v1/engine/apps/{id}/releases/{n}/plan` | `{root?, config?, versions?}` → `{ok, release, plan, info, said, error?}`: what the release's files are and how they are built and started. `root` is a folder of the project; `config` is Railpack's configuration, as an object, instead of the project's own `railpack.json`, which is read while nothing is sent; `versions` are the versions the app was built with before (`node@26`), which stay where the project asks for none. `plan` and `info` are what `railpack prepare` writes, `said` is what it prints. The look runs apart: as nobody, without rights, with the project read-only |
+| `POST /v1/engine/apps/{id}/releases/{n}/image` | with `{dockerfile, ignore?, root?, target?, env?, database?, output?}` → `{ok, release, error?, publicDir?}`: builds from that text instead of the `Dockerfile` in the files, with `root` as its context and the paths in `ignore` left out. `output`: `image` (the default) for `run` with `image: "dockerfile"`, `files` when the last stage is files to serve (`pages` takes the answer's `publicDir`), `nothing` for a stage that only has to work, such as the tests in `target` |
+| `GET /v1/engine/runtimes` | `{items: [{id, version}]}`: App Center's runtimes (`nodejs`, `php`, …), which build and run an app without an image of its own: a package that moves such an app to an image sends their versions with the first `plan` |
+| `POST /v1/engine/apps/{id}/releases/{n}/cancel` | `{stopping}`: stops the build, and the request that waits for it answers `ok: false`; `false` when none runs |
+
+The variables of a build are in one secret file, `/run/secrets/variables`, of
+lines `export NAME='value'`, for the steps that ask for it with
+`RUN --mount=type=secret,id=variables`: they are in no layer, no history and no
+log. Cache mounts are kept apart for each app. A build may take 30 minutes and
+waits as long for its turn; one that nobody waits for anymore stops.
+
+`run` finds an app that listens on another port than `$PORT`: RAST sees in its
+container where it listens, asks it there and names that `port` in the answer.
+An app that listens on 127.0.0.1 alone is told so in `error`. From then on the
+package sends `port` with each `run` of that release.
 
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").

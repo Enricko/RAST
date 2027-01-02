@@ -10558,7 +10558,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 23);
+    assert_eq!(info["hostApi"], 24);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -12467,7 +12467,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 23);
+    assert_eq!(info["hostApi"], 24);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13827,7 +13827,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 23);
+    assert_eq!(info["hostApi"], 24);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -14334,6 +14334,20 @@ async fn host_api_16_makes_apps_of_its_own_and_passes_them_on() {
     assert_eq!(body["error"]["code"], "no_repository");
     let (status, body) = host_call(&server, &pro, "GET", &format!("{app}/folder"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // One that is gone since then is named: its owner moved it, maybe.
+    std::fs::create_dir(home.join("shop")).unwrap();
+    let folder = Some(json!({"folder": "/shop"}));
+    let (status, body) = host_call(&server, &pro, "PATCH", &app, folder).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::remove_dir(home.join("shop")).unwrap();
+    let from = Some(json!({"from": "folder"}));
+    let (_, body) = host_call(&server, &pro, "POST", &files, from).await;
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(
+        body["error"],
+        "the project's folder /shop is not in File Station"
+    );
     let (status, page) = admin_call(
         &server,
         &admin,
@@ -14444,9 +14458,10 @@ type Running = std::collections::BTreeMap<(String, u32), (u16, tokio::task::Abor
 
 /// RAST's Docker worker as far as web apps go, without Docker: it notes what
 /// it is asked, and a release that runs is a small web server in this
-/// process. `serve TEXT` answers every path with TEXT, `exit` ends at once,
-/// `sleep MS` takes that long, and any other command works when it is a
-/// build or runs in a release, except `false`.
+/// process. `serve TEXT` answers every path with TEXT, `own PORT TEXT` does so
+/// once it is reached on that port, `exit` ends at once, `sleep MS` takes that
+/// long, and any other command works when it is a build or runs in a release,
+/// except `false`.
 fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let socket = rast::studio::containers::control_socket(&server.state.config.worker_socket);
@@ -14460,10 +14475,8 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
-                tokio::io::BufReader::new(read)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap();
+                let mut rest = tokio::io::BufReader::new(read);
+                rest.read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let app = request["app"].as_str().unwrap_or_default().to_string();
                 let release = request["release"].as_u64().map(|n| n as u32);
@@ -14485,7 +14498,27 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                     "run" => {
                         let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         let port = web.local_addr().unwrap().port();
-                        if let Some(text) = command.strip_prefix("serve ").map(str::to_string) {
+                        // `own PORT TEXT`: it answers only where it listens.
+                        let (own, command) = match command.strip_prefix("own ") {
+                            Some(rest) => {
+                                let (own, text) = rest.split_once(' ').unwrap();
+                                (own.parse::<u64>().ok(), format!("serve {text}"))
+                            }
+                            None => (None, command),
+                        };
+                        if own.is_some() && request["port"].as_u64() != own {
+                            let task = tokio::spawn(async move {
+                                while let Ok((visitor, _)) = web.accept().await {
+                                    drop(visitor);
+                                }
+                            });
+                            running
+                                .lock()
+                                .unwrap()
+                                .insert((app, release.unwrap()), (port, task.abort_handle()));
+                        } else if let Some(text) =
+                            command.strip_prefix("serve ").map(str::to_string)
+                        {
                             let task = tokio::spawn(async move {
                                 while let Ok((mut visitor, _)) = web.accept().await {
                                     let mut asks = [0u8; 4096];
@@ -14532,12 +14565,57 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                             let said = rast::studio::containers::log_line("#1 FROM scratch\n");
                             let _ = write.write_all(said.as_bytes()).await;
                         }
-                        json!({"success": command != "false", "error": "it ended with 1"})
+                        let text = request["from"]["dockerfile"].as_str().unwrap_or_default();
+                        if text.contains("RUN slowly") {
+                            // Until RAST stops waiting for it.
+                            let gone = rest.read(&mut [0u8; 1]).await;
+                            asked
+                                .lock()
+                                .unwrap()
+                                .push(json!({"do": "stopped", "end": gone.ok()}));
+                            return;
+                        }
+                        if request["from"]["output"] == "files" {
+                            let pages = site_archive(&[("index.html", "built pages")], false);
+                            for part in pages.chunks(1000) {
+                                let line = rast::studio::containers::data_line(part);
+                                let _ = write.write_all(line.as_bytes()).await;
+                            }
+                        }
+                        let works = command != "false" && !text.contains("RUN false");
+                        json!({"success": works, "error": "it ended with 1"})
+                    }
+                    "plan" => match request["root"].as_str() {
+                        Some("empty") => {
+                            json!({"success": false, "error": "no provider fits", "plan": null, "info": null, "said": "looked"})
+                        }
+                        _ => json!({
+                            "success": true, "error": "", "said": "Detected Node",
+                            "plan": {"steps": [], "deploy": {"startCommand": "node server.js"}},
+                            "info": {"detectedProviders": ["node"]},
+                        }),
+                    },
+                    "ports" => {
+                        let own = asked.lock().unwrap().iter().rev().find_map(|one: &Value| {
+                            (one["do"] == "run" && one["app"] == request["app"]).then(|| {
+                                one["command"]
+                                    .as_str()?
+                                    .strip_prefix("own ")
+                                    .map(str::to_string)
+                            })?
+                        });
+                        let heard: Vec<Value> = own
+                            .and_then(|rest| rest.split(' ').next()?.parse::<u64>().ok())
+                            .map(|port| json!({"port": port, "everywhere": port != 3000}))
+                            .into_iter()
+                            .collect();
+                        json!({"published": 8080, "ports": heard})
                     }
                     "exec" => {
                         json!({"success": command != "false", "output": format!("ran {command}\n")})
                     }
                     "logs" => json!({"lines": ["its last line"]}),
+                    "image-sizes" => json!({"bytes": 700}),
                     _ => json!({}),
                 };
                 answer["ok"] = json!(true);
@@ -14618,6 +14696,8 @@ async fn host_api_17_says_what_rast_knows_of_an_app_as_it_runs() {
     assert_eq!(body["now"]["running"], true, "{body}");
     let (_, body) = get(format!("{app}/disk")).await;
     assert!(body["bytes"].as_u64().unwrap() > 5000, "{body}");
+    // Nobody can tell RAST about its images here.
+    assert_eq!(body["images"], Value::Null, "{body}");
     host_call(&server, &pro, "POST", &format!("{app}/stop"), None).await;
     let (_, body) = get(app.clone()).await;
     assert_eq!(body["now"]["running"], Value::Null, "{body}");
@@ -14647,6 +14727,292 @@ async fn host_api_17_says_what_rast_knows_of_an_app_as_it_runs() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
         assert_eq!(body["error"]["code"], "not_yours", "{path}");
     }
+}
+
+/// A release of a new engine app with `files`, and the app's path.
+async fn planned_app(server: &TestServer, pro: &HostApp, files: &[(&str, &str)]) -> (String, u64) {
+    let owner = server.user_id("admin").await;
+    let (status, body) = host_call(
+        server,
+        pro,
+        "POST",
+        "/v1/engine/apps",
+        Some(json!({"name": "Shop", "ownerId": owner, "visibility": "public"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["app"]["id"].as_str().unwrap().to_string();
+    let number = engine_release(server, pro, &id, files).await;
+    (id, number)
+}
+
+#[tokio::test]
+async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
+    let server = TestServer::start().await;
+    let asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let (_, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
+    assert_eq!(info["hostApi"], 24);
+
+    // What App Center brings to apps without an image of their own.
+    for (id, kind, version) in [
+        ("nodejs", "runtime", Some("22.24.0")),
+        ("php", "runtime", None),
+        ("notes", "app", Some("1.0.0")),
+    ] {
+        sqlx::query(
+            "INSERT INTO packages (id, type, name, source, publisher_id, publisher_name,
+                                   default_version, created_at, updated_at)
+             VALUES (?, ?, ?, 'official', 'rast', 'RAST', ?, 1, 1)",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(id)
+        .bind(version)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    }
+    let (status, body) = host_call(&server, &pro, "GET", "/v1/engine/runtimes", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"items": [{"id": "nodejs", "version": "22.24.0"}]})
+    );
+
+    let files: &[(&str, &str)] = &[("package.json", "{}"), ("web/package.json", "{}")];
+    let (id, number) = planned_app(&server, &pro, files).await;
+    let base = format!("/v1/engine/apps/{id}/releases/{number}");
+    let ask = async |step: &str, input: Value| -> (StatusCode, Value) {
+        host_call(
+            &server,
+            &pro,
+            "POST",
+            &format!("{base}/{step}"),
+            Some(input),
+        )
+        .await
+    };
+
+    // What it is, and how it is built and started.
+    let config = json!({"packages": {"node": "22"}});
+    let looked = json!({"root": "web", "config": config, "versions": ["node@22.11.0"]});
+    let (status, body) = ask("plan", looked).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["plan"]["deploy"]["startCommand"], "node server.js");
+    assert_eq!(body["info"]["detectedProviders"][0], "node");
+    assert_eq!(body["release"]["number"], number);
+    let seen = asked.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        (&seen["do"], &seen["root"]),
+        (&json!("plan"), &json!("web"))
+    );
+    let told: Value = serde_json::from_str(seen["config"].as_str().unwrap()).unwrap();
+    assert_eq!(told, config);
+    assert_eq!(seen["versions"], json!(["node@22.11.0"]));
+    let (status, body) = ask("plan", json!({"root": "empty"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["ok"], &body["error"]),
+        (&json!(false), &json!("no provider fits"))
+    );
+    assert_eq!(body["said"], "looked");
+
+    // An image from a text, with its variables beside it.
+    let text = "FROM node:22\nCOPY . /app\n";
+    let (status, body) = ask(
+        "image",
+        json!({
+            "dockerfile": text, "root": "web", "ignore": ["node_modules"],
+            "env": {"API_KEY": "hunter2"},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["release"]["image"], "dockerfile", "{body}");
+    let seen = asked.lock().unwrap().last().cloned().unwrap();
+    let from = &seen["from"];
+    assert_eq!(
+        (&from["dockerfile"], &from["root"]),
+        (&json!(text), &json!("web"))
+    );
+    assert_eq!(from["ignore"], "node_modules\n");
+    assert_eq!(from["variables"], json!({"API_KEY": "hunter2"}));
+    let (_, log) = host_text(&server, &pro, &format!("{base}/log")).await;
+    assert!(
+        log.contains("#1 FROM scratch") && !log.contains("hunter2"),
+        "{log}"
+    );
+    // Its tests, as a stage of the same text: the image stays as it was.
+    let (_, body) = ask(
+        "image",
+        json!({"dockerfile": "FROM a\nRUN false\n", "target": "tests", "output": "nothing"}),
+    )
+    .await;
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("tests"), "{body}");
+    let (_, body) = ask("image", json!({"dockerfile": "FROM a\nRUN false\n"})).await;
+    assert_eq!(body["ok"], false, "{body}");
+
+    // Pages come back as files, and RAST serves them.
+    let (status, body) = ask("image", json!({"dockerfile": text, "output": "files"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["publicDir"], ".rast-pages", "{body}");
+    let (_, body) = ask("pages", json!({"publicDir": ".rast-pages"})).await;
+    assert_eq!(body["ok"], true, "{body}");
+    let live = format!("/v1/engine/apps/{id}/live");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &live,
+        Some(json!({"release": number})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page = visit(&server, "/app/shop/").await.1;
+    assert!(page.contains("built pages"), "{page}");
+    // Built again, they are new ones.
+    let (_, body) = ask("image", json!({"dockerfile": text, "output": "files"})).await;
+    assert_eq!(body["ok"], true, "{body}");
+
+    for (step, input, code) in [
+        ("image", json!({"dockerfile": "RUN x"}), "bad_dockerfile"),
+        (
+            "image",
+            json!({"dockerfile": text, "target": "--x"}),
+            "bad_target",
+        ),
+        (
+            "image",
+            json!({"dockerfile": text, "root": "../x"}),
+            "bad_root",
+        ),
+        (
+            "image",
+            json!({"dockerfile": text, "ignore": ["a\nb"]}),
+            "bad_ignore",
+        ),
+        (
+            "image",
+            json!({"dockerfile": text, "env": {"PORT": "1"}}),
+            "bad_env",
+        ),
+        ("plan", json!({"root": "a/../../x"}), "bad_root"),
+        ("plan", json!({"config": "text"}), "bad_config"),
+        ("plan", json!({"versions": ["--env@x"]}), "bad_versions"),
+    ] {
+        let (status, body) = ask(step, input.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{step} {input}: {body}");
+        assert_eq!(body["error"]["code"], code, "{step} {input}");
+    }
+    // As before, without a text: the one in its files.
+    for before in [None, Some(json!({}))] {
+        let uri = format!("{base}/image");
+        let (status, body) = host_call(&server, &pro, "POST", &uri, before).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "no_dockerfile");
+    }
+    // What was built counts on the disk.
+    let disk = format!("/v1/engine/apps/{id}/disk");
+    let (_, body) = host_call(&server, &pro, "GET", &disk, None).await;
+    assert_eq!(body["images"], 700, "{body}");
+}
+
+#[tokio::test]
+async fn host_api_24_stops_a_build() {
+    let server = std::sync::Arc::new(TestServer::start().await);
+    let asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = std::sync::Arc::new(engine_provider(&server, &admin).await);
+    let (id, number) = planned_app(&server, &pro, &[("a.txt", "1")]).await;
+    let base = format!("/v1/engine/apps/{id}/releases/{number}");
+    let stop = async || {
+        let uri = format!("{base}/cancel");
+        host_call(&server, &pro, "POST", &uri, None).await
+    };
+    let (status, body) = stop().await;
+    assert_eq!((status, &body["stopping"]), (StatusCode::OK, &json!(false)));
+    let build = {
+        let (server, pro, uri) = (server.clone(), pro.clone(), format!("{base}/image"));
+        tokio::spawn(async move {
+            let text = json!({"dockerfile": "FROM a\nRUN slowly\n"});
+            host_call(&server, &pro, "POST", &uri, Some(text)).await
+        })
+    };
+    let mut stopping = json!(false);
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stopping = stop().await.1["stopping"].clone();
+        if stopping == true {
+            break;
+        }
+    }
+    assert_eq!(stopping, true);
+    let (status, body) = build.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["error"], "the build was stopped");
+    // The worker hears it too, and stops the build itself.
+    for _ in 0..100 {
+        if asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|one| one["do"] == "stopped")
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the worker still builds");
+}
+
+#[tokio::test]
+async fn host_api_24_finds_the_port_an_app_listens_on() {
+    let server = TestServer::start().await;
+    let asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let (id, number) = planned_app(&server, &pro, &[("main.rs", "1")]).await;
+    let run = format!("/v1/engine/apps/{id}/releases/{number}/run");
+    let input = json!({"command": "own 8000 from its own port"});
+    let (status, body) = host_call(&server, &pro, "POST", &run, Some(input)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["port"], 8000, "{body}");
+    // Told where it listens, it is reached there at once.
+    let before = asked.lock().unwrap().len();
+    let input = json!({"command": "own 8000 from its own port", "port": 8000});
+    let (_, body) = host_call(&server, &pro, "POST", &run, Some(input)).await;
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["port"], 8000, "{body}");
+    let since = asked.lock().unwrap()[before..].to_vec();
+    assert!(since.iter().all(|one| one["do"] != "ports"), "{since:?}");
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/engine/apps/{id}/live"),
+        Some(json!({"release": number})),
+    )
+    .await;
+    assert_eq!(body["app"]["liveRelease"], number, "{body}");
+    let page = visit(&server, "/app/shop/").await.1;
+    assert!(page.contains("from its own port"), "{page}");
 }
 
 #[tokio::test]

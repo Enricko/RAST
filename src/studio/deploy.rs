@@ -17,13 +17,16 @@ use sqlx::{Row, SqlitePool};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::Notify,
     time::Instant,
 };
 
 use super::{
     changed,
     containers::{self, Client, Listed, Request},
-    dotenv, get_project, load_owner,
+    dotenv, get_project,
+    images::{other_port, Listening},
+    load_owner,
     mysql::Database,
     plan, project_file, resolve_project, resolve_project_dir, SandboxProject,
 };
@@ -126,6 +129,8 @@ pub struct StudioManager {
     busy: Mutex<HashSet<String>>,
     /// Releases waiting for an app package's files, by app and number.
     handovers: Mutex<HashMap<(String, u32), Waiting>>,
+    /// The builds that can be stopped, by app and number.
+    stops: Mutex<HashMap<(String, u32), Arc<Notify>>>,
     /// What only this server answers a domain's check with.
     pub probe_answer: String,
     /// Whether the listener for domains runs.
@@ -148,13 +153,55 @@ impl Drop for Busy {
     }
 }
 
+/// A build that can be stopped for as long as this is kept.
+pub(crate) struct Stoppable {
+    manager: Arc<StudioManager>,
+    key: (String, u32),
+    asked: Arc<Notify>,
+}
+
+impl Stoppable {
+    /// Until somebody asks to stop it ([`StudioManager::stop_build`]).
+    pub(crate) async fn asked(&self) {
+        self.asked.notified().await;
+    }
+}
+
+impl Drop for Stoppable {
+    fn drop(&mut self) {
+        let mut stops = self.manager.stops.lock().unwrap_or_else(|e| e.into_inner());
+        stops.remove(&self.key);
+    }
+}
+
 impl StudioManager {
+    /// The build of this release can be stopped from now on.
+    pub(crate) fn stoppable(self: &Arc<Self>, id: &str, number: u32) -> Stoppable {
+        let (key, asked) = ((id.to_string(), number), Arc::new(Notify::new()));
+        let mut stops = self.stops.lock().unwrap_or_else(|e| e.into_inner());
+        stops.insert(key.clone(), asked.clone());
+        drop(stops);
+        Stoppable {
+            manager: self.clone(),
+            key,
+            asked,
+        }
+    }
+
+    /// Stop this release's build; `false` when none runs that can be.
+    pub(crate) fn stop_build(&self, id: &str, number: u32) -> bool {
+        let stops = self.stops.lock().unwrap_or_else(|e| e.into_inner());
+        let build = stops.get(&(id.to_string(), number));
+        build.inspect(|build| build.notify_one()).is_some()
+    }
+
     pub fn new(worker_socket: &Path, probe_answer: String) -> Arc<Self> {
         Arc::new(Self {
             client: Client::new(worker_socket),
             running: Mutex::default(),
             busy: Mutex::default(),
             handovers: Mutex::default(),
+            stops: Mutex::default(),
             probe_answer,
             domains_listen: AtomicBool::new(false),
             tunnel: super::tunnel::Watch::default(),
@@ -936,9 +983,10 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             limits,
             image: plan.image.clone(),
             database: database.as_ref().map(|one| one.place),
+            port: None,
         };
         set_stage(state, &project.id, number, "start").await;
-        start_and_check(state, &project.id, number, &request, &health).await?;
+        let _ = start_and_check(state, &project.id, number, &request, &health).await?;
         if manual {
             return stage(state, project, number).await;
         }
@@ -1045,6 +1093,7 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: staged.image.clone(),
             database: database.as_ref().map(|one| one.place),
+            port: None,
         };
         if let Err(why) = start_and_check(state, &project.id, number, &request, &health).await {
             let request = Request::Stop {
@@ -1352,41 +1401,101 @@ pub(crate) fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
     }
 }
 
+/// When an app that stays silent is first looked at for another port, and how
+/// often after that.
+const LOOK_FIRST: Duration = Duration::from_secs(6);
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// How often the same port is seen before it is taken: an app may open one
+/// for itself (its metrics, its debugger) before the one for its visitors.
+const SEEN_BEFORE_TAKEN: u32 = 3;
+/// How often an app is seen to listen inside its container only before it is
+/// told so.
+const SEEN_INSIDE: u32 = 6;
+
+/// What an app that does not answer listens on, over a few looks.
+#[derive(Default)]
+struct PortSearch {
+    found: Option<u16>,
+    times: u32,
+    /// It listens, but only inside its container.
+    inside: Option<u16>,
+    times_inside: u32,
+}
+
+impl PortSearch {
+    /// The port to use instead of `asked`, once it is sure.
+    fn look(&mut self, heard: &[Listening], asked: u16) -> Option<u16> {
+        let found = other_port(heard, asked);
+        self.times = match found.is_some() && found == self.found {
+            true => self.times + 1,
+            false => 1,
+        };
+        self.found = found;
+        self.inside = match heard {
+            [first, ..] if heard.iter().all(|one| !one.everywhere) => Some(first.port),
+            _ => None,
+        };
+        self.times_inside = match self.inside {
+            Some(_) => self.times_inside + 1,
+            None => 0,
+        };
+        found.filter(|_| self.times >= SEEN_BEFORE_TAKEN)
+    }
+
+    /// The port of an app that nobody outside its container will reach.
+    fn stays_inside(&self) -> Option<u16> {
+        self.inside.filter(|_| self.times_inside >= SEEN_INSIDE)
+    }
+}
+
+/// Start a release's container; the port on this server that reaches it.
+async fn start_container(state: &AppState, request: &Request) -> Result<Option<u16>, String> {
+    let started = state
+        .studio
+        .client
+        .call(request)
+        .await
+        .map_err(|refused| refused.message)?;
+    state.studio.forget();
+    Ok(started["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok()))
+}
+
 /// Start a release's container and wait for its first answer. The live one
-/// goes on meanwhile.
+/// goes on meanwhile. An app that stays silent on the port it was given but
+/// listens on another one is started again and reached there: the answer is
+/// that port, for the next start.
 pub(crate) async fn start_and_check(
     state: &AppState,
     id: &str,
     number: u32,
     request: &Request,
     health_path: &str,
-) -> Result<(), String> {
+) -> Result<Option<u16>, String> {
     let studio = &state.studio;
-    let started = studio
-        .client
-        .call(request)
-        .await
-        .map_err(|refused| refused.message)?;
-    studio.forget();
+    let mut request = request.clone();
+    let mut port = start_container(state, &request).await?;
     set_stage(state, id, number, "check").await;
-    let port = started["port"]
-        .as_u64()
-        .and_then(|port| u16::try_from(port).ok());
-    let since = Instant::now();
     let needed = if health_path.is_empty() {
         1
     } else {
         HEALTHY_IN_A_ROW
     };
+    let mut since = Instant::now();
     let mut in_a_row = 0;
     let mut last_answer = None;
+    let (mut search, mut next_look, mut moved) = (PortSearch::default(), LOOK_FIRST, false);
     let why = loop {
         if let Some(port) = port {
             match healthy(port, health_path).await {
                 Health::Good => {
                     in_a_row += 1;
                     if in_a_row >= needed {
-                        return Ok(());
+                        return Ok(match request {
+                            Request::Run { port, .. } => port,
+                            _ => None,
+                        });
                     }
                 }
                 Health::Bad(status) => {
@@ -1406,13 +1515,39 @@ pub(crate) async fn start_and_check(
         if !runs {
             break "the app stopped right after it started".to_string();
         }
-        if since.elapsed() > ANSWER_WITHIN {
-            break match last_answer {
-                Some(status) => format!(
+        let silent = in_a_row == 0 && last_answer.is_none();
+        if silent && !moved && since.elapsed() >= next_look {
+            next_look = since.elapsed() + LOOK_EVERY;
+            if let Some(own) = listens_on(state, id, number, &mut search).await {
+                note(
+                    &containers::release_dir(&state.config.data_dir, id, number),
+                    &format!("RAST: the app listens on port {own}, so it is reached there"),
+                );
+                let stop = Request::Stop {
+                    app: id.to_string(),
+                    release: Some(number),
+                    except: None,
+                };
+                let _ = studio.client.call(&stop).await;
+                if let Request::Run { port, .. } = &mut request {
+                    *port = Some(own);
+                }
+                port = start_container(state, &request).await?;
+                (since, moved) = (Instant::now(), true);
+                continue;
+            }
+        }
+        let inside = silent && search.stays_inside().is_some();
+        if inside || since.elapsed() > ANSWER_WITHIN {
+            break match (last_answer, search.inside) {
+                (Some(status), _) => format!(
                     "{health_path} answered {status} instead of 2xx or 3xx within {} seconds",
                     ANSWER_WITHIN.as_secs()
                 ),
-                None => format!(
+                (None, Some(own)) => format!(
+                    "the app listens only inside its container (127.0.0.1:{own}); it must listen on 0.0.0.0"
+                ),
+                (None, None) => format!(
                     "the app did not answer within {} seconds; it must listen on 0.0.0.0 and port $PORT ({})",
                     ANSWER_WITHIN.as_secs(),
                     containers::APP_PORT
@@ -1427,6 +1562,23 @@ pub(crate) async fn start_and_check(
     } else {
         format!("{why}. It printed:\n{last}")
     })
+}
+
+/// The port a silent app listens on instead of its own, once it is sure.
+async fn listens_on(
+    state: &AppState,
+    id: &str,
+    number: u32,
+    search: &mut PortSearch,
+) -> Option<u16> {
+    let asked = Request::Ports {
+        app: id.to_string(),
+        release: number,
+    };
+    let answer = state.studio.client.call(&asked).await.ok()?;
+    let heard: Vec<Listening> = serde_json::from_value(answer["ports"].clone()).ok()?;
+    let published = answer["published"].as_u64()?;
+    search.look(&heard, u16::try_from(published).ok()?)
 }
 
 /// How much of a program's output is read for what it said last, and how
@@ -1824,6 +1976,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: release.image.clone(),
             database: database.as_ref().map(|one| one.place),
+            port: None,
         };
         if let Err(why) =
             start_and_check(state, &project.id, number, &request, &project.health_path).await
@@ -2072,7 +2225,7 @@ pub(crate) async fn copy_project(
         // Root's folders: the root helper hands RAST a copy of its own.
         server_folders::copy_for_rast(&owner, &from, to)
             .await
-            .map_err(|e| e.public_message())?;
+            .map_err(|e| no_folder(&e, project))?;
         let to = to.to_path_buf();
         return tokio::task::spawn_blocking(move || drop_rebuilt(&to))
             .await
@@ -2081,12 +2234,24 @@ pub(crate) async fn copy_project(
     }
     let from = resolve_project(state, project)
         .await
-        .map_err(|e| e.public_message())?;
+        .map_err(|e| no_folder(&e, project))?;
     let to = to.to_path_buf();
     tokio::task::spawn_blocking(move || copy_folder(&from.open_folder()?, &to))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot copy the project: {e}"))
+}
+
+/// Why a project's folder cannot be copied. One that is not there is named:
+/// its owner moved it, maybe.
+fn no_folder(error: &AppError, project: &SandboxProject) -> String {
+    match error {
+        AppError::NotFound(_) => format!(
+            "the project's folder {} is not in File Station",
+            project.folder
+        ),
+        error => error.public_message(),
+    }
 }
 
 fn git_error(answer: &Value, branch: &str) -> String {
@@ -2765,6 +2930,31 @@ mod tests {
         // The app makes its own file; an empty one could be taken for data.
         assert!(!data.join("app.db").exists());
         assert!(std::fs::read_link(app.join("app.db")).is_ok());
+    }
+
+    #[test]
+    fn a_port_is_taken_once_it_was_seen_a_few_times() {
+        let at = |port, everywhere| Listening { port, everywhere };
+        let mut search = PortSearch::default();
+        // Its metrics come first, its pages later: both open, none is taken.
+        assert_eq!(search.look(&[at(9090, true)], 8080), None);
+        assert_eq!(search.look(&[at(9090, true)], 8080), None);
+        let both = [at(3000, true), at(9090, true)];
+        assert_eq!(search.look(&both, 8080), None);
+        for _ in 1..SEEN_BEFORE_TAKEN {
+            assert_eq!(search.look(&[at(3000, true)], 8080), None);
+        }
+        assert_eq!(search.look(&[at(3000, true)], 8080), Some(3000));
+        // Inside only: nothing to take, something to say.
+        for _ in 1..SEEN_INSIDE {
+            assert_eq!(search.look(&[at(3000, false)], 8080), None);
+            assert_eq!((search.inside, search.stays_inside()), (Some(3000), None));
+        }
+        // It may open its real one a moment later; half a minute is enough.
+        assert_eq!(search.look(&[at(3000, false)], 8080), None);
+        assert_eq!(search.stays_inside(), Some(3000));
+        assert_eq!(search.look(&[], 8080), None);
+        assert_eq!((search.inside, search.stays_inside()), (None, None));
     }
 
     #[test]

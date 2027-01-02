@@ -89,6 +89,14 @@ untrusted network ──TLS proxy──▶ rast.service (unprivileged)
    root-equivalent by design.** A compromise of the worker (or of an app
    definition it deploys) can compromise the host; only administrators can
    manage applications, and compose validation restricts what may be deployed.
+   Web apps that an app package builds from a text (host API 24) are built by a
+   BuildKit in a container of its own (`rast-builder`). That container is
+   privileged, as BuildKit needs it to isolate the steps of a build: the steps
+   themselves run in containers of BuildKit's with no such rights, and the
+   builder sees the releases' folder read-only and nothing else of the server.
+   The package cannot ask for a build with more rights (`--security=insecure`
+   and the host's network are not allowed there). An app's variables reach a
+   build as a secret file, and are in no layer, history or log.
 
 ### Out of scope / limitations
 

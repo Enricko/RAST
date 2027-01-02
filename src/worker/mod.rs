@@ -46,6 +46,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod builder;
 mod circuit;
 mod code;
 mod events;
