@@ -230,6 +230,7 @@ fn container_args(
     let mut words = args(&[
         "--label",
         &format!("{LABEL_DATA}={}", data_dir.display()),
+        "--init",
         "--privileged",
         "--userns",
         "host",
@@ -963,6 +964,8 @@ mod tests {
         let args = words(&container_args(&name_of(data), data, share, &[]));
         for part in [
             "--name rast-builder ",
+            // What a build's commands leave behind ends with them.
+            " --init ",
             "--privileged",
             "--restart no",
             "--cpus 3",
