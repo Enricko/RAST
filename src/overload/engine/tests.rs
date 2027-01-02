@@ -10,9 +10,21 @@ use super::{
 
 const GIB: u64 = 1024 * MIB;
 const DISK: Device = (259, 0);
+/// A volume on that disk, as LVM makes it.
+const VOLUME: Device = (252, 0);
 const TERMINAL: &str = "system.slice/terminal.service";
 const SHOP: &str = "system.slice/shop.service";
 const DATABASE: &str = "system.slice/database.service";
+
+/// What a program does with a disk.
+#[derive(Clone, Copy, PartialEq)]
+enum Copies {
+    Reads,
+    /// Into the memory: the disk has it later.
+    Writes,
+    /// Past the memory, as some backups do.
+    WritesAtOnce,
+}
 
 struct Program1 {
     process: Process,
@@ -21,6 +33,11 @@ struct Program1 {
     most: u64,
     /// Bytes it reads and writes in a second.
     copies: u64,
+    how: Copies,
+    /// Seconds of the processor that it takes for a gigabyte.
+    cost: f64,
+    /// The part of a tick it worked and the kernel did not count yet.
+    worked: f64,
     /// Cores it keeps busy.
     busy: f64,
     stopped: bool,
@@ -41,6 +58,8 @@ struct Unit {
     counted: AtLimit,
     waits: f64,
     disk: Traffic,
+    /// What it wrote and no disk has yet.
+    unwritten: u64,
     disk_waits: f64,
     disk_waited: u64,
     busy_us: u64,
@@ -63,6 +82,8 @@ struct Server {
     disk: u64,
     /// The milliseconds it had something to do.
     disk_worked: f64,
+    /// Its files are on a volume: the kernel counts all they do twice.
+    volume: bool,
     /// This one waits for the disk to say how warm it is.
     asks_the_sensor: Option<&'static str>,
     busy_us: u64,
@@ -77,6 +98,7 @@ fn limits() -> BTreeMap<String, String> {
         ("memory.max", "max"),
         ("memory.swap.max", "max"),
         ("pids.max", "4600"),
+        ("cpu.max", "max 100000"),
     ]
     .map(|(file, value)| (file.to_string(), value.to_string()))
     .into()
@@ -98,6 +120,7 @@ impl Server {
             waited_disk: 0,
             disk: 100 * MIB,
             disk_worked: 0.0,
+            volume: false,
             asks_the_sensor: None,
             busy_us: 0,
             next: 100,
@@ -125,6 +148,7 @@ impl Server {
                 counted: AtLimit::default(),
                 waits: 0.0,
                 disk: Traffic::default(),
+                unwritten: 0,
                 disk_waits: 0.0,
                 disk_waited: 0,
                 busy_us: 0,
@@ -152,6 +176,9 @@ impl Server {
             grows: 0,
             most: u64::MAX,
             copies: 0,
+            how: Copies::Reads,
+            worked: 0.0,
+            cost: 1.0,
             busy: 0.0,
             stopped: false,
             asked: false,
@@ -202,6 +229,7 @@ impl Server {
         let mapped = self.mapped;
         let mut all_busy = 0.0;
         for unit in &mut self.units {
+            let allowed = unit.allowed();
             let high = number(&unit.limits["memory.high"]).unwrap_or(u64::MAX);
             let max = number(&unit.limits["memory.max"]).unwrap_or(u64::MAX);
             let mut pushes = false;
@@ -239,9 +267,10 @@ impl Server {
                 p.process.memory += takes;
                 has += takes;
                 available -= takes;
-                p.process.ticks += (p.busy * step * 100.0) as u64;
-                unit.busy_us += (p.busy * step * 1e6) as u64;
-                all_busy += p.busy;
+                let busy = p.busy * allowed;
+                p.process.ticks += (busy * step * 100.0) as u64;
+                unit.busy_us += (busy * step * 1e6) as u64;
+                all_busy += busy;
             }
             if pushes {
                 unit.counted.pushed += 1;
@@ -259,30 +288,58 @@ impl Server {
 
         // Everybody gets what the disk has left; who asks for little waits
         // behind who asks for much.
-        let copies = |u: &Unit| -> u64 {
-            let most = u
-                .limits
-                .get("io.max")
-                .and_then(|line| line.split("rbps=").nth(1)?.split(' ').next()?.parse().ok())
-                .unwrap_or(u64::MAX);
-            u.programs
-                .iter()
-                .filter(|p| !p.stopped)
-                .map(|p| p.copies)
-                .sum::<u64>()
-                .min(most)
+        let limit = |u: &Unit, word: &str| -> u64 {
+            let line = u.limits.get("io.max");
+            line.and_then(|line| line.split(word).nth(1)?.split(' ').next()?.parse().ok())
+                .unwrap_or(u64::MAX)
         };
-        let all: u64 = self.units.iter().map(copies).sum();
-        let full = all as f64 / self.disk as f64;
-        self.disk_worked += full.min(1.0) * step * 1000.0;
-        let mut waits = if full >= 0.9 { 60.0 } else { 0.0 };
+        let wants = |u: &Unit, how: Copies| -> f64 {
+            let programs = u.programs.iter().filter(|p| !p.stopped && p.how == how);
+            let all: u64 = programs.map(|p| p.copies).sum();
+            all as f64 * u.allowed()
+        };
+        // A disk takes what is written as fast as it can, or as the writer
+        // may; a gigabyte of it waits in the memory at most.
+        let reads = |u: &Unit| wants(u, Copies::Reads).min(limit(u, "rbps=") as f64);
+        let writes = |u: &Unit| (limit(u, "wbps=") as f64).min(u.unwritten as f64 / step);
+        let at_once = |u: &Unit| wants(u, Copies::WritesAtOnce).min(limit(u, "wbps=") as f64);
+        let mut all = 0.0;
         for unit in &mut self.units {
-            let did = copies(unit) as f64 * step;
-            unit.disk.read += did as u64;
+            let adds = (wants(unit, Copies::Writes) * step) as u64;
+            let adds = adds.min(GIB.saturating_sub(unit.unwritten));
+            unit.unwritten += adds;
+            all += reads(unit) + writes(unit) + at_once(unit);
+            let did = (reads(unit) + at_once(unit)) * step + adds as f64;
+            let asked: u64 = unit.programs.iter().map(|p| p.copies).sum();
+            for p in unit.programs.iter_mut().filter(|p| p.copies > 0) {
+                let part = did * p.copies as f64 / asked as f64;
+                let took = part / GIB as f64 * p.cost;
+                unit.busy_us += (took * 1e6) as u64;
+                p.worked += took * 100.0;
+                p.process.ticks += p.worked as u64;
+                p.worked -= p.worked.floor();
+            }
+        }
+        let full = all / self.disk as f64;
+        self.disk_worked += full.min(1.0) * step * 1000.0;
+        // Who needs a disk in order, as Docker does for each container, waits
+        // until it has everything that anybody wrote.
+        let behind = self.units.iter().any(|u| {
+            let speed = (limit(u, "wbps=") as f64).min(self.disk as f64);
+            u.unwritten as f64 / speed > 2.0
+        });
+        let mut waits = if full >= 0.9 || behind { 60.0 } else { 0.0 };
+        for unit in &mut self.units {
+            let (read, written) = (reads(unit) * step, writes(unit) * step / full.max(1.0));
+            unit.unwritten -= written as u64;
+            let written = written + at_once(unit) * step;
+            unit.disk.read += read as u64;
             unit.disk.reads = unit.disk.read / 65536;
+            unit.disk.written += written as u64;
+            unit.disk.writes = unit.disk.written / 65536;
             let asks = self.asks_the_sensor == Some(unit.path.as_str());
             let waits = if asks { 100.0 } else { waits };
-            if did > 0.0 || asks {
+            if read + written > 0.0 || asks {
                 unit.disk_waits += (waits - unit.disk_waits) * (step / 10.0).min(1.0);
                 unit.disk_waited += (waits / 100.0 * step * 1e6) as u64;
             }
@@ -299,6 +356,23 @@ impl Unit {
     fn memory(&self) -> u64 {
         let programs: u64 = self.programs.iter().map(|p| p.process.memory).sum();
         programs + self.files
+    }
+
+    /// The processors it may use.
+    fn processors(&self) -> f64 {
+        let (most, period) = self.limits["cpu.max"].split_once(' ').unwrap();
+        number(most).map_or(f64::MAX, |most| {
+            most as f64 / period.parse::<f64>().unwrap()
+        })
+    }
+
+    /// The share that its programs get of what they need of the processor.
+    fn allowed(&self) -> f64 {
+        let programs = self.programs.iter().filter(|p| !p.stopped);
+        let needs: f64 = programs
+            .map(|p| p.busy + p.copies as f64 / GIB as f64 * p.cost)
+            .sum();
+        (self.processors() / needs.max(1e-9)).min(1.0)
     }
 }
 
@@ -380,11 +454,20 @@ impl World for Server {
 
     fn traffic(&mut self, path: &str) -> Option<BTreeMap<Device, Traffic>> {
         let traffic = self.unit(path).disk;
-        Some([(DISK, traffic)].into())
+        let mut disks = BTreeMap::from([(DISK, traffic)]);
+        if self.volume {
+            disks.insert(VOLUME, traffic);
+        }
+        Some(disks)
+    }
+
+    fn unwritten(&mut self, path: &str) -> Option<u64> {
+        Some(self.unit(path).unwritten)
     }
 
     fn busy_disks(&mut self) -> BTreeMap<Device, u64> {
-        [(DISK, self.disk_worked as u64)].into()
+        let worked = self.disk_worked as u64;
+        [(DISK, worked), (VOLUME, worked)].into()
     }
 
     fn tasks(&mut self, path: &str) -> Option<u64> {
@@ -467,12 +550,15 @@ struct Play {
     server: Server,
     engine: Engine,
     next: f64,
+    /// The guard itself has to wait this long each time.
+    late: f64,
 }
 
 impl Play {
     fn new(server: Server) -> Self {
         let mut play = Self {
             next: server.now,
+            late: 0.0,
             server,
             engine: Engine::new(Orders::default(), 0),
         };
@@ -488,7 +574,7 @@ impl Play {
             let wall = (self.server.now * 1000.0) as i64;
             let wait = self.engine.tick(&mut self.server, self.next, wall);
             assert!((0.05..=5.0).contains(&wait), "{wait}");
-            self.next += wait;
+            self.next += wait + self.late;
         }
         let left = end - self.server.now;
         self.server.pass(left);
@@ -862,6 +948,287 @@ fn a_copy_that_others_wait_for_is_slowed_until_it_is_done() {
     assert_eq!(play.whats(), [What::Began, What::Eased]);
     let line = play.server.limit_of(TERMINAL, "io.max");
     assert_eq!(line, "259:0 rbps=max wbps=max riops=max wiops=max");
+}
+
+/// An install in the terminal that writes 400 MB a second, while the database
+/// works too.
+fn install() -> Play {
+    let mut play = Play::new(Server::new());
+    play.server.program(DATABASE, "database").copies = MIB;
+    play.server.start(TERMINAL, 2, "npm", 4 * MIB);
+    let npm = play.server.program(TERMINAL, "npm");
+    (npm.copies, npm.how) = (400 * MIB, Copies::Writes);
+    play
+}
+
+#[test]
+fn a_program_that_writes_is_slowed_where_it_writes() {
+    let mut play = install();
+    play.run(60.0);
+    let shown = play.engine.shown();
+    assert_eq!((shown.len(), shown[0].way), (1, Way::Slowed));
+    assert_eq!(shown[0].culprit.as_ref().unwrap().name, "npm");
+    assert!(shown[0].limit < 100 * MIB, "{}", shown[0].limit);
+    // What it wrote is on the disk, and nobody waits for it.
+    let waited = play.server.unit(DATABASE).disk_waited;
+    play.run(10.0);
+    assert_eq!(play.server.unit(DATABASE).disk_waited, waited);
+    // The disk takes all of it as fast as it can.
+    for line in &play.server.log {
+        assert!(
+            !line.contains("wbps=") || line.contains("wbps=max"),
+            "{line}"
+        );
+    }
+    assert!(play.server.limit_of(TERMINAL, "cpu.max") != "max 100000");
+    // It is done, and has the processor again.
+    play.server.program(TERMINAL, "npm").copies = 0;
+    play.run(60.0);
+    assert_eq!(play.whats(), [What::Began, What::Eased]);
+    assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+}
+
+#[test]
+fn a_reader_that_begins_to_write_is_slowed_where_it_writes() {
+    let mut play = Play::new(Server::new());
+    play.server.program(DATABASE, "database").copies = MIB;
+    play.server.start(TERMINAL, 2, "backup", 4 * MIB);
+    play.server.program(TERMINAL, "backup").copies = 400 * MIB;
+    play.server.program(TERMINAL, "backup").process.waiting = true;
+    play.run(40.0);
+    assert!(!play
+        .server
+        .limit_of(TERMINAL, "io.max")
+        .contains("rbps=max"));
+    assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+    play.server.program(TERMINAL, "backup").how = Copies::Writes;
+    play.run(60.0);
+    assert_ne!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+    let line = play.server.limit_of(TERMINAL, "io.max");
+    assert_eq!(line, "259:0 rbps=max wbps=max riops=max wiops=max");
+    play.engine.release(&mut play.server);
+    assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+}
+
+#[test]
+fn a_program_that_writes_past_the_memory_gets_less_of_the_disk() {
+    let mut play = install();
+    play.server.program(TERMINAL, "npm").how = Copies::WritesAtOnce;
+    play.server.program(TERMINAL, "npm").process.waiting = true;
+    play.run(60.0);
+    assert_eq!(play.engine.shown().len(), 1);
+    assert!(!play
+        .server
+        .limit_of(TERMINAL, "io.max")
+        .contains("wbps=max"));
+    assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+}
+
+#[test]
+fn what_a_copy_left_to_write_holds_nobody() {
+    for volume in [false, true] {
+        // `cp` is done, and its shell would have to wait for the disk with it.
+        let mut play = Play::new(Server::new());
+        play.server.volume = volume;
+        play.server.program(DATABASE, "database").copies = MIB;
+        play.server.unit(TERMINAL).unwritten = GIB;
+        // Somebody works in there, on something else.
+        play.server.program(TERMINAL, "bash").busy = 0.5;
+        play.run(60.0);
+        assert!(play.server.unit(DATABASE).disk_waited > 0);
+        assert!(play.server.log.is_empty() && play.engine.events.is_empty());
+
+        // One that ends while it is slowed has the processor again before the
+        // disk has everything, and is slowed no further.
+        let mut play = install();
+        (play.server.disk, play.server.volume) = (20 * MIB, volume);
+        play.run(30.0);
+        let held = play.server.limit_of(TERMINAL, "cpu.max");
+        assert_ne!(held, "max 100000");
+        play.server.program(TERMINAL, "npm").copies = 0;
+        play.run(10.0);
+        assert!(play.server.unit(TERMINAL).unwritten > 100 * MIB);
+        assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), held);
+        play.run(18.0);
+        assert!(play.server.unit(TERMINAL).unwritten > 100 * MIB);
+        assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+    }
+}
+
+#[test]
+fn a_writer_has_as_much_of_the_processor_as_its_share_takes() {
+    let mut play = install();
+    play.run(40.0);
+    // Now it unpacks: that takes ten times as much of the processor.
+    play.server.program(TERMINAL, "npm").cost = 10.0;
+    play.run(20.0);
+    let limit = play.engine.shown()[0].limit;
+    let wrote = |play: &mut Play| {
+        let unit = play.server.unit(TERMINAL);
+        unit.disk.written + unit.unwritten
+    };
+    let before = wrote(&mut play);
+    play.run(20.0);
+    let does = (wrote(&mut play) - before) / 20;
+    assert!(does >= limit * 6 / 10, "{does} of {limit}");
+    assert_eq!(play.whats(), [What::Began]);
+
+    // And no more of it than that.
+    play.server.program(TERMINAL, "npm").cost = 1.0;
+    play.run(20.0);
+    let before = wrote(&mut play);
+    play.run(20.0);
+    let does = (wrote(&mut play) - before) / 20;
+    assert!(does <= limit * 15 / 10, "{does} of {limit}");
+    assert_eq!(play.whats(), [What::Began]);
+}
+
+#[test]
+fn what_a_program_writes_and_takes_back_gives_it_no_more_turns() {
+    // It writes the same file again and again: what a slow disk did not have
+    // yet is gone each time.
+    let mut play = install();
+    play.server.disk = 20 * MIB;
+    play.run(40.0);
+    for _ in 0..30 {
+        if play.server.unit(TERMINAL).unwritten > 300 * MIB {
+            play.server.unit(TERMINAL).unwritten -= 150 * MIB;
+        }
+        for _ in 0..12 {
+            play.run(1.0);
+            // Its share is 7 MB a second: a hundredth of a processor.
+            let has = play.server.unit(TERMINAL).processors();
+            assert!(has < 0.02, "{has} at {}", play.server.now);
+        }
+        if play.server.unit(TERMINAL).unwritten < 300 * MIB {
+            break;
+        }
+    }
+}
+
+#[test]
+fn others_that_wait_by_fits_and_starts_are_helped_too() {
+    // A page that is opened now and then, and is there in half a second.
+    let mut play = install();
+    play.server.program(DATABASE, "database").copies = 0;
+    play.run(10.3);
+    for _ in 0..2 {
+        play.server.program(DATABASE, "database").copies = MIB;
+        play.run(0.5);
+        play.server.program(DATABASE, "database").copies = 0;
+        play.run(6.5);
+    }
+    assert_ne!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+}
+
+#[test]
+fn what_follows_a_copy_has_the_processor_soon() {
+    // `cp` and then `cc`, in the same terminal.
+    let mut play = install();
+    play.run(30.0);
+    assert!(play.server.unit(TERMINAL).processors() < 0.1);
+    play.server.program(TERMINAL, "npm").copies = 0;
+    play.server.start(TERMINAL, 2, "cc", 100 * MIB);
+    play.server.program(TERMINAL, "cc").busy = 3.0;
+    play.run(14.0);
+    assert!(play.server.unit(TERMINAL).processors() > 1.0);
+    play.run(60.0);
+    assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+    assert!(play.engine.held.is_empty());
+}
+
+#[test]
+fn a_guard_that_comes_late_holds_a_writer_too() {
+    // When everything waits for the disk, the guard does, too.
+    let mut play = install();
+    play.late = 9.0;
+    play.run(90.0);
+    assert_ne!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+}
+
+#[test]
+fn a_program_with_a_limit_of_its_own_gets_that_back() {
+    let mut play = install();
+    let own = play
+        .server
+        .unit(TERMINAL)
+        .limits
+        .get_mut("cpu.max")
+        .unwrap();
+    *own = "20000 100000".into();
+    play.run(60.0);
+    assert!(play.server.unit(TERMINAL).processors() < 0.2);
+    // However much it would need.
+    play.server.program(TERMINAL, "npm").cost = 100.0;
+    for _ in 0..60 {
+        play.run(1.0);
+        assert!(play.server.unit(TERMINAL).processors() <= 0.2);
+    }
+    play.server.program(TERMINAL, "npm").copies = 0;
+    play.run(60.0);
+    assert_eq!(play.server.limit_of(TERMINAL, "cpu.max"), "20000 100000");
+
+    // And one on its disk is its owner's.
+    let mut play = install();
+    let own = "259:0 rbps=max wbps=90000000 riops=max wiops=max".to_string();
+    let limits = &mut play.server.unit(TERMINAL).limits;
+    limits.insert("io.max".into(), own.clone());
+    play.run(60.0);
+    assert_ne!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+    play.server.program(TERMINAL, "npm").copies = 0;
+    play.run(60.0);
+    assert_eq!(play.server.limit_of(TERMINAL, "io.max"), own);
+}
+
+#[test]
+fn a_limit_of_an_earlier_guard_is_measured_anew() {
+    // One that slowed what the disk takes: others wait for that.
+    let mut play = install();
+    play.run(60.0);
+    let mut held = serde_json::to_value(&play.engine.held).unwrap();
+    for one in held.as_array_mut().unwrap() {
+        let disk = one["disk"].as_object_mut().unwrap();
+        for since_then in ["busy", "buffered", "limited"] {
+            disk.remove(since_then);
+        }
+        one["ours"] = serde_json::json!({});
+        one["before"] = serde_json::json!({});
+    }
+    let limits = &mut play.server.unit(TERMINAL).limits;
+    limits.insert("cpu.max".into(), "max 100000".into());
+    limits.insert(
+        "io.max".into(),
+        "259:0 rbps=4194304 wbps=5027802 riops=611 wiops=1224".into(),
+    );
+    let mut engine = Engine::new(Orders::default(), play.engine.seq);
+    engine.adopt(
+        &mut play.server,
+        serde_json::from_value(held).unwrap(),
+        Vec::new(),
+    );
+    play.engine = engine;
+    play.run(60.0);
+    let line = play.server.limit_of(TERMINAL, "io.max");
+    assert_eq!(line, "259:0 rbps=max wbps=max riops=max wiops=max");
+    assert_ne!(play.server.limit_of(TERMINAL, "cpu.max"), "max 100000");
+    assert_eq!(play.engine.shown().len(), 1);
+}
+
+#[test]
+fn the_named_program_is_the_one_that_is_ended() {
+    let mut play = install();
+    play.server.start(TERMINAL, 2, "editor", 40 * MIB);
+    play.run(60.0);
+    assert_eq!(play.engine.shown()[0].culprit.as_ref().unwrap().name, "npm");
+    play.order(Wish::End);
+    play.run(10.0);
+    assert!(
+        play.server.log.contains(&"End npm".to_string()),
+        "{:?}",
+        play.server.log
+    );
+    assert!(!play.server.log.contains(&"End editor".to_string()));
+    assert_eq!(play.whats(), [What::Began, What::Ended]);
 }
 
 #[test]

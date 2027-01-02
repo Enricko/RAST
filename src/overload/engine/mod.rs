@@ -808,9 +808,11 @@ impl Engine {
             return;
         }
         if h.family.is_empty() {
+            let named = h.hold.culprit.as_ref().map_or(0, |culprit| culprit.pid);
             let weight = |p: &Process| match h.hold.kind {
                 Kind::Processor => p.ticks,
-                Kind::Disk => u64::from(p.waiting),
+                // The one they were told about.
+                Kind::Disk => u64::from(p.id.pid == named),
                 _ => p.memory,
             };
             let memory = h.hold.kind == Kind::Memory;
