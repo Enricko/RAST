@@ -15,6 +15,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     io,
+    net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -131,8 +132,57 @@ fn share(host: Host) -> Share {
     }
 }
 
+/// The name servers in a resolv.conf that a container can ask.
+fn nameservers(text: &str) -> Vec<String> {
+    let servers = text.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next()? == "nameserver").then(|| words.next())?
+    });
+    servers
+        .filter_map(|server| server.parse::<IpAddr>().ok())
+        .filter(|server| !server.is_loopback() && !server.is_unspecified())
+        .map(|server| server.to_string())
+        .collect()
+}
+
+/// The server's own name servers. BuildKit cannot use Docker's, and would ask
+/// Google's: many networks let nobody do that.
+fn servers_names() -> Vec<String> {
+    ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .map(|text| nameservers(&text))
+        .find(|servers| !servers.is_empty())
+        .unwrap_or_default()
+}
+
+/// What to do for the builder to run as this RAST runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Make,
+    Start,
+    Use,
+}
+
+impl Next {
+    /// `same`: it is as this RAST runs it; `used`: another build is in it,
+    /// which goes on with it as it is.
+    fn of(found: bool, same: bool, running: bool, used: bool) -> Self {
+        match (found, running) {
+            (false, _) => Self::Make,
+            (true, true) if same || used => Self::Use,
+            (true, false) if same => Self::Start,
+            _ => Self::Make,
+        }
+    }
+}
+
 /// The builder's settings: it clears what it kept by itself.
-fn config(share: Share) -> String {
+fn config(share: Share, nameservers: &[String]) -> String {
+    let dns = match nameservers {
+        [] => String::new(),
+        servers => format!("[dns]\n  nameservers = {servers:?}\n"),
+    };
     format!(
         r#"[worker.oci]
   enabled = true
@@ -144,7 +194,7 @@ fn config(share: Share) -> String {
     minFreeSpace = "5GB"
 [worker.containerd]
   enabled = false
-"#,
+{dns}"#,
         parallel = share.cpus.clamp(2, 6),
     )
 }
@@ -165,7 +215,12 @@ fn name_of(data_dir: &Path) -> String {
 }
 
 /// `docker run` for the builder itself.
-fn container_args(name: &str, data_dir: &Path, share: Share) -> Vec<OsString> {
+fn container_args(
+    name: &str,
+    data_dir: &Path,
+    share: Share,
+    nameservers: &[String],
+) -> Vec<OsString> {
     let memory = format!("{}m", share.memory_mb);
     let mut source = OsString::from("type=bind,source=");
     source.push(root(data_dir));
@@ -193,7 +248,7 @@ fn container_args(name: &str, data_dir: &Path, share: Share) -> Vec<OsString> {
         "--log-opt",
         "max-file=2",
         "-e",
-        &format!("RAST_BUILDER={}", config(share)),
+        &format!("RAST_BUILDER={}", config(share, nameservers)),
         "--mount",
         &format!("type=volume,source={name},target=/var/lib/buildkit"),
         "--mount",
@@ -579,7 +634,7 @@ impl Builder {
     async fn ready(&self) -> Result<(), Refusal> {
         let _one = self.setup.lock().await;
         self.needed.fetch_add(1, Ordering::Relaxed);
-        let run = container_args(&self.name, &self.data_dir, self.share);
+        let run = container_args(&self.name, &self.data_dir, self.share, &servers_names());
         let label = run[5].to_string_lossy().into_owned();
         let format = format!(
             "{{{{.State.Running}}}} {LABEL_SPEC}={{{{index .Config.Labels \"{LABEL_SPEC}\"}}}}"
@@ -597,18 +652,19 @@ impl Builder {
                 stderr_summary(output)
             ))
         };
-        if !found.success || made != label {
-            self.fetched(BUILDKIT).await?;
-            let _ = self.docker(args(&["rm", "-f", &self.name]), QUICK).await;
-            let started = self.docker(run, START).await?;
-            if !started.success {
-                return Err(failed(&started));
+        // Whoever asks has a turn of their own.
+        let used = self.turns.available_permits() + 1 < self.share.at_once;
+        let started = match Next::of(found.success, made == label, running == "true", used) {
+            Next::Make => {
+                self.fetched(BUILDKIT).await?;
+                let _ = self.docker(args(&["rm", "-f", &self.name]), QUICK).await;
+                Some(self.docker(run, START).await?)
             }
-        } else if running != "true" {
-            let started = self.docker(args(&["start", &self.name]), START).await?;
-            if !started.success {
-                return Err(failed(&started));
-            }
+            Next::Start => Some(self.docker(args(&["start", &self.name]), START).await?),
+            Next::Use => None,
+        };
+        if let Some(started) = started.filter(|started| !started.success) {
+            return Err(failed(&started));
         }
         // Its program answers a moment after its container runs.
         let since = Instant::now();
@@ -884,7 +940,7 @@ mod tests {
             cpus: 4,
             memory_mb: 8192,
         });
-        let args = words(&container_args(&name_of(data), data, share));
+        let args = words(&container_args(&name_of(data), data, share, &[]));
         for part in [
             "--name rast-builder ",
             "--privileged",
@@ -902,13 +958,51 @@ mod tests {
         }
         assert_eq!(args.matches("type=bind").count(), 1, "{args}");
         assert!(!args.contains("--publish"), "{args}");
-        let config = config(share);
+        let config = config(share, &[]);
         for part in [
             "maxUsedSpace = \"10GB\"",
             "minFreeSpace = \"5GB\"",
             "gc = true",
         ] {
             assert!(config.contains(part), "{config}");
+        }
+    }
+
+    #[test]
+    fn a_build_finds_names_where_the_server_does() {
+        // systemd-resolved is the server's own: a container cannot ask it.
+        let stub = "# made by systemd\nnameserver 127.0.0.53\noptions edns0\nsearch lan\n";
+        assert!(nameservers(stub).is_empty());
+        let real = "nameserver 192.168.1.1\n nameserver  2001:db8::53 # two\nnameserver fe80::1%eth0\nnameserver ::1\nnameserver x\n";
+        let found = nameservers(real);
+        assert_eq!(found, ["192.168.1.1", "2001:db8::53"]);
+        let share = share(Host {
+            cpus: 4,
+            memory_mb: 8192,
+        });
+        let text = config(share, &found);
+        assert!(
+            text.contains("[dns]\n  nameservers = [\"192.168.1.1\", \"2001:db8::53\"]\n"),
+            "{text}"
+        );
+        // None it can use: BuildKit's own choice.
+        assert!(!config(share, &[]).contains("dns"));
+    }
+
+    #[test]
+    fn a_builder_is_made_again_while_nobody_uses_it() {
+        // (found, as this RAST runs it, running, used by another build)
+        for (state, next) in [
+            ((false, false, false, false), Next::Make),
+            ((true, false, true, false), Next::Make),
+            ((true, false, true, true), Next::Use),
+            ((true, false, false, true), Next::Make),
+            ((true, true, false, false), Next::Start),
+            ((true, true, true, false), Next::Use),
+            ((true, true, true, true), Next::Use),
+        ] {
+            let (found, same, running, used) = state;
+            assert_eq!(Next::of(found, same, running, used), next, "{state:?}");
         }
     }
 

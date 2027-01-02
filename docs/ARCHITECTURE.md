@@ -227,6 +227,28 @@ own routes and pipeline refuse an app with a `run_by`
 that is not the package's. `POST /api/studio/projects/{id}/take-back` empties
 `run_by` again.
 
+From host API 24 the engine also plans a project and builds it from a text, for
+any language (`src/studio/images.rs` checks what a package sends). The worker
+does both (`src/worker/builder.rs`):
+
+- **The planner** is a small image RAST makes once: Railpack, with the list of
+  versions it knows. It runs for a second per look, as nobody, without any
+  right, with the release's folder read-only, and answers a plan as JSON.
+- **The builder** is a container with BuildKit (`moby/buildkit`, pinned by its
+  digest), one for each RAST. It starts for a build, has limits that leave room
+  for the apps (three of four processors, half the memory, a quarter of the
+  usual share while others want the processor), sees only the releases' folder
+  (read-only) and stops after 15 minutes without a build. What it keeps for
+  the next build is in a volume of its name, at most 10 GB, and goes oldest
+  first. It asks the server's own name servers.
+
+A build's Dockerfile, its ignore file and its variables go to the builder over
+the standard input of `docker exec`; what it makes comes back over its output,
+as an image for `docker load` or as a tar archive with the pages. The same
+input tells the builder that somebody still waits: when it closes, the build
+stops. `start_and_check` looks at where an app listens when it stays silent
+(`/proc/net/tcp` in its container) and asks it there.
+
 ## Processes and systemd units
 
 | Unit | Command | User / groups | Purpose |

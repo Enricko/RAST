@@ -1073,6 +1073,28 @@ their password (docs/API.md, *Visits*).
 (`same: true`), for accounts that allowed that too; `GET /v1/users/{id}/visits`
 says so in `same`.
 
+`hostApi` 24 lets the app engine build a project in any language: RAST looks at
+it with [Railpack](https://railpack.com) and builds images with a BuildKit of
+its own, so nothing has to be installed for a language, and Docker needs no
+`buildx`.
+
+| Route | Does |
+| --- | --- |
+| `POST /v1/engine/apps/{id}/releases/{n}/plan` | `{root?, config?, versions?}` → `{ok, release, plan, info, said, error?}`: what the release's files are and how they are built and started. `root` is a folder of the project; `config` is Railpack's configuration, as an object, over what the project has; `versions` are the versions the app was built with before (`node@26`), which stay where the project asks for none. `plan` and `info` are what `railpack prepare` writes, `said` is what it prints. The look runs apart: as nobody, without rights, with the project read-only |
+| `POST /v1/engine/apps/{id}/releases/{n}/image` | with `{dockerfile, ignore?, root?, target?, env?, database?, output?}` → `{ok, release, error?, publicDir?}`: builds from that text instead of the `Dockerfile` in the files, with `root` as its context and the paths in `ignore` left out. `output`: `image` (the default) for `run` with `image: "dockerfile"`, `files` when the last stage is files to serve (`pages` takes the answer's `publicDir`), `nothing` for a stage that only has to work, such as the tests in `target` |
+| `POST /v1/engine/apps/{id}/releases/{n}/cancel` | `{stopping}`: stops the build, and the request that waits for it answers `ok: false`; `false` when none runs |
+
+The variables of a build are in one secret file, `/run/secrets/variables`, of
+lines `export NAME='value'`, for the steps that ask for it with
+`RUN --mount=type=secret,id=variables`: they are in no layer, no history and no
+log. Cache mounts are kept apart for each app. A build may take 30 minutes and
+waits as long for its turn; one that nobody waits for anymore stops.
+
+`run` finds an app that listens on another port than `$PORT`: RAST sees in its
+container where it listens, asks it there and names that `port` in the answer.
+An app that listens on 127.0.0.1 alone is told so in `error`. From then on the
+package sends `port` with each `run` of that release.
+
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").
 

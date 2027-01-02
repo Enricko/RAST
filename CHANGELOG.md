@@ -19,6 +19,16 @@ this file by `scripts/changelog-section.sh`.
   it is with its version, size, license and source. Cards are wide enough for
   whole names. The pictures come with RAST; a package from GitHub shows its
   icon instead. See [docs/APP-CENTER-PICTURES.md](docs/APP-CENTER-PICTURES.md).
+- **The app engine builds projects in any language** (host API 24;
+  `worker/builder.rs`, `studio/images.rs`): an app package that runs web apps
+  asks RAST what a project is and how it is built and started
+  (`POST …/releases/{n}/plan`, by Railpack), builds an image, pages or tests
+  from a Dockerfile it sends (`POST …/image`), and stops a build
+  (`POST …/cancel`). RAST builds with a BuildKit of its own that leaves room
+  for the apps, clears what it keeps by itself (at most 10 GB) and stops when
+  nothing is built; Docker needs no `buildx` for it. An app that listens on
+  another port than `$PORT` is found there, and one that listens on 127.0.0.1
+  alone is told so. See [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md).
 
 ### Fixed
 
