@@ -1,7 +1,7 @@
 /* ==========================================================================
    App Center as a store: toolbar with one wide search, a sidebar with the
    store pages and the library (Installed, Updates), cards and list rows, a
-   featured banner on Home, and package pages with a facts strip. Loaded after
+   featured app on Home, and pages with pictures (gallery.ts). Loaded after
    the other styles; the older .pkg-* rules in apps.css still style the parts
    shared with dialogs and package pages.
    ========================================================================== */
@@ -378,7 +378,7 @@
 
 .ac-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(272px, 1fr));
   gap: 14px;
 }
 
@@ -392,19 +392,37 @@
   flex-direction: column;
   gap: 10px;
   min-width: 0;
-  padding: 16px;
+  padding: 14px;
   border: 1px solid var(--border-subtle, var(--border));
   border-radius: var(--radius-lg, 12px);
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+  overflow: hidden;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .ac-card:hover {
-  border-color: var(--border);
-  box-shadow: 0 6px 18px rgba(20, 30, 42, 0.1);
-  transform: translateY(-1px);
+  border-color: var(--border-strong, var(--border));
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+}
+
+/* An app's picture, edge to edge: the top of the window is what tells apps apart. */
+.ac-cover {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  margin: -14px -14px 0;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.ac-picture {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
 }
 
 .ac-card.is-compact {
@@ -419,9 +437,13 @@
   min-width: 0;
 }
 
-.ac-card .pkg-icon,
-.ac-row .pkg-icon {
-  --pkg-size: 48px;
+.ac-card-head .pkg-icon {
+  --pkg-size: 42px;
+}
+
+.ac-card-head .pkg-icon svg {
+  width: 30px;
+  height: 30px;
 }
 
 .ac-card.is-compact .pkg-icon {
@@ -435,7 +457,9 @@
 
 .ac-card-titles {
   display: flex;
+  flex: 1;
   flex-direction: column;
+  align-items: flex-start;
   gap: 2px;
   min-width: 0;
 }
@@ -464,29 +488,8 @@
   outline-offset: 2px;
 }
 
-.ac-card-pub {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  font-size: var(--font-size-xs);
-  color: var(--text-faint);
-}
-
-.ac-card-pub > svg {
-  flex: none;
-  color: var(--ok);
-}
-
-.ac-card-pub > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .ac-card-desc {
   display: -webkit-box;
-  min-height: calc(1.45em * 2);
   margin: 0;
   overflow: hidden;
   -webkit-box-orient: vertical;
@@ -497,17 +500,8 @@
   color: var(--text-dim);
 }
 
-.ac-card-foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  margin-top: auto;
-}
-
 .ac-card-meta {
-  flex: 1;
-  min-width: 0;
+  max-width: 100%;
   font-size: var(--font-size-xs);
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
@@ -532,7 +526,13 @@
   vertical-align: 1px;
 }
 
-.ac-card .pkg-pill,
+.ac-card .pkg-pill {
+  flex: none;
+  min-width: 68px;
+  height: 28px;
+  padding: 0 13px;
+}
+
 .ac-row .pkg-pill,
 .ac-promo .pkg-pill {
   min-width: 76px;
@@ -620,6 +620,7 @@
   font-size: var(--font-size-sm);
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
+  text-align: right;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -655,18 +656,16 @@
 
 /* ------------------------------------------------------------- home parts */
 
+/* The featured app: what it is on the left, its window on the right, running out of the banner. */
 .ac-feature {
   position: relative;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
   align-items: center;
-  gap: 28px;
-  min-height: 190px;
-  padding: 28px 32px;
+  min-height: 250px;
+  border: 1px solid var(--border-subtle, var(--border));
   border-radius: var(--radius-xl, 16px);
-  background:
-    radial-gradient(circle at 85% 30%, color-mix(in srgb, #fff 22%, transparent), transparent 42%),
-    linear-gradient(125deg, color-mix(in srgb, var(--accent) 88%, #0b1220) 0%, color-mix(in srgb, var(--accent) 55%, #241a5c) 100%);
-  color: #fff;
+  background: var(--surface-2);
   overflow: hidden;
   cursor: pointer;
 }
@@ -674,66 +673,64 @@
 .ac-feature-text {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  flex: 1;
+  gap: 12px;
   min-width: 0;
+  padding: 26px 24px 26px 28px;
 }
 
-.ac-feature-kicker {
-  font-size: var(--font-size-xs);
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  opacity: 0.85;
+.ac-feature-who {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
 }
 
 .ac-feature-name {
   margin: 0;
-  font-size: 28px;
+  font-size: 22px;
   font-weight: 700;
-  letter-spacing: -0.015em;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
 }
 
 .ac-feature-desc {
   margin: 0;
-  max-width: 58ch;
-  font-size: 14px;
+  max-width: 52ch;
+  font-size: 13.5px;
   line-height: 1.5;
-  opacity: 0.92;
+  color: var(--text-dim);
 }
 
 .ac-feature-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-  margin-top: 8px;
 }
 
 .ac-feature .pkg-pill {
   height: 34px;
   min-width: 96px;
   padding: 0 20px;
-  background: #fff;
-  color: #1b2430;
-  box-shadow: none;
 }
 
-.ac-feature .pkg-pill:hover:not(:disabled) {
-  background: #eef2f7;
+.ac-feature button.pkg-pill {
+  background: var(--accent);
+  color: var(--accent-fg, #fff);
 }
 
-.ac-feature .pkg-pill.is-static {
-  background: rgba(255, 255, 255, 0.2);
-  color: #fff;
+.ac-feature button.pkg-pill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
 }
 
 .ac-feature-more {
   height: 34px;
   padding: 0 16px;
-  border: 1px solid rgba(255, 255, 255, 0.55);
+  border: 1px solid var(--border);
   border-radius: 999px;
   background: transparent;
-  color: #fff;
+  color: var(--text);
   font: inherit;
   font-size: 12.5px;
   font-weight: 600;
@@ -741,12 +738,11 @@
 }
 
 .ac-feature-more:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--surface-hover);
 }
 
-.ac-feature-more:focus-visible,
-.ac-feature .pkg-pill:focus-visible {
-  outline: 2px solid #fff;
+.ac-feature-more:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -754,29 +750,24 @@
   max-width: 380px;
 }
 
-.ac-feature .pkg-progress-label {
-  color: rgba(255, 255, 255, 0.9);
-}
-
-.ac-feature .pkg-cancel {
-  color: #fff;
-}
-
 .ac-feature-art {
-  flex: none;
+  position: absolute;
+  top: 26px;
+  right: 0;
+  bottom: 0;
+  left: 45%;
+  border: solid var(--border);
+  border-width: 1px 0 0 1px;
+  border-radius: 12px 0 0 0;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.ac-feature.is-icon .ac-feature-art {
   display: grid;
   place-items: center;
-  width: 148px;
-  height: 148px;
-  border-radius: 36px;
-  background: rgba(255, 255, 255, 0.14);
-  transform: rotate(-6deg);
-}
-
-.ac-feature-art .pkg-icon {
-  --pkg-size: 104px;
-  transform: rotate(6deg);
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.28);
+  border: 0;
+  background: none;
 }
 
 .ac-callout,
@@ -877,49 +868,222 @@
   gap: 18px;
 }
 
+/* What it is, and at the other end what to do with it. */
 .ac-app .pkg-hero {
-  padding: 22px 24px;
-  border: 1px solid var(--border-subtle, var(--border));
-  border-radius: var(--radius-xl, 16px);
-  background: linear-gradient(160deg, var(--surface-2), var(--surface) 70%);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 18px;
+}
+
+.ac-app .pkg-hero > .pkg-icon {
+  --pkg-size: 64px;
+}
+
+.ac-app .pkg-hero > .pkg-icon svg {
+  width: 44px;
+  height: 44px;
+}
+
+.pkg-hero-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+}
+
+.ac-app .pkg-hero-status {
+  font-size: 12.5px;
+}
+
+.ac-app .pkg-hero-actions {
+  justify-content: flex-end;
+  margin: 0;
+}
+
+.ac-app .pkg-hero > .pkg-progress {
+  grid-column: 2 / -1;
+  width: 100%;
+  max-width: 460px;
+  margin: 8px 0 0;
+}
+
+/* The pictures, and beside them what it is for and its facts. */
+.ac-show {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 290px);
+  align-items: start;
+  gap: 26px;
+}
+
+.ac-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+}
+
+.ac-stage {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+button.ac-stage {
+  cursor: zoom-in;
+}
+
+.ac-stage:focus-visible,
+.ac-thumb:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.ac-stage.is-icon {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 7;
+}
+
+.ac-caption {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+.ac-thumbs {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.ac-thumb {
+  flex: none;
+  width: 104px;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  overflow: hidden;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.ac-thumb:hover {
+  opacity: 1;
+}
+
+.ac-thumb[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  opacity: 1;
+}
+
+.ac-thumb:focus-visible {
+  outline-offset: -2px;
+}
+
+.ac-show-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
 }
 
 .ac-facts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  display: flex;
+  flex-direction: column;
   margin: 0;
-  border: 1px solid var(--border-subtle, var(--border));
-  border-radius: var(--radius-lg, 12px);
-  background: var(--surface);
-  overflow: hidden;
 }
 
 .ac-fact {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
   min-width: 0;
-  padding: 12px 16px;
-  text-align: center;
-}
-
-.ac-fact + .ac-fact {
-  border-left: 1px solid var(--border-subtle, var(--border));
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle, var(--border));
+  font-size: 12.5px;
 }
 
 .ac-fact dt {
-  font-size: var(--font-size-xs);
+  flex: none;
   color: var(--text-faint);
 }
 
 .ac-fact dd {
+  min-width: 0;
   margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
   color: var(--text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* A picture over the whole window. */
+/* The dialog is as wide as a whole picture fits in the window's height. */
+.ac-viewer-room {
+  container-type: size;
+}
+
+.ac-viewer-dialog.modal {
+  width: min(100%, max(320px, (100cqh - 178px) * 1.6), 1500px);
+  max-height: 100%;
+}
+
+.ac-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  outline: none;
+}
+
+.ac-viewer-stage {
+  aspect-ratio: 16 / 10;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.ac-viewer-stage .ac-picture {
+  object-fit: contain;
+  object-position: center;
+}
+
+.ac-viewer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+}
+
+.ac-steps {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.ac-viewer-count {
+  min-width: 46px;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
 }
 
 .ac-app .pkg-section {
@@ -959,10 +1123,6 @@
 }
 
 /* ------------------------------------------------------------ dark theme */
-
-:root[data-theme="dark"] .ac-card:hover {
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-}
 
 :root[data-theme="dark"] .ac-promo {
   background: linear-gradient(100deg, color-mix(in srgb, #1d63ed 18%, var(--surface)), var(--surface) 60%);
@@ -1014,12 +1174,9 @@
     padding: 16px;
   }
 
-  .ac-feature {
-    padding: 22px;
-  }
-
-  .ac-feature-art {
-    display: none;
+  .ac-show {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
   }
 
   .ac-row {
@@ -1042,5 +1199,38 @@
   .ac-callout-text,
   .ac-promo-text {
     flex: 1 1 200px;
+  }
+}
+
+@container win (max-width: 620px) {
+  .ac-feature {
+    display: flex;
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .ac-feature-text {
+    padding: 18px;
+  }
+
+  .ac-feature-art {
+    position: static;
+    aspect-ratio: 16 / 9;
+    border-width: 0 0 1px;
+    border-radius: 0;
+  }
+
+  .ac-app .pkg-hero {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 14px;
+  }
+
+  .ac-app .pkg-hero-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+
+  .ac-app .pkg-hero > .pkg-progress {
+    grid-column: 1 / -1;
   }
 }
