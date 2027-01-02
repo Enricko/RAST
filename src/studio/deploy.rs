@@ -1799,7 +1799,7 @@ async fn listens_on(
 
 /// How much of a program's output is read for what it said last, and how
 /// many lines of that are told.
-const LAST_LINES: u32 = 80;
+const LAST_LINES: u32 = 400;
 const TOLD_LINES: usize = 15;
 
 /// What a program said before it ended: its last lines without what
@@ -1807,7 +1807,21 @@ const TOLD_LINES: usize = 15;
 /// When they still begin in the middle of a stack, the error's own lines go
 /// first.
 fn last_words(lines: &[String]) -> String {
-    let frame = |line: &str| line.starts_with([' ', '\t']) && line.trim_start().starts_with("at ");
+    // Node.js's and Java's `at …`, Ruby's `from …`, PHP's `#4 …`, Elixir's
+    // `(app 1.0.0) lib/…`.
+    let frame = |line: &str| {
+        let text = line.trim_start();
+        let inside = line.len() > text.len();
+        let numbered = text
+            .strip_prefix('#')
+            .and_then(|rest| rest.split_once(' '))
+            .is_some_and(|(at, _)| !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()));
+        numbered
+            || inside
+                && (text.starts_with("at ")
+                    || text.starts_with("from ")
+                    || text.starts_with('(') && text.contains(".ex:"))
+    };
     // "node:internal/modules/cjs/loader:1433", "  throw err;", "  ^" and an
     // empty line stand before the error.
     let mut own_code = false;
@@ -3035,6 +3049,28 @@ mod tests {
         assert!(said.starts_with("Exception in thread"), "{said}");
         assert!(said.ends_with("Step39.run(Step.java:39)"), "{said}");
         assert_eq!(said.lines().count(), TOLD_LINES);
+
+        // Ruby's, PHP's and Elixir's stacks are longer still.
+        for (error, frame) in [
+            (
+                "/app/lib/db.rb:9:in 'open': no such table: jobs (SQLite3::SQLException)",
+                "\tfrom /app/lib/a.rb:7:in 'run'",
+            ),
+            (
+                "PHP Fatal error:  Uncaught Exception: no such table: jobs in /app/a.php:3",
+                "#7 /app/a.php(3): run()",
+            ),
+            (
+                "** (RuntimeError) no such table: jobs",
+                "    (app 0.1.0) lib/app.ex:7: App.run/1",
+            ),
+        ] {
+            let mut stack = lines(&format!("Starting\n\n{error}"));
+            stack.extend(std::iter::repeat_n(frame.to_string(), 120));
+            let said = last_words(&stack);
+            assert!(said.starts_with(error), "{said}");
+            assert_eq!(said.lines().count(), TOLD_LINES);
+        }
 
         // Short or plain output stays as it is.
         assert_eq!(last_words(&lines("one\ntwo")), "one\ntwo");
