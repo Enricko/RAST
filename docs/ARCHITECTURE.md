@@ -240,7 +240,9 @@ does both (`src/worker/builder.rs`):
   usual share while others want the processor), sees only the releases' folder
   (read-only) and stops after 15 minutes without a build. What it keeps for
   the next build is in a volume of its name, at most 10 GB, and goes oldest
-  first. It asks the server's own name servers.
+  first. It asks the server's own name servers. It is privileged, as Docker's
+  own builder is; what a project's build runs is in containers inside it,
+  without those rights.
 
 A build's Dockerfile, its ignore file and its variables go to the builder over
 the standard input of `docker exec`; what it makes comes back over its output,

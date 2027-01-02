@@ -72,6 +72,15 @@ pub fn release_dir(data_dir: &Path, app: &str, release: u32) -> PathBuf {
         .join(release.to_string())
 }
 
+/// The name of a background program as it may end a container's name.
+pub fn valid_part(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// A project's id as it may name a folder and a container: a UUID.
 pub fn valid_app(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.as_hyphenated().to_string() == id)
@@ -152,7 +161,14 @@ pub enum Request {
         /// The port the app listens on, when that is not `$PORT`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         port: Option<u16>,
+        /// A background program beside the release's own container, by this
+        /// name ([`valid_part`]): nobody reaches it from outside, and Docker
+        /// starts it again when it ends.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        part: String,
     },
+    /// The background programs of a release: `{programs: [Program…]}`.
+    Programs { app: String, release: u32 },
     /// The ports the program in the release's container listens on, and the
     /// one RAST reaches it on: `{published, ports: [Listening…]}`
     /// ([`super::images::Listening`]).
@@ -173,6 +189,9 @@ pub enum Request {
         release: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         except: Option<u32>,
+        /// Only their background programs; the releases go on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parts: bool,
     },
     /// Run `command` once in the release's running container, in `/app`:
     /// `{success, output}`.
@@ -225,11 +244,14 @@ pub enum Request {
         url: String,
         branch: String,
     },
-    /// What the release printed last: `{lines}`.
+    /// What the release printed last, or a background program of it:
+    /// `{lines}`.
     Logs {
         app: String,
         release: u32,
         lines: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        part: String,
     },
     /// A shell in the release's running container, as the app runs there:
     /// after the answer, `{container}`, the same connection carries the
@@ -291,6 +313,21 @@ pub struct Listed {
     pub running: bool,
     #[serde(default)]
     pub port: Option<u16>,
+    /// Which background program of the release it is; empty: none, it is the
+    /// release's own container.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part: String,
+}
+
+/// A background program of a release, as Docker sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    pub name: String,
+    pub running: bool,
+    /// How often it ended and was started again.
+    pub restarts: u32,
+    /// What it ended with the last time.
+    pub code: i64,
 }
 
 /// How long RAST waits for the worker's answer: a little longer than the

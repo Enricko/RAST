@@ -23,7 +23,7 @@ use tokio::{
 
 use super::{
     changed,
-    containers::{self, Client, Listed, Request},
+    containers::{self, Client, Listed, Program, Request},
     dotenv, get_project,
     images::{other_port, Listening},
     load_owner,
@@ -323,7 +323,9 @@ impl StudioManager {
         let find = |listed: Vec<Listed>| {
             listed
                 .into_iter()
-                .find(|one| one.app == id && one.release == release && one.running)
+                .find(|one| {
+                    one.app == id && one.release == release && one.part.is_empty() && one.running
+                })
                 .and_then(|one| one.port)
         };
         find(self.listed(false).await)
@@ -334,9 +336,19 @@ impl StudioManager {
         self.listed(true)
             .await
             .into_iter()
-            .filter(|one| one.app == id && one.running)
+            .filter(|one| one.app == id && one.part.is_empty() && one.running)
             .map(|one| one.release)
             .collect()
+    }
+
+    /// The background programs of a release, by their names, and whether
+    /// each runs.
+    pub(crate) async fn programs(&self, id: &str, release: u32) -> Vec<(String, bool)> {
+        let of = |one: &Listed| one.app == id && one.release == release && !one.part.is_empty();
+        let listed = self.listed(false).await.into_iter().filter(of);
+        let mut programs: Vec<_> = listed.map(|one| (one.part, one.running)).collect();
+        programs.sort();
+        programs
     }
 
     /// The port after a connection to the known one failed: Docker gives a
@@ -347,10 +359,22 @@ impl StudioManager {
     }
 
     pub async fn logs(&self, id: &str, release: u32, lines: u32) -> Vec<String> {
+        self.logs_of(id, release, "", lines).await
+    }
+
+    /// What a background program of the release printed last.
+    pub(crate) async fn logs_of(
+        &self,
+        id: &str,
+        release: u32,
+        part: &str,
+        lines: u32,
+    ) -> Vec<String> {
         let request = Request::Logs {
             app: id.to_string(),
             release,
             lines,
+            part: part.to_string(),
         };
         match self.client.call(&request).await {
             Ok(value) => serde_json::from_value(value["lines"].clone()).unwrap_or_default(),
@@ -377,6 +401,7 @@ impl StudioManager {
                 app: id.to_string(),
                 release: None,
                 except: None,
+                parts: false,
             };
             self.client.call(&request).await.map(|_| ())
         } else {
@@ -699,6 +724,7 @@ async fn fail(state: &AppState, project: &SandboxProject, number: u32, error: &s
         app: project.id.clone(),
         release: Some(number),
         except: None,
+        parts: false,
     };
     let _ = state.studio.client.call(&request).await;
     state.studio.forget();
@@ -984,6 +1010,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             image: plan.image.clone(),
             database: database.as_ref().map(|one| one.place),
             port: None,
+            part: String::new(),
         };
         set_stage(state, &project.id, number, "start").await;
         let _ = start_and_check(state, &project.id, number, &request, &health).await?;
@@ -1031,6 +1058,7 @@ async fn stage(state: &AppState, project: &SandboxProject, number: u32) -> Resul
                 app: project.id.clone(),
                 release: Some(older.number),
                 except: None,
+                parts: false,
             };
             let _ = state.studio.client.call(&request).await;
         }
@@ -1094,12 +1122,14 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
             image: staged.image.clone(),
             database: database.as_ref().map(|one| one.place),
             port: None,
+            part: String::new(),
         };
         if let Err(why) = start_and_check(state, &project.id, number, &request, &health).await {
             let request = Request::Stop {
                 app: project.id.clone(),
                 release: Some(number),
                 except: None,
+                parts: false,
             };
             let _ = state.studio.client.call(&request).await;
             state.studio.forget();
@@ -1511,7 +1541,9 @@ pub(crate) async fn start_and_check(
             .await
             .map_err(|refused| refused.message)?
             .iter()
-            .any(|one| one.app == id && one.release == number && one.running);
+            .any(|one| {
+                one.app == id && one.release == number && one.part.is_empty() && one.running
+            });
         if !runs {
             break "the app stopped right after it started".to_string();
         }
@@ -1527,6 +1559,7 @@ pub(crate) async fn start_and_check(
                     app: id.to_string(),
                     release: Some(number),
                     except: None,
+                    parts: false,
                 };
                 let _ = studio.client.call(&stop).await;
                 if let Request::Run { port, .. } = &mut request {
@@ -1557,11 +1590,94 @@ pub(crate) async fn start_and_check(
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     let last = last_words(&studio.logs(id, number, LAST_LINES).await);
-    Err(if last.trim().is_empty() {
-        why
-    } else {
-        format!("{why}. It printed:\n{last}")
-    })
+    Err(with_last_words(why, &last))
+}
+
+/// How long a background program has to keep running until it counts as
+/// started.
+const PROGRAMS_SETTLE: Duration = Duration::from_secs(5);
+
+/// Docker's word on the background programs of a release, by name.
+pub(crate) async fn programs(
+    state: &AppState,
+    id: &str,
+    number: u32,
+) -> Result<Vec<Program>, String> {
+    let asked = Request::Programs {
+        app: id.to_string(),
+        release: number,
+    };
+    let answer = state.studio.client.call(&asked).await;
+    let answer = answer.map_err(|refused| refused.message)?;
+    let mut programs: Vec<Program> =
+        serde_json::from_value(answer["programs"].clone()).unwrap_or_default();
+    programs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(programs)
+}
+
+/// End the background programs of the app, or of one release of it; its
+/// servers go on.
+async fn end_programs(state: &AppState, id: &str, release: Option<u32>) -> Result<(), String> {
+    let stop = Request::Stop {
+        app: id.to_string(),
+        release,
+        except: None,
+        parts: true,
+    };
+    let ended = state.studio.client.call(&stop).await;
+    state.studio.forget();
+    ended.map(|_| ()).map_err(|refused| refused.message)
+}
+
+/// Start these background programs of a release in the place of all the app
+/// has, as two releases' would take the same work with different code, and
+/// wait whether they keep running. When one does not, none of them stays: its
+/// name, and why.
+pub(crate) async fn start_programs(
+    state: &AppState,
+    id: &str,
+    number: u32,
+    programs: &[(&str, Request)],
+) -> Result<(), (String, String)> {
+    let all = |why: String| (String::new(), why);
+    end_programs(state, id, None).await.map_err(all)?;
+    let started = async {
+        for (name, request) in programs {
+            let started = start_container(state, request).await;
+            started.map_err(|why| ((*name).to_string(), why))?;
+        }
+        let since = Instant::now();
+        loop {
+            let now = self::programs(state, id, number).await.map_err(all)?;
+            let stays = |name: &str| {
+                now.iter()
+                    .any(|one| one.name == name && one.running && one.restarts == 0)
+            };
+            if let Some((name, _)) = programs.iter().find(|(name, _)| !stays(name)) {
+                let why = format!("the background program `{name}` stopped right after it started");
+                let last = state.studio.logs_of(id, number, name, LAST_LINES).await;
+                let last = last_words(&last);
+                return Err(((*name).to_string(), with_last_words(why, &last)));
+            }
+            if since.elapsed() >= PROGRAMS_SETTLE {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    .await;
+    if started.is_err() {
+        let _ = end_programs(state, id, Some(number)).await;
+    }
+    started
+}
+
+/// Why a program is not up, with what it printed last.
+fn with_last_words(why: String, last: &str) -> String {
+    match last.trim().is_empty() {
+        true => why,
+        false => format!("{why}. It printed:\n{last}"),
+    }
 }
 
 /// The port a silent app listens on instead of its own, once it is sure.
@@ -1858,6 +1974,7 @@ async fn settle(state: &AppState, id: &str, number: u32, server: bool) {
             app: id.to_string(),
             release: None,
             except: Some(staged),
+            parts: false,
         };
         state.studio.client.call(&request).await.map(|_| ())
     } else {
@@ -1977,6 +2094,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             image: release.image.clone(),
             database: database.as_ref().map(|one| one.place),
             port: None,
+            part: String::new(),
         };
         if let Err(why) =
             start_and_check(state, &project.id, number, &request, &project.health_path).await
@@ -1985,6 +2103,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
                 app: project.id.clone(),
                 release: Some(number),
                 except: None,
+                parts: false,
             };
             let _ = state.studio.client.call(&request).await;
             state.studio.forget();
@@ -2062,6 +2181,7 @@ pub(crate) async fn end_unfinished(state: &AppState, project: &SandboxProject, w
             app: project.id.clone(),
             release: Some(number),
             except: None,
+            parts: false,
         };
         if let Err(error) = state.studio.client.call(&request).await {
             tracing::warn!(project = %project.id, release = number, %error, "cannot stop a web app's release");
@@ -2178,6 +2298,9 @@ pub async fn recover(state: &AppState) {
             continue;
         }
         let request = if wanted == Some(i64::from(one.release)) {
+            if !one.part.is_empty() {
+                continue; // It comes back with the server by itself.
+            }
             // It may not have been told to come back with the server yet.
             Request::Keep {
                 app: one.app.clone(),
@@ -2192,6 +2315,7 @@ pub async fn recover(state: &AppState) {
                 app: one.app.clone(),
                 release: Some(one.release),
                 except: None,
+                parts: false,
             }
         };
         let _ = state.studio.client.call(&request).await;

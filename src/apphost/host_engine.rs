@@ -126,6 +126,8 @@ use crate::{
 
 /// The most releases of one app that run at once.
 pub const MAX_RUNNING: usize = 4;
+/// At most this many background programs run beside an app's server.
+pub const MAX_PROGRAMS: usize = 8;
 /// How many releases `GET /v1/engine/apps/{id}` lists.
 const RELEASES_SHOWN: usize = 30;
 /// The most a release's files weigh as RAST sends them.
@@ -199,6 +201,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/engine/apps/{id}/releases/{number}/build", post(build))
         .route("/v1/engine/apps/{id}/releases/{number}/run", post(run))
+        .route(
+            "/v1/engine/apps/{id}/releases/{number}/programs",
+            get(list_programs).post(run_programs),
+        )
         .route("/v1/engine/apps/{id}/releases/{number}/pages", post(pages))
         .route("/v1/engine/apps/{id}/releases/{number}/check", post(check))
         .route("/v1/engine/apps/{id}/releases/{number}/exec", post(exec))
@@ -764,6 +770,13 @@ async fn as_it_runs(
         Some(_) => Some(true),
         None => None,
     };
+    let programs: Vec<Value> = match live.filter(|_| !project.stopped) {
+        Some(one) => state.studio.programs(&project.id, one.number).await,
+        None => Vec::new(),
+    }
+    .into_iter()
+    .map(|(name, running)| json!({ "name": name, "running": running }))
+    .collect();
     let database = mysql::find(&state.db, live.and_then(|one| one.database_id)).await?;
     let base = studio::domains::base_name(state, &project.slug).await;
     let opens = base.as_ref().filter(|base| base.opens());
@@ -774,6 +787,7 @@ async fn as_it_runs(
     });
     Ok(json!({
         "running": running,
+        "programs": programs,
         "previewUrl": format!("/api/studio/projects/{}/preview/", project.id),
         "stagingUrl": staging_url,
         "base": base,
@@ -1584,6 +1598,7 @@ async fn stop_container(state: &AppState, project: &SandboxProject, number: u32)
         app: project.id.clone(),
         release: Some(number),
         except: None,
+        parts: false,
     };
     if let Err(error) = state.studio.client.call(&request).await {
         if error.code != "off" {
@@ -2517,6 +2532,7 @@ async fn run(
             image,
             database: database.as_ref().map(|one| one.place),
             port: input.port,
+            part: String::new(),
         };
         deploy::set_stage(&state, &project.id, number, "start").await;
         let started = deploy::start_and_check(&state, &project.id, number, &request, &health).await;
@@ -2537,6 +2553,111 @@ async fn run(
         [("port", port)],
     )
     .await
+}
+
+#[derive(Debug, Deserialize)]
+struct ProgramInput {
+    name: String,
+    command: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProgramsInput {
+    items: Vec<ProgramInput>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    limits: Option<Limits>,
+}
+
+/// POST …/programs: these are the app's background programs from now on, in
+/// the place of any other release's: each in a container like the release's
+/// own, which nobody reaches from outside and which starts again when it
+/// ends.
+async fn run_programs(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, number)): Path<(String, u32)>,
+    Json(input): Json<ProgramsInput>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    if input.items.len() > MAX_PROGRAMS {
+        return Err(bad(
+            "too_many_programs",
+            &format!("at most {MAX_PROGRAMS} background programs run beside an app"),
+        ));
+    }
+    let mut commands: BTreeMap<&str, String> = BTreeMap::new();
+    for one in &input.items {
+        if !containers::valid_part(&one.name) || commands.contains_key(one.name.as_str()) {
+            return Err(bad(
+                "bad_program",
+                "give each program a name of its own: lower-case letters, digits and hyphens, at most 24",
+            ));
+        }
+        commands.insert(&one.name, clean_command(&one.command, true)?);
+    }
+    check_env(&input.env)?;
+    let limits = match input.limits {
+        Some(chosen) => check_app_limits(chosen, Host::read())?,
+        None => crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+    };
+    let busy = hold(&state, &project).await?;
+    owner_of(&state, &project).await?;
+    let release = release_of(&state, &project, number).await?;
+    usable(&release)?;
+    let running = state.studio.running_releases(&project.id).await;
+    if !running.contains(&number) {
+        return Err(conflict(
+            "not_running",
+            "programs run beside a release's server: run that first",
+        ));
+    }
+    // What the server was given: the same image, the same database.
+    let database = mysql::find(&state.db, release.database_id).await?;
+    let started = async {
+        let none = |why: String| (String::new(), why);
+        let env = with_database(&state, input.env, database.as_ref()).map_err(none)?;
+        let programs: Vec<(&str, Request)> = commands
+            .into_iter()
+            .map(|(name, command)| {
+                let request = Request::Run {
+                    app: project.id.clone(),
+                    release: number,
+                    command,
+                    env: env.clone(),
+                    limits,
+                    image: release.image.clone(),
+                    database: database.as_ref().map(|one| one.place),
+                    port: None,
+                    part: name.to_string(),
+                };
+                (name, request)
+            })
+            .collect();
+        deploy::start_programs(&state, &project.id, number, &programs).await
+    }
+    .await;
+    drop(busy);
+    let (program, result) = match started {
+        Ok(()) => (Value::Null, Ok(())),
+        Err((name, why)) if name.is_empty() => (Value::Null, Err(why)),
+        Err((name, why)) => (name.into(), Err(why)),
+    };
+    step_with(&state, &project, number, result, [("program", program)]).await
+}
+
+/// GET …/programs: the release's background programs, and how they do.
+async fn list_programs(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, number)): Path<(String, u32)>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    release_of(&state, &project, number).await?;
+    let items = deploy::programs(&state, &project.id, number)
+        .await
+        .map_err(|why| conflict("unavailable", &why))?;
+    Ok(Json(json!({ "items": items })).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2867,6 +2988,9 @@ async fn add_to_log(
 #[derive(Debug, Deserialize)]
 struct LinesQuery {
     lines: Option<u32>,
+    /// A background program; without it the release's own output.
+    #[serde(default)]
+    program: String,
 }
 
 async fn output(
@@ -2878,7 +3002,8 @@ async fn output(
     let project = engine_app(&state, &app, &id).await?;
     release_of(&state, &project, number).await?;
     let lines = query.lines.unwrap_or(200).clamp(1, MAX_LINES);
-    let lines = state.studio.logs(&project.id, number, lines).await;
+    let of = &query.program;
+    let lines = state.studio.logs_of(&project.id, number, of, lines).await;
     Ok(Json(json!({ "lines": lines })).into_response())
 }
 

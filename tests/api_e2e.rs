@@ -10558,7 +10558,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -12467,7 +12467,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13827,7 +13827,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -14456,22 +14456,29 @@ async fn host_api_16_makes_apps_of_its_own_and_passes_them_on() {
 /// that answers there.
 type Running = std::collections::BTreeMap<(String, u32), (u16, tokio::task::AbortHandle)>;
 
+/// The background programs that "run" beside them: app, release and name, and
+/// whether it stays up.
+type Programs = std::collections::BTreeMap<(String, u32, String), bool>;
+
 /// RAST's Docker worker as far as web apps go, without Docker: it notes what
 /// it is asked, and a release that runs is a small web server in this
 /// process. `serve TEXT` answers every path with TEXT, `own PORT TEXT` does so
 /// once it is reached on that port, `exit` ends at once, `sleep MS` takes that
 /// long, and any other command works when it is a build or runs in a release,
-/// except `false`.
+/// except `false`. A background program runs, but for `exit`: that one is
+/// started again and again.
 fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let socket = rast::studio::containers::control_socket(&server.state.config.worker_socket);
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind the worker");
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let running = std::sync::Arc::new(std::sync::Mutex::new(Running::new()));
+    let programs = std::sync::Arc::new(std::sync::Mutex::new(Programs::new()));
     let notes = asked.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (asked, running) = (notes.clone(), running.clone());
+            let programs = programs.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
@@ -14489,12 +14496,34 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                         }
                         stays
                     });
+                    let mut programs = programs.lock().unwrap();
+                    programs.retain(|(of, number, _), _| *of != app || keep(*number));
                 };
                 if let Some(ms) = command.strip_prefix("sleep ") {
                     let ms = ms.parse().unwrap();
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 }
                 let mut answer = match request["do"].as_str().unwrap() {
+                    "run" if request["part"].is_string() => {
+                        let part = request["part"].as_str().unwrap().to_string();
+                        let stays = command != "exit";
+                        let mut programs = programs.lock().unwrap();
+                        programs.insert((app, release.unwrap(), part), stays);
+                        json!({})
+                    }
+                    "programs" => {
+                        let programs = programs.lock().unwrap();
+                        let of = programs
+                            .iter()
+                            .filter(|((of, number, _), _)| *of == app && Some(*number) == release);
+                        let all: Vec<Value> = of
+                            .map(|((_, _, name), stays)| {
+                                let (restarts, code) = if *stays { (0, 0) } else { (3, 1) };
+                                json!({"name": name, "running": stays, "restarts": restarts, "code": code})
+                            })
+                            .collect();
+                        json!({ "programs": all })
+                    }
                     "run" => {
                         let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         let port = web.local_addr().unwrap().port();
@@ -14544,12 +14573,24 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                             .map(|((app, release), (port, _))| {
                                 json!({"app": app, "release": release, "running": true, "port": port})
                             })
+                            .chain(programs.lock().unwrap().iter().map(
+                                |((app, release, part), stays)| {
+                                    json!({"app": app, "release": release, "running": stays, "part": part})
+                                },
+                            ))
                             .collect();
                         json!({ "containers": containers })
                     }
                     "keep" => {
                         let also = request["also"].as_u64().map(|n| n as u32);
                         stop(&|number| Some(number) == release || Some(number) == also);
+                        json!({})
+                    }
+                    "stop" if request["parts"] == true => {
+                        let mut programs = programs.lock().unwrap();
+                        programs.retain(|(of, number, _), _| {
+                            *of != app || release.is_some_and(|one| one != *number)
+                        });
                         json!({})
                     }
                     "stop" => {
@@ -14614,7 +14655,10 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                     "exec" => {
                         json!({"success": command != "false", "output": format!("ran {command}\n")})
                     }
-                    "logs" => json!({"lines": ["its last line"]}),
+                    "logs" => match request["part"].as_str() {
+                        Some(part) => json!({"lines": [format!("the last line of {part}")]}),
+                        None => json!({"lines": ["its last line"]}),
+                    },
                     "image-sizes" => json!({"bytes": 700}),
                     _ => json!({}),
                 };
@@ -14756,7 +14800,7 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
     let admin = server.login("admin", ADMIN_PASSWORD).await;
     let pro = engine_provider(&server, &admin).await;
     let (_, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
 
     // What App Center brings to apps without an image of their own.
     for (id, kind, version) in [
@@ -15013,6 +15057,130 @@ async fn host_api_24_finds_the_port_an_app_listens_on() {
     assert_eq!(body["app"]["liveRelease"], number, "{body}");
     let page = visit(&server, "/app/shop/").await.1;
     assert!(page.contains("from its own port"), "{page}");
+}
+
+#[tokio::test]
+async fn host_api_25_runs_programs_beside_a_release() {
+    let server = TestServer::start().await;
+    let asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let (id, one) = planned_app(&server, &pro, &[("server.js", "1")]).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let ask = async |number: u64, step: &str, input: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/{step}");
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    let get = async |path: &str| -> Value {
+        let uri = format!("{app}{path}");
+        host_call(&server, &pro, "GET", &uri, None).await.1
+    };
+    let program = |name: &str, command: &str| json!({"name": name, "command": command});
+
+    // They belong to a server that runs.
+    let queue = json!({"items": [program("queue", "php artisan queue:work")]});
+    let (status, body) = ask(one, "programs", queue.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_running");
+    let run = json!({"command": "serve one", "image": "dockerfile"});
+    let (_, body) = ask(one, "run", run).await;
+    assert_eq!(body["ok"], true, "{body}");
+    for (items, code) in [
+        (json!([program("../x", "a")]), "bad_program"),
+        (json!([program("a", "a"), program("a", "b")]), "bad_program"),
+        (json!([program("a", " ")]), "bad_command"),
+        (
+            Value::from_iter((0..9).map(|n| program(&format!("p{n}"), "a"))),
+            "too_many_programs",
+        ),
+    ] {
+        let (status, body) = ask(one, "programs", json!({ "items": items })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], code, "{body}");
+    }
+
+    // One that ends at once says why, and takes the others with it.
+    let both = json!({"items": [program("queue", "work"), program("mail", "exit")]});
+    let (status, body) = ask(one, "programs", both).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["ok"], &body["program"]),
+        (&json!(false), &json!("mail"))
+    );
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("`mail` stopped right after it started"),
+        "{error}"
+    );
+    assert!(error.contains("the last line of mail"), "{error}");
+    assert_eq!(
+        get(&format!("/releases/{one}/programs")).await["items"],
+        json!([])
+    );
+
+    // Those that stay up, with what the app itself is given.
+    let input = json!({
+        "items": [program("queue", "php artisan queue:work"), program("clock", "tick")],
+        "env": {"API_KEY": "hunter2"},
+    });
+    let (status, body) = ask(one, "programs", input).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let started: Vec<Value> = asked.lock().unwrap().clone();
+    let queue = started.iter().rfind(|one| one["part"] == "queue").unwrap();
+    assert_eq!(queue["do"], "run", "{queue}");
+    assert_eq!(queue["command"], "php artisan queue:work");
+    assert_eq!(queue["env"]["API_KEY"], "hunter2");
+    assert_eq!(queue["image"], "dockerfile");
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{app}/live"),
+        Some(json!({"release": one})),
+    )
+    .await;
+    assert_eq!(body["app"]["liveRelease"], one, "{body}");
+    let now = get("").await["now"].clone();
+    assert_eq!(now["running"], true, "{now}");
+    assert_eq!(
+        now["programs"],
+        json!([{"name": "clock", "running": true}, {"name": "queue", "running": true}])
+    );
+    let items = get(&format!("/releases/{one}/programs")).await["items"].clone();
+    assert_eq!(
+        items[0],
+        json!({"name": "clock", "running": true, "restarts": 0, "code": 0})
+    );
+    let said = get(&format!("/releases/{one}/output?program=queue")).await;
+    assert_eq!(said["lines"], json!(["the last line of queue"]));
+    assert!(visit(&server, "/app/shop/").await.1.contains("one"));
+
+    // Another release's take their place, and its server goes on.
+    let two = engine_release(&server, &pro, &id, &[("server.js", "2")]).await;
+    ask(two, "run", json!({"command": "serve two"})).await;
+    let (_, body) = ask(
+        two,
+        "programs",
+        json!({"items": [program("queue", "work")]}),
+    )
+    .await;
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(
+        get(&format!("/releases/{one}/programs")).await["items"],
+        json!([])
+    );
+    assert!(visit(&server, "/app/shop/").await.1.contains("one"));
+
+    // A stop ends all of it.
+    host_call(&server, &pro, "POST", &format!("{app}/stop"), None).await;
+    assert_eq!(
+        get(&format!("/releases/{two}/programs")).await["items"],
+        json!([])
+    );
 }
 
 #[tokio::test]

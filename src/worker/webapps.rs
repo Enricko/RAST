@@ -45,9 +45,9 @@ use crate::{
     server_mysql::Place,
     studio::{
         containers::{
-            app_dir, check_env, control_socket, log_line, release_dir, valid_app, ImageFrom,
-            ImageOutput, Listed, Request, APP_MOUNT, APP_PORT, BUILD_TIMEOUT, DATA_MOUNT,
-            EXEC_TIMEOUT, MAX_COMMAND,
+            app_dir, check_env, control_socket, log_line, release_dir, valid_app, valid_part,
+            ImageFrom, ImageOutput, Listed, Program, Request, APP_MOUNT, APP_PORT, BUILD_TIMEOUT,
+            DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
         },
         images, mysql,
         plan::{DOCKERFILE, LANGUAGE_IMAGES},
@@ -63,6 +63,8 @@ pub(super) const NETWORK: &str = "rast-web";
 const LABEL: &str = "rast.web";
 const LABEL_APP: &str = "rast.web.app";
 const LABEL_RELEASE: &str = "rast.web.release";
+/// The background program that runs in it, beside the release's own.
+const LABEL_PART: &str = "rast.web.part";
 /// Whose app it is: two RASTs on one server leave each other's alone.
 const LABEL_DATA: &str = "rast.web.data";
 /// The longest request line.
@@ -231,6 +233,15 @@ fn container(app: &str, release: u32) -> String {
     format!("rast-web-{app}-{release}")
 }
 
+/// The container of a release's background program `part`; of the release
+/// itself when that is empty.
+fn container_of(app: &str, release: u32, part: &str) -> String {
+    match part {
+        "" => container(app, release),
+        part => format!("{}-p-{part}", container(app, release)),
+    }
+}
+
 /// What a release's container has to be before a shell is opened in it:
 /// the one RAST made, as RAST makes it. One of that name made otherwise
 /// could reach more of the server than the app does.
@@ -382,6 +393,8 @@ struct Spec<'a> {
     data_dir: &'a Path,
     app: &'a str,
     release: u32,
+    /// The background program it is; empty: the release's own container.
+    part: &'a str,
     folders: &'a Folders,
     runtimes: Option<(&'a Path, &'a Path)>,
     /// Names only: the values go to the Docker command's environment, so
@@ -402,11 +415,12 @@ struct Spec<'a> {
 
 /// How a release's container is started.
 #[derive(Default)]
-struct How {
+struct How<'a> {
     build: bool,
     tests: bool,
     database: Option<Place>,
     port: Option<u16>,
+    part: &'a str,
 }
 
 /// Fetch the branch's newest commit into the release: its files in
@@ -464,7 +478,12 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
         NETWORK,
         "--init",
         "--restart",
-        "no",
+        // A release proves itself first ([`Request::Keep`]).
+        if spec.part.is_empty() {
+            "no"
+        } else {
+            "unless-stopped"
+        },
         "-e",
         "LANG=C.UTF-8",
         "-e",
@@ -500,11 +519,15 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
             "max-size=5m",
             "--log-opt",
             "max-file=2",
-            "--publish",
-            &format!("127.0.0.1::{}", spec.port.unwrap_or(port)),
             "-e",
             &format!("HOME={DATA_MOUNT}"),
         ]));
+        if spec.part.is_empty() {
+            let to = format!("127.0.0.1::{}", spec.port.unwrap_or(port));
+            run.extend(args(&["--publish", &to]));
+        } else {
+            run.extend(args(&["--label", &format!("{LABEL_PART}={}", spec.part)]));
+        }
         if !spec.env.contains(&"NODE_ENV") {
             run.extend(args(&["-e", "NODE_ENV=production"]));
         }
@@ -604,11 +627,24 @@ fn parse_listed(line: &str) -> Option<Listed> {
     let release = parts.next()?.parse().ok()?;
     let running = parts.next()? == "running";
     let port = parts.next().and_then(published_port);
+    let part = parts.next().unwrap_or_default().to_string();
     valid_app(&app).then_some(Listed {
         app,
         release,
         running,
         port,
+        part,
+    })
+}
+
+/// A line of [`PROGRAM_FORMAT`].
+fn parse_program(line: &str) -> Option<Program> {
+    let mut parts = line.split('\t');
+    Some(Program {
+        name: parts.next().filter(|name| valid_part(name))?.to_string(),
+        running: parts.next()? == "true",
+        restarts: parts.next()?.parse().ok()?,
+        code: parts.next()?.trim().parse().ok()?,
     })
 }
 
@@ -997,16 +1033,20 @@ impl WebApps {
         command: &str,
         env: &BTreeMap<String, String>,
         limits: Limits,
-        how: How,
+        how: How<'_>,
     ) -> Result<(bool, String), Refusal> {
         let How {
             build,
             tests,
             database,
             port,
+            part,
         } = how;
+        if !part.is_empty() && !valid_part(part) {
+            return Err(Refusal::new("invalid", "not a program's name"));
+        }
         // Only an image of its own may run without a command: its own.
-        let own_command = image == DOCKERFILE && !build;
+        let own_command = image == DOCKERFILE && !build && part.is_empty();
         if (command.trim().is_empty() && !own_command)
             || command.len() > MAX_COMMAND
             || command.contains('\0')
@@ -1026,7 +1066,7 @@ impl WebApps {
         self.network().await?;
         let name = match build {
             true => format!("{}-build", container(app, release)),
-            false => container(app, release),
+            false => container_of(app, release, part),
         };
         let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
         let runtimes = self.sandbox.runtimes();
@@ -1035,6 +1075,7 @@ impl WebApps {
             data_dir: &self.data_dir,
             app,
             release,
+            part,
             folders: &folders,
             runtimes: runtimes
                 .as_ref()
@@ -1278,7 +1319,7 @@ impl WebApps {
 
     async fn list(&self) -> Result<Vec<Listed>, Refusal> {
         let format = format!(
-            "{{{{.Label \"{LABEL_APP}\"}}}}\t{{{{.Label \"{LABEL_RELEASE}\"}}}}\t{{{{.State}}}}\t{{{{.Ports}}}}"
+            "{{{{.Label \"{LABEL_APP}\"}}}}\t{{{{.Label \"{LABEL_RELEASE}\"}}}}\t{{{{.State}}}}\t{{{{.Ports}}}}\t{{{{.Label \"{LABEL_PART}\"}}}}"
         );
         let output = self
             .sandbox
@@ -1419,13 +1460,45 @@ impl WebApps {
         }))
     }
 
-    async fn end(&self, name: &str) {
+    /// Docker stops all of them at the same time.
+    async fn end(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
         let grace = STOP_GRACE.to_string();
-        let _ = self
+        let words = |first: &[&str]| {
+            let mut words = args(first);
+            words.extend(names.iter().map(OsString::from));
+            words
+        };
+        let stop = words(&["stop", "-t", &grace]);
+        let _ = self.sandbox.docker(stop, QUICK).await;
+        let _ = self.sandbox.docker(words(&["rm", "-f"]), QUICK).await;
+    }
+
+    /// The background programs of a release, and how they do.
+    async fn programs(&self, app: &str, release: u32) -> Result<Vec<Program>, Refusal> {
+        let listed = self.list().await?;
+        let names: Vec<String> = listed
+            .iter()
+            .filter(|one| one.app == app && one.release == release && !one.part.is_empty())
+            .map(|one| container_of(app, release, &one.part))
+            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let format = format!(
+            "{{{{index .Config.Labels \"{LABEL_PART}\"}}}}\t{{{{.State.Running}}}}\t{{{{.RestartCount}}}}\t{{{{.State.ExitCode}}}}"
+        );
+        let mut inspect = args(&["container", "inspect", "--format", &format]);
+        inspect.extend(names.iter().map(OsString::from));
+        let output = self
             .sandbox
-            .docker(args(&["stop", "-t", &grace, name]), QUICK)
-            .await;
-        let _ = self.sandbox.docker(args(&["rm", "-f", name]), QUICK).await;
+            .docker(inspect, QUICK)
+            .await
+            .map_err(unavailable)?;
+        // One that is gone since is left out.
+        Ok(output.stdout.lines().filter_map(parse_program).collect())
     }
 
     async fn answer(&self, request: Request) -> Result<Value, Refusal> {
@@ -1463,6 +1536,7 @@ impl WebApps {
                 image,
                 database,
                 port,
+                part,
             } => {
                 let (ok, error) = self
                     .start_container(
@@ -1473,22 +1547,24 @@ impl WebApps {
                         How {
                             database,
                             port,
+                            part: &part,
                             ..How::default()
                         },
                     )
                     .await?;
                 if !ok {
-                    let _ = self
-                        .sandbox
-                        .docker(args(&["rm", "-f", &container(&app, release)]), QUICK)
-                        .await;
+                    let name = container_of(&app, release, &part);
+                    let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
                     return Err(unavailable(format!("could not start the app: {error}")));
+                }
+                if !part.is_empty() {
+                    return Ok(json!({}));
                 }
                 let port = self
                     .list()
                     .await?
                     .into_iter()
-                    .find(|listed| listed.app == app && listed.release == release)
+                    .find(|one| one.app == app && one.release == release && one.part.is_empty())
                     .and_then(|listed| listed.port);
                 Ok(json!({ "port": port }))
             }
@@ -1508,11 +1584,16 @@ impl WebApps {
                 if !kept.success {
                     return Err(unavailable(stderr_summary(&kept)));
                 }
-                for other in self.list().await? {
-                    if other.app == app && other.release != release && Some(other.release) != also {
-                        self.end(&container(&app, other.release)).await;
-                    }
-                }
+                let others: Vec<String> = self
+                    .list()
+                    .await?
+                    .iter()
+                    .filter(|one| {
+                        one.app == app && one.release != release && Some(one.release) != also
+                    })
+                    .map(|one| container_of(&app, one.release, &one.part))
+                    .collect();
+                self.end(&others).await;
                 tracing::info!(%app, release, "a web app's release is live");
                 Ok(json!({}))
             }
@@ -1520,18 +1601,24 @@ impl WebApps {
                 app,
                 release,
                 except,
+                parts,
             } => {
                 if !valid_app(&app) {
                     return Err(Refusal::new("invalid", "not a web app"));
                 }
-                for listed in self.list().await? {
-                    if listed.app == app
-                        && release.is_none_or(|only| only == listed.release)
-                        && Some(listed.release) != except
-                    {
-                        self.end(&container(&app, listed.release)).await;
-                    }
-                }
+                let all: Vec<String> = self
+                    .list()
+                    .await?
+                    .iter()
+                    .filter(|one| {
+                        one.app == app
+                            && release.is_none_or(|only| only == one.release)
+                            && Some(one.release) != except
+                            && (!parts || !one.part.is_empty())
+                    })
+                    .map(|one| container_of(&app, one.release, &one.part))
+                    .collect();
+                self.end(&all).await;
                 Ok(json!({}))
             }
             Request::Exec {
@@ -1605,12 +1692,19 @@ impl WebApps {
                 url,
                 branch,
             } => self.git(&app, release, &url, &branch).await,
+            Request::Programs { app, release } => {
+                if !valid_app(&app) {
+                    return Err(Refusal::new("invalid", "not a web app"));
+                }
+                Ok(json!({"programs": self.programs(&app, release).await?}))
+            }
             Request::Logs {
                 app,
                 release,
                 lines,
+                part,
             } => {
-                if !valid_app(&app) {
+                if !valid_app(&app) || !(part.is_empty() || valid_part(&part)) {
                     return Err(Refusal::new("invalid", "not a web app"));
                 }
                 let lines = lines.clamp(1, 2000);
@@ -1622,7 +1716,7 @@ impl WebApps {
                             "--timestamps",
                             "--tail",
                             &lines.to_string(),
-                            &container(&app, release),
+                            &container_of(&app, release, &part),
                         ]),
                         QUICK,
                     )
@@ -1812,6 +1906,7 @@ mod tests {
                 data_dir: Path::new("/d"),
                 app: APP,
                 release: 2,
+                part: "",
                 folders: &found,
                 runtimes: None,
                 env: vec!["DB_PASSWORD"],
@@ -1861,6 +1956,7 @@ mod tests {
             tests: false,
             database: Some(&socket_dir),
             port: None,
+            part: "",
         })
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -1907,6 +2003,7 @@ mod tests {
                 data_dir: Path::new("/d"),
                 app: APP,
                 release: 2,
+                part: "",
                 folders: &found,
                 runtimes: None,
                 env: vec![],
@@ -2067,6 +2164,7 @@ mod tests {
                 data_dir: Path::new("/d"),
                 app: APP,
                 release: 2,
+                part: "",
                 folders: &found,
                 runtimes: Some((Path::new("/rt/bin"), Path::new("/rt/runtimes"))),
                 env: vec![],
@@ -2112,6 +2210,78 @@ mod tests {
         assert!(ruby.contains("--read-only") && ruby.contains("target=/app"));
         assert!(!ruby.contains("PATH=") && !ruby.contains("composer()"));
         assert!(!ruby.contains("--publish") && ruby.contains("/bin/bash -c"));
+    }
+
+    #[test]
+    fn a_program_runs_beside_its_release() {
+        let base = Path::new("/d/webapps/x");
+        let found = Folders {
+            app: base.join("releases/2/app"),
+            release: base.join("releases/2"),
+            data: base.join("data"),
+            cache: base.join("cache"),
+            uid: 993,
+            gid: 980,
+        };
+        let args: Vec<String> = run_args(Spec {
+            name: &container_of(APP, 2, "queue"),
+            data_dir: Path::new("/d"),
+            app: APP,
+            release: 2,
+            part: "queue",
+            folders: &found,
+            runtimes: None,
+            env: vec!["API_KEY"],
+            limits: Limits::NONE,
+            image: "rast-web-x:2",
+            flavor: Flavor::Built { port: 3000 },
+            command: "php artisan queue:work",
+            build: false,
+            tests: false,
+            database: None,
+            port: None,
+        })
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        let line = args.join(" ");
+        for part in [
+            &format!("--name rast-web-{APP}-2-p-queue"),
+            "--label rast.web.part=queue",
+            "--label rast.web.release=2",
+            "--detach",
+            "--restart unless-stopped",
+            "--user 993:980",
+            "--cap-drop ALL",
+            "-e API_KEY",
+            "target=/data",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        // Nobody reaches it from outside.
+        assert!(!line.contains("--publish"), "{line}");
+        assert!(line.ends_with("rast-web-x:2 /bin/sh -c php artisan queue:work"));
+
+        for name in ["queue", "mail-2", "a"] {
+            assert!(valid_part(name), "{name}");
+        }
+        for name in ["", "-a", "a b", "Queue", "../x", "a_b", &"a".repeat(25)] {
+            assert!(!valid_part(name), "{name}");
+        }
+        let read = |line: &str| parse_listed(&format!("{APP}\t{line}")).unwrap();
+        let queue = read("3\trunning\t\tqueue");
+        assert_eq!((queue.part.as_str(), queue.running), ("queue", true));
+        assert!(!read("3\trestarting\t\tqueue").running);
+        assert_eq!(read("3\trunning\t127.0.0.1:5000->8080/tcp\t").part, "");
+        assert_eq!(
+            parse_program("queue\ttrue\t2\t1"),
+            Some(Program {
+                name: "queue".into(),
+                running: true,
+                restarts: 2,
+                code: 1
+            })
+        );
     }
 
     #[test]
