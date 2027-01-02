@@ -25,7 +25,7 @@
 //! | POST | `/v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new app of an active administrator, at `/app/<slug>/`; `folder` as File Station names it, one the owner may read |
 //! | GET | `/v1/engine/apps/{id}` | `{app, releases:[release], domains:[domain], now}` (the newest 30 releases first). `now` (17) is what RAST knows of the app as it runs: `running` (whether the live release answers; null while nothing is live), `previewUrl` and `stagingUrl` (the live and the staged release for administrators, in a window of RAST's), `base` and `baseUrl` (its name under the server's base domain: `{domain, state, taken}`), `database` (the live release's: `{server, name, user}`) |
 //! | GET | `/v1/engine/apps/{id}/env` | (17) `{given, files}`: the variables RAST adds for the live release's database, and the `.env` files of its folder, or of the release its repository's files are in, as Web Apps shows them |
-//! | GET | `/v1/engine/apps/{id}/disk` | (17) `{bytes}`: what its releases and data use |
+//! | GET | `/v1/engine/apps/{id}/disk` | (17) `{bytes}`: what its releases and data use; (24) `images`: what the images made for it take, each layer once (null while RAST cannot tell) |
 //! | PATCH | `/v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}` |
 //! | DELETE | `/v1/engine/apps/{id}` | `{deleted: true}`: its containers, releases, images, data and domains go, and its database users; its databases stay |
 //! | POST | `/v1/engine/apps/{id}/adopt` | `{by?}` → `{app, settings, variables}`: the package runs the app from now on; `settings` are those Web Apps kept (build, start, pages, tests, health check, before live, kept paths, promote, folder, repository, database) and `variables` its variables, for the package to keep. 409 `run_by_other` while another installed package runs it |
@@ -789,15 +789,23 @@ async fn env_files(
         .into_response())
 }
 
-/// GET …/disk: what its releases and data use.
+/// GET …/disk: what its releases and data use, and its images.
 async fn disk(
     State(state): State<AppState>,
     Extension(app): Extension<Arc<App>>,
     Path(id): Path<String>,
 ) -> Answer {
     let project = engine_app(&state, &app, &id).await?;
-    let bytes = deploy::disk_used(&state, &project.id).await;
-    Ok(Json(json!({ "bytes": bytes })).into_response())
+    let request = Request::ImageSizes {
+        app: project.id.clone(),
+    };
+    let (bytes, images) = tokio::join!(
+        deploy::disk_used(&state, &project.id),
+        state.studio.client.call(&request)
+    );
+    // A helper that is away says nothing about the images.
+    let images = images.map_or(Value::Null, |mut sizes| sizes["bytes"].take());
+    Ok(Json(json!({ "bytes": bytes, "images": images })).into_response())
 }
 
 fn check_app_limits(limits: Limits, host: Host) -> Result<Limits, Refusal> {

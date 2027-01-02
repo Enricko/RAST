@@ -955,7 +955,7 @@ RAST serves itself), and goes live:
 | `POST /v1/engine/apps/{id}/live` | `{release, others?}` → `{app}`: people get this release from now on. `others: "keep"` leaves the other releases running, for going back quickly: send it again without `others` once this one proved itself. The others then stop, except a staged one, and this one also starts again with the server. 409 `not_ready` before it ran or its pages were found, `not_running`, `failed`, `no_files` |
 | `GET /v1/engine/apps/{id}/folder` | `{fingerprint}`, as from `/v1/webapps/{id}/folder` |
 | `GET /v1/engine/apps/{id}/env` | (`hostApi` 17) `{given, files}`: the variables RAST adds for the live release's database, and the project's `.env` files, as Web Apps shows them |
-| `GET /v1/engine/apps/{id}/disk` | (`hostApi` 17) `{bytes}`: what its releases and its data use |
+| `GET /v1/engine/apps/{id}/disk` | (`hostApi` 17) `{bytes}`: what its releases and its data use; (`hostApi` 24) `images`: what the images made for it take, each layer once, or `null` while RAST cannot tell |
 | `GET /v1/engine/mysql?ownerId=` | the MySQL servers an app of this administrator may use, with their databases |
 | `POST /v1/engine/apps/{id}/domains` | `{domain, record?}` → `{app, domains}`: adds a domain and checks it; `record: true` makes its DNS record too when RAST has a Cloudflare token (`recordMade`, or `recordError`) |
 | `POST /v1/engine/apps/{id}/domains/{domain}/check` | `{app, domains}` after a new check |

@@ -214,6 +214,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release: Option<u32>,
     },
+    /// What the images made for the app take on the disk: `{bytes}`.
+    ImageSizes { app: String },
     /// Fetch a public repository's branch into the release: its files to
     /// the release's `source` folder, its commit to `source.commit`, and
     /// what Git says to the build log: `{success, error}`.

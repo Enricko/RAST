@@ -10,7 +10,7 @@
 //! port of this server's loopback address, which RAST serves.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -367,6 +367,14 @@ fn bound_port(text: &str) -> Option<u16> {
     bindings
         .keys()
         .find_map(|key| key.strip_suffix("/tcp")?.parse().ok())
+}
+
+/// What the layers in these histories take (when each was made, its size in
+/// bytes and its command, with tabs between): images of one app share most.
+fn layers_size(histories: &str) -> u64 {
+    let layers: BTreeSet<&str> = histories.lines().collect();
+    let size = |line: &&str| line.split('\t').nth(1)?.trim().parse::<u64>().ok();
+    layers.iter().filter_map(size).sum()
 }
 
 struct Spec<'a> {
@@ -876,8 +884,8 @@ impl WebApps {
         ]
     }
 
-    /// Remove the images a release's Dockerfile made, or all of the app's.
-    async fn drop_images(&self, app: &str, release: Option<u32>) -> Result<Value, Refusal> {
+    /// The images made for a release, or for all of the app's.
+    async fn images_of(&self, app: &str, release: Option<u32>) -> Result<Vec<String>, Refusal> {
         if !valid_app(app) {
             return Err(Refusal::new("invalid", "not a web app"));
         }
@@ -902,15 +910,48 @@ impl WebApps {
             .docker(list, QUICK)
             .await
             .map_err(unavailable)?;
-        let mut ids: Vec<&str> = found.stdout.split_whitespace().collect();
+        if !found.success {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<String> = found
+            .stdout
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
         ids.sort_unstable();
         ids.dedup();
-        if found.success && !ids.is_empty() {
+        Ok(ids)
+    }
+
+    /// Remove the images a release's Dockerfile made, or all of the app's.
+    async fn drop_images(&self, app: &str, release: Option<u32>) -> Result<Value, Refusal> {
+        let ids = self.images_of(app, release).await?;
+        if !ids.is_empty() {
             let mut remove = args(&["image", "rm", "--force"]);
             remove.extend(ids.iter().map(OsString::from));
             let _ = self.sandbox.docker(remove, QUICK).await;
         }
         Ok(json!({}))
+    }
+
+    /// What the app's images take on the disk, each layer once.
+    async fn image_sizes(&self, app: &str) -> Result<Value, Refusal> {
+        let mut layers = String::new();
+        for id in self.images_of(app, None).await? {
+            let format = "{{.CreatedAt}}\t{{.Size}}\t{{.CreatedBy}}";
+            let history = args(&[
+                "image",
+                "history",
+                "--no-trunc",
+                "--human=false",
+                "--format",
+                format,
+                &id,
+            ]);
+            let said = self.sandbox.docker(history, QUICK).await;
+            layers.push_str(&said.map_err(unavailable)?.stdout);
+        }
+        Ok(json!({ "bytes": layers_size(&layers) }))
     }
 
     /// The apps' own network, where containers do not reach each other.
@@ -1557,6 +1598,7 @@ impl WebApps {
                 Ok(json!({"published": bound_port(&bound.stdout), "ports": ports}))
             }
             Request::DropImages { app, release } => self.drop_images(&app, release).await,
+            Request::ImageSizes { app } => self.image_sizes(&app).await,
             Request::Git {
                 app,
                 release,
@@ -1888,6 +1930,18 @@ mod tests {
         let bound = r#"{"8000/tcp":[{"HostIp":"127.0.0.1","HostPort":""}]}"#;
         assert_eq!(bound_port(bound), Some(8000));
         assert_eq!(bound_port("null"), None);
+    }
+
+    #[test]
+    fn a_layer_that_two_images_share_counts_once() {
+        let base = "2027-01-01T00:00:00Z\t100\tFROM base\n";
+        let (one, two) = (
+            format!("2027-01-02T00:00:00Z\t7\tCOPY . /app\n{base}"),
+            format!("2027-01-03T00:00:00Z\t7\tCOPY . /app\n{base}"),
+        );
+        assert_eq!(layers_size(&one), 107);
+        assert_eq!(layers_size(&(one + &two)), 114);
+        assert_eq!(layers_size("Error: no such image"), 0);
     }
 
     #[test]

@@ -14601,6 +14601,7 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                         json!({"success": command != "false", "output": format!("ran {command}\n")})
                     }
                     "logs" => json!({"lines": ["its last line"]}),
+                    "image-sizes" => json!({"bytes": 700}),
                     _ => json!({}),
                 };
                 answer["ok"] = json!(true);
@@ -14681,6 +14682,8 @@ async fn host_api_17_says_what_rast_knows_of_an_app_as_it_runs() {
     assert_eq!(body["now"]["running"], true, "{body}");
     let (_, body) = get(format!("{app}/disk")).await;
     assert!(body["bytes"].as_u64().unwrap() > 5000, "{body}");
+    // Nobody can tell RAST about its images here.
+    assert_eq!(body["images"], Value::Null, "{body}");
     host_call(&server, &pro, "POST", &format!("{app}/stop"), None).await;
     let (_, body) = get(app.clone()).await;
     assert_eq!(body["now"]["running"], Value::Null, "{body}");
@@ -14876,6 +14879,10 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "no_dockerfile");
     }
+    // What was built counts on the disk.
+    let disk = format!("/v1/engine/apps/{id}/disk");
+    let (_, body) = host_call(&server, &pro, "GET", &disk, None).await;
+    assert_eq!(body["images"], 700, "{body}");
 }
 
 #[tokio::test]
