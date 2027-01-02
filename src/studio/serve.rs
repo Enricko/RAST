@@ -165,7 +165,8 @@ async fn serve_release(
             return (StatusCode::NOT_FOUND, "file not found").into_response();
         }
         let root = dir.join(&live.public_dir);
-        return serve_static_from_dir(&dir, &root, subpath, site.base()).await;
+        let page = !asked_by_a_script(request.headers());
+        return serve_static_from_dir(&dir, &root, subpath, site.base(), page).await;
     }
     let serving = &live.serving;
     let path = format!("/{}", subpath.trim_start_matches('/'));
@@ -190,7 +191,8 @@ async fn serve_release(
                 _ => None,
             };
             if let Some(file) = file {
-                return send_page(&file, &root, site.base()).await;
+                let page = !asked_by_a_script(request.headers());
+                return send_page(&file, &root, site.base(), page).await;
             }
         }
     }
@@ -273,16 +275,24 @@ fn opens_a_page(headers: &HeaderMap) -> bool {
     }
 }
 
+/// Whether a script asks, which shows what it gets inside its own page.
+fn asked_by_a_script(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .is_some_and(|dest| dest == "empty")
+}
+
 /// Serve `subpath` from `root`, a folder of the project at `project_dir`.
 async fn serve_static_from_dir(
     project_dir: &Path,
     root: &Path,
     subpath: &str,
     base_prefix: &str,
+    page: bool,
 ) -> Response {
     let (found, root) = find_page(project_dir, root, subpath).await;
     match found {
-        Found::File(file) | Found::Page(file) => send_page(&file, &root, base_prefix).await,
+        Found::File(file) | Found::Page(file) => send_page(&file, &root, base_prefix, page).await,
         Found::Nothing(status, why) => (status, why).into_response(),
     }
 }
@@ -347,8 +357,9 @@ async fn find_page(project_dir: &Path, root: &Path, subpath: &str) -> (Found, Pa
     (found, canon_root)
 }
 
-/// A file of an app's pages, whose folder really is `canon_root`.
-async fn send_page(chosen: &Path, canon_root: &Path, base_prefix: &str) -> Response {
+/// A file of an app's pages, whose folder really is `canon_root`. `page`: a
+/// browser opens it, and no script asks.
+async fn send_page(chosen: &Path, canon_root: &Path, base_prefix: &str, page: bool) -> Response {
     let bytes = match tokio::fs::read(chosen).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::NOT_FOUND, "cannot read file").into_response(),
@@ -362,7 +373,7 @@ async fn send_page(chosen: &Path, canon_root: &Path, base_prefix: &str) -> Respo
         && matches!(mime.subtype().as_str(), "javascript" | "ecmascript");
 
     let body = if !base_prefix.is_empty() && is_html {
-        rewrite_html(&String::from_utf8_lossy(&bytes), base_prefix).into_bytes()
+        rewrite_html(&String::from_utf8_lossy(&bytes), base_prefix, page).into_bytes()
     } else if !base_prefix.is_empty() && is_css {
         rewrite_css(&String::from_utf8_lossy(&bytes), base_prefix).into_bytes()
     } else if !base_prefix.is_empty() && is_js {
@@ -438,6 +449,7 @@ where
         .flatten();
     let (parts, body) = request.into_parts();
     let is_head = parts.method == Method::HEAD;
+    let page = !asked_by_a_script(&parts.headers);
     let mut headers = to_app(&parts.headers, site);
     let host = parts
         .headers
@@ -516,7 +528,7 @@ where
                 {
                     let text = String::from_utf8_lossy(&bytes);
                     let rewritten = if media_type.as_deref() == Some("text/html") {
-                        rewrite_html(&text, base_prefix)
+                        rewrite_html(&text, base_prefix, page)
                     } else {
                         rewrite_css(&text, base_prefix)
                     };
@@ -698,7 +710,9 @@ fn prefix_path(url: &str, base_prefix: &str) -> Option<String> {
 /// Rewrite root-absolute URLs in an HTML page served under `base_prefix`
 /// (e.g. `/app/<slug>/` or `/api/studio/projects/<id>/preview/`), and inject
 /// `<base href="...">` when absent so relative paths also stay under the app.
-fn rewrite_html(html: &str, base_prefix: &str) -> String {
+/// `page`: it is one, and no part that a script puts into one, whose `<base>`
+/// is there already.
+fn rewrite_html(html: &str, base_prefix: &str, page: bool) -> String {
     if base_prefix.is_empty() {
         return html.to_string();
     }
@@ -908,7 +922,7 @@ fn rewrite_html(html: &str, base_prefix: &str) -> String {
         }
     }
 
-    if !has_base {
+    if page && !has_base {
         let base_tag = format!("<base href=\"{}\">", html_escape(base_prefix));
         let pos = head_insert_at.unwrap_or(0);
         out.insert_str(pos, &base_tag);
@@ -1578,7 +1592,7 @@ mod tests {
   </body>
 </html>"#;
 
-        let out = rewrite_html(html, "/app/web-cetaphil/");
+        let out = rewrite_html(html, "/app/web-cetaphil/", true);
         assert!(out.contains(r#"<head lang="en"><base href="/app/web-cetaphil/">"#));
         assert!(out.contains(r#"href="/app/web-cetaphil/favicon.svg""#));
         assert!(out.contains(r#"src="/app/web-cetaphil/assets/index-abc.js""#));
@@ -1601,7 +1615,7 @@ mod tests {
 
         // Existing `<base href="/">` is rewritten in place without inserting a second `<base>`.
         let with_base = r#"<html><head><base href="/"></head></html>"#;
-        let out_base = rewrite_html(with_base, "/api/studio/projects/1/preview/");
+        let out_base = rewrite_html(with_base, "/api/studio/projects/1/preview/", true);
         assert_eq!(
             out_base,
             r#"<html><head><base href="/api/studio/projects/1/preview/"></head></html>"#
@@ -1707,5 +1721,43 @@ var already = "/app/demo/icons.svg", ext = "//cdn.example/icons.svg";"#;
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains(r#"<base href="/app/demo/">"#), "{text}");
         assert!(text.contains(r#"src="/app/demo/build/app.js""#), "{text}");
+    }
+
+    /// Flask sends every text as HTML: a script that asked for one shows it
+    /// as it is.
+    #[tokio::test]
+    async fn what_a_script_asks_for_gets_no_base() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                let body = r#"<a href="/orders">3 orders</a>"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let ask = async |dest: &str| -> String {
+            let request = Request::builder()
+                .uri("/app/demo/part")
+                .header("sec-fetch-dest", dest)
+                .body(Body::empty())
+                .unwrap();
+            let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let site = Site::Path("/app/demo/".into());
+            let response = proxy(stream, "/part", request, &site, "https", None).await;
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+            String::from_utf8(bytes.unwrap().to_vec()).unwrap()
+        };
+        let links = r#"<a href="/app/demo/orders">3 orders</a>"#;
+        assert_eq!(ask("empty").await, links);
+        let page = format!(r#"<base href="/app/demo/">{links}"#);
+        assert_eq!(ask("document").await, page);
     }
 }
