@@ -1438,18 +1438,8 @@ impl WebApps {
         }
 
         let mut cpu_args: Vec<OsString> = Vec::new();
-        match limits.cpus {
-            Some(cpus) => {
-                let wanted = u64::from(cpus) * 1_000_000_000;
-                if current_cpus != wanted {
-                    cpu_args.extend(args(&["--cpus", &cpus.to_string()]));
-                }
-            }
-            None => {
-                if current_cpus != 0 {
-                    cpu_args.extend(args(&["--cpus", "0"]));
-                }
-            }
+        if let Some(cores) = cores_to_set(limits.cpus, current_cpus, host) {
+            cpu_args.extend(args(&["--cpus", &cores.to_string()]));
         }
 
         let mut memory_mode = "now";
@@ -1901,6 +1891,14 @@ fn answer_line(answer: Result<Value, Refusal>) -> String {
     line
 }
 
+/// The cores `docker update` is told when `now` (in billionths of one) is not
+/// what is wanted. No limit is all there are: it takes 0 as "as it is".
+fn cores_to_set(wanted: Option<u32>, now: u64, host: Host) -> Option<u32> {
+    let cores = wanted.unwrap_or(host.cpus);
+    let as_it_is = now == u64::from(cores) * 1_000_000_000 || wanted.is_none() && now == 0;
+    (!as_it_is).then_some(cores)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1928,6 +1926,21 @@ mod tests {
         std::fs::remove_dir(release.join("app")).unwrap();
         std::os::unix::fs::symlink("/etc", release.join("app")).unwrap();
         assert!(folders(dir.path(), APP, 1).is_err());
+    }
+
+    #[test]
+    fn no_limit_is_all_the_cores_there_are() {
+        let host = Host {
+            memory_mb: 8192,
+            cpus: 12,
+        };
+        let now = |cores: u64| cores * 1_000_000_000;
+        assert_eq!(cores_to_set(Some(2), now(0), host), Some(2));
+        assert_eq!(cores_to_set(Some(2), now(2), host), None);
+        // `docker update --cpus 0` changes nothing.
+        assert_eq!(cores_to_set(None, now(2), host), Some(12));
+        assert_eq!(cores_to_set(None, now(0), host), None);
+        assert_eq!(cores_to_set(None, now(12), host), None);
     }
 
     #[test]

@@ -45,6 +45,11 @@ this file by `scripts/changelog-section.sh`.
   program that writes now gets less of the processor instead, so it writes
   less, and the disk takes what is there at full speed. Making a container
   beside it takes less than half a second, once the disk has caught up.
+- **"No limit" gives an app all cores again at once** (`worker/webapps.rs`):
+  `docker update --cpus 0` changes nothing, so the old limit stayed until the
+  app's next start.
+- **What a script asks an app for gets no `<base>` of a page**
+  (`studio/serve.rs`), below `/app/<name>/`.
 - **Composer 2.11 installs again** (`packages/sandbox.rs`): App Center checks a
   tool in a sandbox where no program may make memory executable. PHP's regular
   expressions want such memory, and Composer 2.11 takes PHP's warning about it
