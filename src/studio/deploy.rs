@@ -1408,6 +1408,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How often the same port is seen before it is taken: an app may open one
 /// for itself (its metrics, its debugger) before the one for its visitors.
 const SEEN_BEFORE_TAKEN: u32 = 3;
+/// How often an app is seen to listen inside its container only before it is
+/// told so.
+const SEEN_INSIDE: u32 = 6;
 
 /// What an app that does not answer listens on, over a few looks.
 #[derive(Default)]
@@ -1416,6 +1419,7 @@ struct PortSearch {
     times: u32,
     /// It listens, but only inside its container.
     inside: Option<u16>,
+    times_inside: u32,
 }
 
 impl PortSearch {
@@ -1431,7 +1435,16 @@ impl PortSearch {
             [first, ..] if heard.iter().all(|one| !one.everywhere) => Some(first.port),
             _ => None,
         };
+        self.times_inside = match self.inside {
+            Some(_) => self.times_inside + 1,
+            None => 0,
+        };
         found.filter(|_| self.times >= SEEN_BEFORE_TAKEN)
+    }
+
+    /// The port of an app that nobody outside its container will reach.
+    fn stays_inside(&self) -> Option<u16> {
+        self.inside.filter(|_| self.times_inside >= SEEN_INSIDE)
     }
 }
 
@@ -1524,7 +1537,8 @@ pub(crate) async fn start_and_check(
                 continue;
             }
         }
-        if since.elapsed() > ANSWER_WITHIN {
+        let inside = silent && search.stays_inside().is_some();
+        if inside || since.elapsed() > ANSWER_WITHIN {
             break match (last_answer, search.inside) {
                 (Some(status), _) => format!(
                     "{health_path} answered {status} instead of 2xx or 3xx within {} seconds",
@@ -2920,12 +2934,15 @@ mod tests {
         }
         assert_eq!(search.look(&[at(3000, true)], 8080), Some(3000));
         // Inside only: nothing to take, something to say.
-        for _ in 0..5 {
+        for _ in 1..SEEN_INSIDE {
             assert_eq!(search.look(&[at(3000, false)], 8080), None);
+            assert_eq!((search.inside, search.stays_inside()), (Some(3000), None));
         }
-        assert_eq!(search.inside, Some(3000));
+        // It may open its real one a moment later; half a minute is enough.
+        assert_eq!(search.look(&[at(3000, false)], 8080), None);
+        assert_eq!(search.stays_inside(), Some(3000));
         assert_eq!(search.look(&[], 8080), None);
-        assert_eq!(search.inside, None);
+        assert_eq!((search.inside, search.stays_inside()), (None, None));
     }
 
     #[test]
