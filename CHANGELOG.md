@@ -22,6 +22,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Overload protection no longer makes others wait for a slowed program**
+  (`overload/engine/disk.rs`): a program that kept the disk busy was held by a
+  limit on the disk. What it had written waits in the memory until the disk has
+  it, and with that limit it waited there for minutes: Docker, which needs the
+  disk in order for each container, took up to 107 seconds to make one. A
+  program that writes now gets less of the processor instead, so it writes
+  less, and the disk takes what is there at full speed. Making a container
+  beside it takes less than half a second, once the disk has caught up.
 - **Composer 2.11 installs again** (`packages/sandbox.rs`): App Center checks a
   tool in a sandbox where no program may make memory executable. PHP's regular
   expressions want such memory, and Composer 2.11 takes PHP's warning about it

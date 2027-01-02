@@ -450,6 +450,13 @@ impl World for Kernel {
         Some(parse_traffic(&self.read(&file)?))
     }
 
+    fn unwritten(&mut self, path: &str) -> Option<u64> {
+        let file = self.file(path, "memory.stat");
+        let stat = self.read(&file)?;
+        let on_its_way = stat_field(&stat, "file_writeback").unwrap_or(0);
+        Some(stat_field(&stat, "file_dirty")? + on_its_way)
+    }
+
     fn busy_disks(&mut self) -> BTreeMap<Device, u64> {
         let file = self.proc.join("diskstats");
         parse_busy_disks(&self.read(&file).unwrap_or_default())

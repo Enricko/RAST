@@ -155,8 +155,8 @@ sudo cat /run/rast-overload/state.json       # what it holds now
   every limit at once and lets paused programs go on, in an emergency too; RAST
   starts it again within minutes while protection is on.
 - **Where the limits are:** in the kernel's cgroup files alone
-  (`memory.high`, `memory.swap.max`, `memory.max`, `io.max` and `pids.max` of
-  the unit it holds). `systemctl show` does not know them. They
+  (`memory.high`, `memory.swap.max`, `memory.max`, `io.max`, `cpu.max` and
+  `pids.max` of the unit it holds). `systemctl show` does not know them. They
   are gone when the unit restarts, and the values from before return when the
   shortage is over. A unit's own lower limits stay as they are.
 - **Paused programs** are stopped with SIGSTOP (`T` in `ps`). `kill -CONT`
