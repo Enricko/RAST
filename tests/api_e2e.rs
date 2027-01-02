@@ -14757,6 +14757,33 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
     let pro = engine_provider(&server, &admin).await;
     let (_, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(info["hostApi"], 24);
+
+    // What App Center brings to apps without an image of their own.
+    for (id, kind, version) in [
+        ("nodejs", "runtime", Some("22.24.0")),
+        ("php", "runtime", None),
+        ("notes", "app", Some("1.0.0")),
+    ] {
+        sqlx::query(
+            "INSERT INTO packages (id, type, name, source, publisher_id, publisher_name,
+                                   default_version, created_at, updated_at)
+             VALUES (?, ?, ?, 'official', 'rast', 'RAST', ?, 1, 1)",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(id)
+        .bind(version)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    }
+    let (status, body) = host_call(&server, &pro, "GET", "/v1/engine/runtimes", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"items": [{"id": "nodejs", "version": "22.24.0"}]})
+    );
+
     let files: &[(&str, &str)] = &[("package.json", "{}"), ("web/package.json", "{}")];
     let (id, number) = planned_app(&server, &pro, files).await;
     let base = format!("/v1/engine/apps/{id}/releases/{number}");

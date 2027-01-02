@@ -32,6 +32,7 @@
 //! | POST | `/v1/engine/apps/{id}/stop` | `{app}`: its address says it is stopped and its containers stop; a release that is run and made live brings it back |
 //! | POST | `/v1/engine/apps/{id}/live` | `{release, others?}` → `{app}`: the address serves this release from now on. A server's release runs first (`run`), pages say where they are (`pages`). `others`: `stop` (the default) stops the app's other releases but a staged one, `keep` leaves them running, as while a new release is watched |
 //! | GET | `/v1/engine/apps/{id}/folder` | `{fingerprint}`, as host API 14 gives it |
+//! | GET | `/v1/engine/runtimes` | (24) `{items: [{id, version}]}`: App Center's runtimes, which build and run an app without an image of its own (`nodejs`, `php`, …) |
 //! | GET | `/v1/engine/mysql?ownerId=` | the MySQL servers and databases an app of this administrator may use, as Web Apps lists them |
 //! | POST | `/v1/engine/apps/{id}/domains` | `{domain, record?}` → `{app, domains}`: as Add domain in Web Apps; `record: true` makes its record at Cloudflare too (`recordError` when that did not work) |
 //! | POST | `/v1/engine/apps/{id}/domains/{domain}/check` | `{app, domains}`, after a check |
@@ -142,6 +143,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/engine/apps", get(list_apps).post(create_app))
         .route("/v1/engine/adoptable", get(adoptable))
+        .route("/v1/engine/runtimes", get(runtimes))
         .route("/v1/engine/mysql", get(mysql_servers))
         .route("/v1/engine/catalog", get(catalog_list))
         .route("/v1/engine/catalog/{id}", get(catalog_get))
@@ -615,6 +617,23 @@ async fn list_apps(State(state): State<AppState>, Extension(app): Extension<Arc<
         })
         .collect();
     Ok(Json(json!({ "apps": apps })).into_response())
+}
+
+/// GET /v1/engine/runtimes: what App Center brings to apps without an image
+/// of their own.
+async fn runtimes(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Answer {
+    allowed(&state, &app).await?;
+    let installed: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, default_version FROM packages
+         WHERE type = 'runtime' AND default_version IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let items: Vec<Value> = installed
+        .into_iter()
+        .map(|(id, version)| json!({ "id": id, "version": version }))
+        .collect();
+    Ok(Json(json!({ "items": items })).into_response())
 }
 
 /// Whether this package may adopt the app: Web Apps runs it, or a package
