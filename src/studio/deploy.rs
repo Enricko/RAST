@@ -432,6 +432,7 @@ impl StudioManager {
             release,
             lines,
             part: part.to_string(),
+            service: String::new(),
         };
         match self.client.call(&request).await {
             Ok(value) => serde_json::from_value(value["lines"].clone()).unwrap_or_default(),
@@ -1362,6 +1363,7 @@ async fn run_before_live(
         command: command.to_string(),
         image: image.to_string(),
         minutes: None,
+        service: String::new(),
     };
     let ran = state
         .studio
@@ -1773,7 +1775,7 @@ fn said_once(lines: &[String]) -> &[String] {
 }
 
 /// Why a program is not up, with what it printed last.
-fn with_last_words(why: String, last: &str) -> String {
+pub(super) fn with_last_words(why: String, last: &str) -> String {
     match last.trim().is_empty() {
         true => why,
         false => format!("{why}. It printed:\n{last}"),
@@ -1806,7 +1808,7 @@ const TOLD_LINES: usize = 15;
 /// Node.js says of its own code, which would push the error out of them.
 /// When they still begin in the middle of a stack, the error's own lines go
 /// first.
-fn last_words(lines: &[String]) -> String {
+pub(super) fn last_words(lines: &[String]) -> String {
     // Node.js's and Java's `at …`, Ruby's `from …`, PHP's `#4 …`, Elixir's
     // `(app 1.0.0) lib/…`.
     let frame = |line: &str| {
@@ -2435,6 +2437,16 @@ pub async fn recover(state: &AppState) {
         let _ = state.studio.client.call(&request).await;
     }
     state.studio.forget();
+    // Also for an app that only has a release waiting for Promote.
+    let staged: HashSet<String> =
+        sqlx::query_scalar("SELECT project_id FROM web_app_releases WHERE state = 'staged'")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    let runs = |app: &str| live.get(app).is_some_and(Option::is_some) || staged.contains(app);
+    super::services::recover(state, runs).await;
 }
 
 // ---------------------------------------------------------------- copying

@@ -1124,6 +1124,26 @@ opens a page, to the pages' `index.html`; and else to the server. `without`
 names those of `paths` that the server does not know of: with `/api` there, it
 is asked for `/users` when a page asks for `/api/users`.
 
+`hostApi` 26 runs what an app needs beside it, such as its database, for as
+long as the app does and whichever release is live. RAST knows none of them:
+the package says which image, with what, and how to ask whether it is ready.
+
+| Route | Does |
+| --- | --- |
+| `PUT /v1/engine/apps/{id}/services/{name}` | `{image, command?, env?, data?, ready?, limits?}` → `{ok, made?, error?}`: `image` is a public one (`postgres:18`), `command` its words when they are not the image's own, `data` the folder in the container that is kept, `ready` a command that works in it once it is ready. Answers then, after at most three minutes, or says in `error` why it is not up, with what it printed last. The same again changes nothing (`made: false`); something else takes its place with the data that is there, and the one before comes back when the new one does not get ready |
+| `GET /v1/engine/apps/{id}/services` | `{items: [{name, image, running, restarts, code, bytes}]}`: `bytes` is what its data takes |
+| `DELETE /v1/engine/apps/{id}/services/{name}?data=` | `{ok}`: it ends; with `data=true` what it kept goes too |
+| `GET /v1/engine/apps/{id}/services/{name}/output?lines=` | `{lines}`: what it printed last |
+| `POST /v1/engine/apps/{id}/services/{name}/exec` | `{command, minutes?}` → `{ok, output}`: a command in it |
+
+The app's server and its background programs find it by its `name`
+(`postgres:5432`) in a network of the app's own; no other app does, and it has
+no way out to the internet. It runs as RAST's account without capabilities. A
+program of the app that started before its first service finds it once it is
+started again, so a package starts what the app needs before `run`. `stop`
+ends it with the app, deleting the app deletes it with its data, and a server
+that starts again brings it back. Builds do not reach it.
+
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").
 

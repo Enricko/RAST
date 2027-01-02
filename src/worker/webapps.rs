@@ -7,7 +7,11 @@
 //! nothing else of the server's files. It runs as the owner of its folder
 //! (RAST's service account, never root) without capabilities, on a Docker
 //! network of its own where apps do not reach each other, and answers on a
-//! port of this server's loopback address, which RAST serves.
+//! port of this server's loopback address, which RAST serves. What belongs to
+//! the app whatever its release, such as its database, runs beside it
+//! ([`services`]).
+
+mod services;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,7 +40,7 @@ use super::{
     sandbox::{args, SandboxLauncher},
     stderr_summary,
     terminal::{self, Shell},
-    WorkerOptions,
+    CommandOutput, WorkerOptions,
 };
 use crate::{
     config::Config,
@@ -250,6 +254,22 @@ fn container_of(app: &str, release: u32, part: &str) -> String {
     }
 }
 
+/// The container that is asked for: of what runs beside the app (`service`),
+/// of a background program of the release, or the release's own.
+fn named(app: &str, release: u32, part: &str, service: &str) -> Result<String, Refusal> {
+    if !valid_app(app)
+        || ![part, service]
+            .iter()
+            .all(|one| one.is_empty() || valid_part(one))
+    {
+        return Err(Refusal::new("invalid", "not a web app"));
+    }
+    Ok(match service {
+        "" => container_of(app, release, part),
+        service => services::service_container(app, service),
+    })
+}
+
 /// What a release's container has to be before a shell is opened in it:
 /// the one RAST made, as RAST makes it. One of that name made otherwise
 /// could reach more of the server than the app does.
@@ -419,6 +439,8 @@ struct Spec<'a> {
     database: Option<&'a Path>,
     /// The port the app listens on, when that is not `$PORT`.
     port: Option<u16>,
+    /// It joins another network before it starts: it is made only.
+    joins: bool,
 }
 
 /// How a release's container is started.
@@ -461,7 +483,7 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     let built = matches!(spec.flavor, Flavor::Built { .. });
     let port = spec.flavor.port();
     let mut run = args(&[
-        "run",
+        if spec.joins { "create" } else { "run" },
         "--name",
         spec.name,
         "--label",
@@ -519,8 +541,10 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
             "NO_COLOR=1",
         ]));
     } else {
+        if !spec.joins {
+            run.push("--detach".into());
+        }
         run.extend(args(&[
-            "--detach",
             "--log-driver",
             "local",
             "--log-opt",
@@ -673,6 +697,12 @@ fn in_order(out: &str, err: &str, lines: usize) -> Vec<String> {
 }
 
 impl WebApps {
+    /// Ask Docker something it answers at once.
+    async fn quick(&self, words: &[&str]) -> Result<CommandOutput, Refusal> {
+        let output = self.sandbox.docker(args(words), QUICK).await;
+        output.map_err(unavailable)
+    }
+
     async fn image_ready(&self) -> Result<(), Refusal> {
         if self.sandbox.image_present().await {
             return Ok(());
@@ -1072,11 +1102,15 @@ impl WebApps {
             .transpose()?;
         let (image, flavor) = self.flavor(app, release, image).await?;
         self.network().await?;
+        let joins = match build {
+            true => None,
+            false => self.joins(app).await,
+        };
         let name = match build {
             true => format!("{}-build", container(app, release)),
             false => container_of(app, release, part),
         };
-        let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
+        let _ = self.quick(&["rm", "-f", "-v", &name]).await;
         let runtimes = self.sandbox.runtimes();
         let run = run_args(Spec {
             name: &name,
@@ -1097,7 +1131,43 @@ impl WebApps {
             tests,
             database: socket_dir.as_deref(),
             port,
+            joins: joins.is_some(),
         });
+        let limit = if build { BUILD_TIMEOUT } else { START };
+        let made = self.run_with(run, env, limit).await;
+        let made = match (made, joins) {
+            (Ok((true, _)), Some(network)) => self.start_in(&network, &name).await,
+            (made, _) => made,
+        };
+        if made.is_err() {
+            let _ = self.quick(&["rm", "-f", "-v", &name]).await;
+        }
+        made
+    }
+
+    /// Start a container that was made, once it is in the app's own network
+    /// too: it finds what runs beside the app from the first moment.
+    async fn start_in(&self, network: &str, name: &str) -> Result<(bool, String), Refusal> {
+        for step in [
+            &["network", "connect", network, name][..],
+            &["start", name][..],
+        ] {
+            let done = self.quick(step).await?;
+            if !done.success {
+                return Ok((false, stderr_summary(&done)));
+            }
+        }
+        Ok((true, String::new()))
+    }
+
+    /// Run Docker with these variables, which its arguments name only:
+    /// whether it worked, and what it says when it did not.
+    async fn run_with(
+        &self,
+        run: Vec<OsString>,
+        env: &BTreeMap<String, String>,
+        limit: Duration,
+    ) -> Result<(bool, String), Refusal> {
         let mut docker = docker_command(&self.options);
         docker
             .args(run)
@@ -1108,7 +1178,6 @@ impl WebApps {
         let child = docker
             .spawn()
             .map_err(|e| unavailable(format!("cannot run Docker: {e}")))?;
-        let limit = if build { BUILD_TIMEOUT } else { START };
         match tokio::time::timeout(limit, child.wait_with_output()).await {
             Ok(Ok(output)) => {
                 let error = String::from_utf8_lossy(&output.stderr);
@@ -1116,16 +1185,13 @@ impl WebApps {
                 Ok((output.status.success(), error))
             }
             Ok(Err(e)) => Err(unavailable(format!("cannot run Docker: {e}"))),
-            Err(_) => {
-                let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
-                Err(Refusal::new(
-                    "timeout",
-                    format!(
-                        "it took longer than {} minutes and was stopped",
-                        limit.as_secs().div_ceil(60)
-                    ),
-                ))
-            }
+            Err(_) => Err(Refusal::new(
+                "timeout",
+                format!(
+                    "it took longer than {} minutes and was stopped",
+                    limit.as_secs().div_ceil(60)
+                ),
+            )),
         }
     }
 
@@ -1370,12 +1436,14 @@ impl WebApps {
         let mut answer = self
             .resize_container(&container(app, release), limits, host)
             .await?;
-        // Its background programs have the same limits, each for itself.
-        for one in self.list().await? {
-            if one.app != app || one.release != release || one.part.is_empty() {
-                continue;
-            }
-            let name = container_of(app, release, &one.part);
+        // Its background programs and what runs beside it have the same
+        // limits, each for itself.
+        let listed = self.list().await?;
+        let programs = listed
+            .iter()
+            .filter(|one| one.app == app && one.release == release && !one.part.is_empty())
+            .map(|one| container_of(app, release, &one.part));
+        for name in programs.chain(self.beside_names(app).await?) {
             let program = self.resize_container(&name, limits, host).await?;
             if program["memory"] == "next-start" {
                 answer["memory"] = "next-start".into();
@@ -1500,10 +1568,24 @@ impl WebApps {
         };
         let (programs, servers) = names.iter().cloned().partition(|name| is_program(name));
         tokio::join!(stop(servers, STOP_GRACE), stop(programs, PROGRAM_GRACE));
+        // With what an image keeps apart (VOLUME), which nobody finds again.
         let _ = self
             .sandbox
-            .docker(words(&["rm", "-f"], names), QUICK)
+            .docker(words(&["rm", "-f", "-v"], names), QUICK)
             .await;
+    }
+
+    /// The last lines a container printed, oldest first; none without it.
+    async fn lines_of(&self, container: &str, lines: u32) -> Result<Vec<String>, Refusal> {
+        let lines = lines.clamp(1, 2000);
+        let tail = lines.to_string();
+        let said = self
+            .quick(&["logs", "--timestamps", "--tail", &tail, container])
+            .await?;
+        Ok(match said.success {
+            true => in_order(&said.stdout, &said.stderr, lines as usize),
+            false => Vec::new(),
+        })
     }
 
     /// The background programs of a release, and how they do.
@@ -1584,7 +1666,7 @@ impl WebApps {
                     .await?;
                 if !ok {
                     let name = container_of(&app, release, &part);
-                    let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
+                    let _ = self.quick(&["rm", "-f", "-v", &name]).await;
                     return Err(unavailable(format!("could not start the app: {error}")));
                 }
                 if !part.is_empty() {
@@ -1649,6 +1731,10 @@ impl WebApps {
                     .map(|one| container_of(&app, one.release, &one.part))
                     .collect();
                 self.end(&all).await;
+                // All of it: the last to go is its database.
+                if release.is_none() && except.is_none() && !parts {
+                    self.end_services(&app, "").await?;
+                }
                 Ok(json!({}))
             }
             Request::Exec {
@@ -1657,6 +1743,7 @@ impl WebApps {
                 command,
                 image,
                 minutes,
+                service,
             } => {
                 if !valid_app(&app) {
                     return Err(Refusal::new("invalid", "not a web app"));
@@ -1667,10 +1754,10 @@ impl WebApps {
                 {
                     return Err(Refusal::new("invalid", "not a command"));
                 }
-                let name = container(&app, release);
+                let name = named(&app, release, "", &service)?;
                 let script = format!("exec 2>&1\n{command}");
                 // An image of its own runs in its own folder, with sh.
-                let exec = if image == DOCKERFILE {
+                let exec = if image == DOCKERFILE || !service.is_empty() {
                     args(&["exec", &name, "/bin/sh", "-c", &script])
                 } else {
                     args(&[
@@ -1729,34 +1816,24 @@ impl WebApps {
                 }
                 Ok(json!({"programs": self.programs(&app, release).await?}))
             }
+            Request::Service { app, name, service } => self.service(&app, &name, &service).await,
+            Request::Services { app } => self.services(app.as_deref()).await,
+            Request::EndServices { app, name } => {
+                if !valid_app(&app) || !(name.is_empty() || valid_part(&name)) {
+                    return Err(Refusal::new("invalid", "not a web app"));
+                }
+                self.end_services(&app, &name).await?;
+                Ok(json!({}))
+            }
             Request::Logs {
                 app,
                 release,
                 lines,
                 part,
+                service,
             } => {
-                if !valid_app(&app) || !(part.is_empty() || valid_part(&part)) {
-                    return Err(Refusal::new("invalid", "not a web app"));
-                }
-                let lines = lines.clamp(1, 2000);
-                let output = self
-                    .sandbox
-                    .docker(
-                        args(&[
-                            "logs",
-                            "--timestamps",
-                            "--tail",
-                            &lines.to_string(),
-                            &container_of(&app, release, &part),
-                        ]),
-                        QUICK,
-                    )
-                    .await
-                    .map_err(unavailable)?;
-                if !output.success {
-                    return Ok(json!({"lines": []}));
-                }
-                Ok(json!({"lines": in_order(&output.stdout, &output.stderr, lines as usize)}))
+                let name = named(&app, release, &part, &service)?;
+                Ok(json!({"lines": self.lines_of(&name, lines).await?}))
             }
             Request::Resize {
                 app,
@@ -1972,6 +2049,7 @@ mod tests {
                 tests,
                 database: None,
                 port: None,
+                joins: false,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -2011,6 +2089,7 @@ mod tests {
             database: Some(&socket_dir),
             port: None,
             part: "",
+            joins: false,
         })
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -2069,6 +2148,7 @@ mod tests {
                 tests: false,
                 database: None,
                 port,
+                joins: false,
             });
             let words: Vec<_> = words.iter().map(|word| word.to_string_lossy()).collect();
             words.join(" ")
@@ -2230,6 +2310,7 @@ mod tests {
                 tests,
                 database: None,
                 port: None,
+                joins: false,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -2294,6 +2375,7 @@ mod tests {
             tests: false,
             database: None,
             port: None,
+            joins: false,
         })
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())

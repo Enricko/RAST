@@ -27,6 +27,7 @@ pub mod plan;
 pub mod project_file;
 pub mod serve;
 pub mod server_domains;
+pub(crate) mod services;
 pub mod tunnel;
 
 use std::{collections::BTreeMap, path::PathBuf};

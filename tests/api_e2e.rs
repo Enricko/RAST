@@ -14460,6 +14460,10 @@ type Running = std::collections::BTreeMap<(String, u32), (u16, tokio::task::Abor
 /// whether it stays up.
 type Programs = std::collections::BTreeMap<(String, u32, String), bool>;
 
+/// What "runs" beside an app whatever its release: app and name, and what it
+/// was made with.
+type Services = std::collections::BTreeMap<(String, String), Value>;
+
 /// RAST's Docker worker as far as web apps go, without Docker: it notes what
 /// it is asked, and a release that runs is a small web server in this
 /// process. `serve TEXT` answers every path with TEXT, `own PORT TEXT` does so
@@ -14474,11 +14478,12 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let running = std::sync::Arc::new(std::sync::Mutex::new(Running::new()));
     let programs = std::sync::Arc::new(std::sync::Mutex::new(Programs::new()));
+    let beside = std::sync::Arc::new(std::sync::Mutex::new(Services::new()));
     let notes = asked.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (asked, running) = (notes.clone(), running.clone());
-            let programs = programs.clone();
+            let (programs, beside) = (programs.clone(), beside.clone());
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
@@ -14503,7 +14508,34 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                     let ms = ms.parse().unwrap();
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 }
+                let name = request["name"].as_str().unwrap_or_default().to_string();
+                let end = |app: &str, name: &str| {
+                    let mut beside = beside.lock().unwrap();
+                    beside.retain(|(of, one), _| of != app || !(name.is_empty() || one == name));
+                };
                 let mut answer = match request["do"].as_str().unwrap() {
+                    "service" if request["service"]["image"] == "broken:1" => {
+                        json!({"ready": false, "error": "it stopped right after it started", "said": ["FATAL:  no space"]})
+                    }
+                    "service" => {
+                        let service = request["service"].clone();
+                        let before = beside.lock().unwrap().insert((app, name), service.clone());
+                        json!({ "made": before != Some(service) })
+                    }
+                    "services" => {
+                        let beside = beside.lock().unwrap();
+                        let of = beside
+                            .iter()
+                            .filter(|((of, _), _)| request["app"].is_null() || *of == app);
+                        let all: Vec<Value> = of
+                            .map(|((app, name), service)| json!({"app": app, "name": name, "image": service["image"], "running": true, "restarts": 0, "code": 0}))
+                            .collect();
+                        json!({ "services": all })
+                    }
+                    "end-services" => {
+                        end(&app, &name);
+                        json!({})
+                    }
                     "run" if request["part"].is_string() => {
                         let part = request["part"].as_str().unwrap().to_string();
                         let stays = command != "exit";
@@ -14604,6 +14636,9 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                         json!({})
                     }
                     "stop" => {
+                        if release.is_none() && request["except"].is_null() {
+                            end(&app, "");
+                        }
                         let except = request["except"].as_u64().map(|n| n as u32);
                         stop(&|number| match release {
                             Some(one) => number != one,
@@ -14666,7 +14701,7 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                     "exec" => {
                         json!({"success": command != "false", "output": format!("ran {command}\n")})
                     }
-                    "logs" => match request["part"].as_str() {
+                    "logs" => match request["part"].as_str().or(request["service"].as_str()) {
                         Some(part) => json!({"lines": [format!("the last line of {part}")]}),
                         None => json!({"lines": ["its last line"]}),
                     },
@@ -17341,4 +17376,131 @@ async fn a_visit_ends_with_the_sign_in_that_made_it() {
         .await;
     assert_eq!(body["home"], false);
     assert_eq!(cookies_set(&headers)["rast_session"], "");
+}
+
+#[tokio::test]
+async fn host_api_26_runs_a_database_beside_an_app() {
+    use std::os::unix::fs::MetadataExt;
+    let server = TestServer::start().await;
+    let asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let (id, _) = planned_app(&server, &pro, &[("server.js", "1")]).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let ask = async |method: &str, path: &str, input: Option<Value>| -> (StatusCode, Value) {
+        host_call(&server, &pro, method, &format!("{app}{path}"), input).await
+    };
+    let service = |image: &str| {
+        json!({
+            "image": image,
+            "env": {"POSTGRES_PASSWORD": "hunter2"},
+            "data": "/var/lib/postgresql",
+            "ready": "pg_isready",
+        })
+    };
+
+    for (name, input, code) in [
+        ("Postgres", service("postgres:18"), "bad_service"),
+        ("postgres", service("--privileged"), "bad_service"),
+        (
+            "postgres",
+            json!({"image": "a", "data": "/a/../b"}),
+            "bad_service",
+        ),
+        (
+            "postgres",
+            json!({"image": "a", "env": {"PATH": "/x"}}),
+            "bad_env",
+        ),
+    ] {
+        let (status, body) = ask("PUT", &format!("/services/{name}"), Some(input)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], code, "{body}");
+    }
+
+    let postgres = Some(service("postgres:18"));
+    let (status, body) = ask("PUT", "/services/postgres", postgres.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"ok": true, "made": true}));
+    let told = asked.lock().unwrap().clone();
+    let told = told.iter().rfind(|one| one["do"] == "service").unwrap();
+    assert_eq!(told["service"]["env"]["POSTGRES_PASSWORD"], "hunter2");
+    // Its folders are ready before its container is: nobody else reads them.
+    let folder = server
+        .state
+        .config
+        .data_dir
+        .join(format!("webapps/{id}/services/postgres"));
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+    assert_eq!(mode(&folder.join("data")), 0o700);
+    assert_eq!(mode(&folder.join("share")), 0o700);
+    assert_eq!(mode(&folder), 0o750);
+    std::fs::write(folder.join("data/base"), "1234").unwrap();
+    let (_, body) = ask("PUT", "/services/postgres", postgres.clone()).await;
+    assert_eq!(body, json!({"ok": true, "made": false}));
+
+    // One that does not come up says why.
+    let broken = Some(json!({"image": "broken:1"}));
+    let (status, body) = ask("PUT", "/services/cache", broken).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false);
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("stopped right after"), "{error}");
+    assert!(error.contains("FATAL:  no space"), "{error}");
+
+    let (_, body) = ask("GET", "/services", None).await;
+    assert_eq!(
+        body["items"],
+        json!([{"name": "postgres", "image": "postgres:18", "running": true, "restarts": 0, "code": 0, "bytes": 4}])
+    );
+    let (_, body) = ask("GET", "/services/postgres/output", None).await;
+    assert_eq!(body["lines"], json!(["the last line of postgres"]));
+    let run = Some(json!({"command": "psql -c 'select 1'"}));
+    let (_, body) = ask("POST", "/services/postgres/exec", run).await;
+    assert_eq!(
+        (&body["ok"], &body["output"]),
+        (&json!(true), &json!("ran psql -c 'select 1'"))
+    );
+    let told = asked.lock().unwrap().clone();
+    let told = told.iter().rfind(|one| one["do"] == "exec").unwrap();
+    assert_eq!(told["service"], "postgres", "{told}");
+
+    // When RAST starts again it goes on for an app that runs, and ends for
+    // one that does not.
+    let left = async || ask("GET", "/services", None).await.1["items"].clone();
+    rast::studio::deploy::recover(&server.state).await;
+    assert_eq!(left().await, json!([]));
+    let number = engine_release(&server, &pro, &id, &[("server.js", "2")]).await;
+    ask("PUT", "/services/postgres", postgres.clone()).await;
+    let run = Some(json!({"command": "serve one", "image": "dockerfile"}));
+    ask("POST", &format!("/releases/{number}/run"), run).await;
+    ask("POST", "/live", Some(json!({"release": number}))).await;
+    rast::studio::deploy::recover(&server.state).await;
+    assert_eq!(left().await.as_array().unwrap().len(), 1);
+
+    // A stop ends it with the app; what it kept stays.
+    ask("POST", "/stop", None).await;
+    assert_eq!(left().await, json!([]));
+    assert!(folder.join("data/base").exists());
+
+    // Ended, and its data only when that is said.
+    ask("PUT", "/services/postgres", postgres.clone()).await;
+    let (status, body) = ask("DELETE", "/services/postgres", None).await;
+    assert_eq!((status, &body), (StatusCode::OK, &json!({"ok": true})));
+    assert_eq!(left().await, json!([]));
+    assert!(folder.join("data/base").exists());
+    ask("DELETE", "/services/postgres?data=true", None).await;
+    assert!(!folder.exists());
+
+    // It goes with its app.
+    ask("PUT", "/services/postgres", postgres).await;
+    let (status, body) = ask("DELETE", "", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!folder.exists());
+    let told = asked.lock().unwrap().clone();
+    let stop = told.iter().rfind(|one| one["do"] == "stop").unwrap();
+    assert!(stop["release"].is_null(), "{stop}");
 }
