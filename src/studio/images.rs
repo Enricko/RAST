@@ -154,14 +154,23 @@ fn reached_from_outside(hex: &str) -> Option<bool> {
     }
 }
 
+/// Ports that are never an app's pages: Erlang's name service, and the
+/// debugger of Node.js.
+const HELPERS: &[u16] = &[4369, 9229];
+/// Linux gives a program that names no port one from here on.
+const NOT_CHOSEN: u16 = 32768;
+
 /// The port to use instead of `asked`, where nothing answers: the one other
-/// port the app opens. With more than one it is not guessed.
+/// port the app opens for its visitors. With more than one it is not guessed.
 pub fn other_port(heard: &[Listening], asked: u16) -> Option<u16> {
-    let open: Vec<u16> = heard
+    let mut open: Vec<u16> = heard
         .iter()
         .filter(|one| one.everywhere)
         .map(|one| one.port)
         .collect();
+    if open.len() > 1 {
+        open.retain(|port| *port < NOT_CHOSEN && !HELPERS.contains(port));
+    }
     match open.as_slice() {
         [one] if *one != asked => Some(*one),
         _ => None,
@@ -247,6 +256,15 @@ mod tests {
         assert_eq!(other_port(&[at(8080, true), at(9229, true)], 8080), None);
         assert_eq!(other_port(&[at(8000, true), at(9000, true)], 8080), None);
         assert_eq!(other_port(&[at(8000, false)], 8080), None);
+        // An Elixir release beside its pages: Erlang's name service, and the
+        // port its nodes would meet at. Node.js with its debugger.
+        let elixir = [at(4000, true), at(4369, true), at(41873, true)];
+        assert_eq!(other_port(&elixir, 8080), Some(4000));
+        let node = [at(3000, true), at(9229, true)];
+        assert_eq!(other_port(&node, 8080), Some(3000));
+        // A high number of its own choice counts when it is the only one.
+        assert_eq!(other_port(&[at(50051, true)], 8080), Some(50051));
+        assert_eq!(other_port(&elixir[1..], 8080), None);
         assert_eq!(other_port(&[], 8080), None);
     }
 

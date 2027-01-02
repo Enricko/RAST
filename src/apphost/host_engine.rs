@@ -23,7 +23,7 @@
 //! | GET | `/v1/engine/apps` | `{apps:[app]}`: the apps this package runs |
 //! | GET | `/v1/engine/adoptable` | `{apps:[app]}`: the apps it may adopt: those Web Apps runs, and those of a package that is no longer installed |
 //! | POST | `/v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new app of an active administrator, at `/app/<slug>/`; `folder` as File Station names it, one the owner may read |
-//! | GET | `/v1/engine/apps/{id}` | `{app, releases:[release], domains:[domain], now}` (the newest 30 releases first). `now` (17) is what RAST knows of the app as it runs: `running` (whether the live release answers; null while nothing is live), `previewUrl` and `stagingUrl` (the live and the staged release for administrators, in a window of RAST's), `base` and `baseUrl` (its name under the server's base domain: `{domain, state, taken}`), `database` (the live release's: `{server, name, user}`) |
+//! | GET | `/v1/engine/apps/{id}` | `{app, releases:[release], domains:[domain], now}` (the newest 30 releases first). `now` (17) is what RAST knows of the app as it runs: `running` (whether the live release answers; null while nothing is live), `previewUrl` and `stagingUrl` (the live and the staged release for administrators, in a window of RAST's), `base` and `baseUrl` (its name under the server's base domain: `{domain, state, taken}`), `database` (the live release's: `{server, name, user}`), (25) `programs` (its background programs: `{name, running}`) |
 //! | GET | `/v1/engine/apps/{id}/env` | (17) `{given, files}`: the variables RAST adds for the live release's database, and the `.env` files of its folder, or of the release its repository's files are in, as Web Apps shows them |
 //! | GET | `/v1/engine/apps/{id}/disk` | (17) `{bytes}`: what its releases and data use; (24) `images`: what the images made for it take, each layer once (null while RAST cannot tell) |
 //! | PATCH | `/v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}` |
@@ -48,10 +48,11 @@
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/image` | `{ok, release, error?}`: its image from the Dockerfile in its files. (24) With `{dockerfile, ignore?, root?, target?, env?, database?, output?}` from that text: `env` and the database's variables reach the steps that ask for the secret `variables` and no layer; `output` is `image` (the default), `files` (what the last stage has is files for `pages`, in the folder `publicDir` of the answer) or `nothing` (its tests) |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/cancel` | (24) `{stopping}`: its build stops, and the step that waits for it answers so; `false` when none runs |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/build` | `{command, image?, env?, database?, tests?}` → `{ok, release, error?}`: runs `command` once in its folder; what it prints goes to its log |
-//! | POST | `/v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?, port?}` → `{ok, release, error?, port?}`: starts it next to the live one, and waits until it answers (at `health`, or anything at `/`); `persist`: paths kept in `/data` between releases. (24) An app that listens on another port than `$PORT` is found there, and the answer names it in `port`: sent along with the next `run` of that release, it is asked there at once. At most [`MAX_RUNNING`] releases of an app run at once |
+//! | POST | `/v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?, port?}` → `{ok, release, error?, port?}`: starts it next to the live one, and waits until it answers (at `health`, or anything at `/`); `persist`: paths kept in `/data` between releases. (24) An app that listens on another port than `$PORT` is found there, and the answer names it in `port`: sent along with the next `run` of that release, it is asked there at once. (25) `background`: it has no pages, and is well when it keeps running; `pages: {dir, paths?, without?}`: pages that go before its server ([`deploy::Serving`]). At most [`MAX_RUNNING`] releases of an app run at once |
+//! | GET, POST | `/v1/engine/apps/{id}/releases/{n}/programs` | (25) POST `{items: [{name, command}], env?, limits?}` → `{ok, release, error?, program?}`: these are the app's background programs from now on, in the place of any other release's; each runs in a container like the release's own, with its image and database, and has to stay up for a few seconds (`program` names the one that did not). GET `{items: [{name, running, restarts, code}]}` |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/pages` | `{publicDir?}` → `{ok, release, error?}`: it is pages, served from that folder of it (found as Web Apps finds it when left out) |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/check` | `{path?}` → `{running, healthy, status}`: asks it once, as the check after a start does |
-//! | POST | `/v1/engine/apps/{id}/releases/{n}/exec` | `{command, snapshot?, log?}` → `{ok, output, release}`: runs `command` in its running container; `snapshot`: a copy of `/data` is kept first; `log` (default `true`): the command and its output go to its log |
+//! | POST | `/v1/engine/apps/{id}/releases/{n}/exec` | `{command, snapshot?, log?}` → `{ok, output, release}`: runs `command` in its running container; `snapshot`: a copy of `/data` is kept first; `log` (default `true`): the command and its output go to its log; (25) `apart`: the app may be deployed meanwhile, for a command at set times; `minutes`: how long it may take, 10 without it |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/stage` | `{release}`: it waits for promotion, at its staging address; the one staged before it stops |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/stop` | `{release}`: its container stops; not the live one |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/fail` | `{error}` → `{release}`: it failed, for that reason; its container stops |
@@ -60,7 +61,7 @@
 //! | GET | `/v1/engine/catalog` | (19) `{templates:[template]}`: curated Web App Catalog templates compiled into RAST (9Router, WordPress, Ghost, n8n, …), each with its fields, database requirement, memory recommendation and Dockerfile |
 //! | GET | `/v1/engine/catalog/{id}` | (19) `{template}`: one Web App Catalog template by id (404 `unknown_template`) |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/template` | (19) `{template, values?, baseUrl?}` → `{ok, release, template, image, env, secretKeys, database, healthPath, memoryMb, openPath, notes}`: validates `values`, generates server-side secrets, unpacks the template's `Dockerfile` and helper files into the release, and returns the rendered run config for the regular `image` → `run` → `live` steps |
-//! | GET | `/v1/engine/apps/{id}/releases/{n}/output?lines=` | `{lines}`: what its container printed last |
+//! | GET | `/v1/engine/apps/{id}/releases/{n}/output?lines=` | `{lines}`: what its container printed last; (25) `program=`: a background program of it |
 //!
 //! `env` is what the app gets, at most what Web Apps allows. With
 //! `database: {server, name?}` (`account` or `server`; the name RAST gives
@@ -126,6 +127,8 @@ use crate::{
 
 /// The most releases of one app that run at once.
 pub const MAX_RUNNING: usize = 4;
+/// At most this many background programs run beside an app's server.
+pub const MAX_PROGRAMS: usize = 8;
 /// How many releases `GET /v1/engine/apps/{id}` lists.
 const RELEASES_SHOWN: usize = 30;
 /// The most a release's files weigh as RAST sends them.
@@ -199,6 +202,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/engine/apps/{id}/releases/{number}/build", post(build))
         .route("/v1/engine/apps/{id}/releases/{number}/run", post(run))
+        .route(
+            "/v1/engine/apps/{id}/releases/{number}/programs",
+            get(list_programs).post(run_programs),
+        )
         .route("/v1/engine/apps/{id}/releases/{number}/pages", post(pages))
         .route("/v1/engine/apps/{id}/releases/{number}/check", post(check))
         .route("/v1/engine/apps/{id}/releases/{number}/exec", post(exec))
@@ -764,6 +771,13 @@ async fn as_it_runs(
         Some(_) => Some(true),
         None => None,
     };
+    let programs: Vec<Value> = match live.filter(|_| !project.stopped) {
+        Some(one) => state.studio.programs(&project.id, one.number).await,
+        None => Vec::new(),
+    }
+    .into_iter()
+    .map(|(name, running)| json!({ "name": name, "running": running }))
+    .collect();
     let database = mysql::find(&state.db, live.and_then(|one| one.database_id)).await?;
     let base = studio::domains::base_name(state, &project.slug).await;
     let opens = base.as_ref().filter(|base| base.opens());
@@ -774,6 +788,7 @@ async fn as_it_runs(
     });
     Ok(json!({
         "running": running,
+        "programs": programs,
         "previewUrl": format!("/api/studio/projects/{}/preview/", project.id),
         "stagingUrl": staging_url,
         "base": base,
@@ -1584,6 +1599,7 @@ async fn stop_container(state: &AppState, project: &SandboxProject, number: u32)
         app: project.id.clone(),
         release: Some(number),
         except: None,
+        parts: false,
     };
     if let Err(error) = state.studio.client.call(&request).await {
         if error.code != "off" {
@@ -2419,6 +2435,83 @@ struct RunInput {
     limits: Option<Limits>,
     /// Where it listens, when that is known not to be `$PORT`.
     port: Option<u16>,
+    /// It has no pages: it is well when it keeps running.
+    #[serde(default)]
+    background: bool,
+    pages: Option<BesideInput>,
+}
+
+/// Pages that go before the release's server.
+#[derive(Debug, Deserialize)]
+struct BesideInput {
+    /// Their folder in the release's files.
+    dir: String,
+    /// What the server answers whatever the pages have.
+    #[serde(default)]
+    paths: Vec<String>,
+    /// Those of `paths` that are taken off before the server is asked.
+    #[serde(default)]
+    without: Vec<String>,
+}
+
+/// At most this many paths are a server's beside pages.
+const MAX_PATHS: usize = 20;
+
+fn serving_of(input: &RunInput) -> Result<deploy::Serving, Refusal> {
+    if input.background {
+        if input.pages.is_some() || input.port.is_some() || !input.health.is_empty() {
+            return Err(bad(
+                "bad_background",
+                "an app that works in the background has no pages, no port and no health check",
+            ));
+        }
+        return Ok(deploy::Serving {
+            background: true,
+            ..Default::default()
+        });
+    }
+    let Some(beside) = &input.pages else {
+        return Ok(deploy::Serving::default());
+    };
+    let dir = studio::clean_rel_dir(&beside.dir).map_err(|_| {
+        bad(
+            "bad_public_dir",
+            "give a folder inside the release, such as dist",
+        )
+    })?;
+    let clean = |path: &String| {
+        let path = path.trim().trim_end_matches('/');
+        let fits = path.starts_with('/')
+            && path.len() <= 200
+            && path[1..]
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"?#\\\"<>".contains(&b));
+        fits.then(|| path.to_string())
+    };
+    let paths: Option<Vec<String>> = beside.paths.iter().map(clean).collect();
+    let paths = paths.filter(|paths| paths.len() <= MAX_PATHS);
+    let paths = paths.ok_or_else(|| {
+        bad(
+            "bad_paths",
+            "give the server's paths as they begin, such as /api",
+        )
+    })?;
+    let without: Option<Vec<String>> = beside.without.iter().map(clean).collect();
+    let without = without.filter(|some| some.iter().all(|path| paths.contains(path)));
+    Ok(deploy::Serving {
+        background: false,
+        pages: Some(dir),
+        paths,
+        without: without.ok_or_else(|| {
+            bad(
+                "bad_paths",
+                "what is taken off is one of the server's paths",
+            )
+        })?,
+    })
 }
 
 /// POST …/run: start the release next to the live one, and wait for its
@@ -2444,6 +2537,7 @@ async fn run(
     if input.port == Some(0) {
         return Err(bad("bad_port", "a port is a number from 1 to 65535"));
     }
+    let mut serving = serving_of(&input)?;
     let wanted = match &input.database {
         Some(database) => Some((database.server, database_name(&project, database)?)),
         None => None,
@@ -2497,12 +2591,21 @@ async fn run(
                 );
             }
         }
+        if let Some(dir) = serving.pages.take() {
+            let files = files.clone();
+            let found = tokio::task::spawn_blocking(move || deploy::public_dir(&files, &dir))
+                .await
+                .map_err(|e| e.to_string())??;
+            serving.pages = Some(found);
+        }
         sqlx::query(
-            "UPDATE web_app_releases SET mode = 'server', command = ?, image = ?, public_dir = ''
+            "UPDATE web_app_releases
+             SET mode = 'server', command = ?, image = ?, public_dir = '', serving = ?
              WHERE project_id = ? AND number = ?",
         )
         .bind(&command)
         .bind(&image)
+        .bind(serving.kept())
         .bind(&project.id)
         .bind(number)
         .execute(&state.db)
@@ -2517,9 +2620,16 @@ async fn run(
             image,
             database: database.as_ref().map(|one| one.place),
             port: input.port,
+            part: String::new(),
         };
         deploy::set_stage(&state, &project.id, number, "start").await;
-        let started = deploy::start_and_check(&state, &project.id, number, &request, &health).await;
+        let id = &project.id;
+        let started = match serving.background {
+            true => deploy::start_and_stay(&state, id, number, &request)
+                .await
+                .map(|()| None),
+            false => deploy::start_and_check(&state, id, number, &request, &health).await,
+        };
         if started.is_err() {
             stop_container(&state, &project, number).await;
         }
@@ -2537,6 +2647,111 @@ async fn run(
         [("port", port)],
     )
     .await
+}
+
+#[derive(Debug, Deserialize)]
+struct ProgramInput {
+    name: String,
+    command: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProgramsInput {
+    items: Vec<ProgramInput>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    limits: Option<Limits>,
+}
+
+/// POST …/programs: these are the app's background programs from now on, in
+/// the place of any other release's: each in a container like the release's
+/// own, which nobody reaches from outside and which starts again when it
+/// ends.
+async fn run_programs(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, number)): Path<(String, u32)>,
+    Json(input): Json<ProgramsInput>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    if input.items.len() > MAX_PROGRAMS {
+        return Err(bad(
+            "too_many_programs",
+            &format!("at most {MAX_PROGRAMS} background programs run beside an app"),
+        ));
+    }
+    let mut commands: BTreeMap<&str, String> = BTreeMap::new();
+    for one in &input.items {
+        if !containers::valid_part(&one.name) || commands.contains_key(one.name.as_str()) {
+            return Err(bad(
+                "bad_program",
+                "give each program a name of its own: lower-case letters, digits and hyphens, at most 24",
+            ));
+        }
+        commands.insert(&one.name, clean_command(&one.command, true)?);
+    }
+    check_env(&input.env)?;
+    let limits = match input.limits {
+        Some(chosen) => check_app_limits(chosen, Host::read())?,
+        None => crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+    };
+    let busy = hold(&state, &project).await?;
+    owner_of(&state, &project).await?;
+    let release = release_of(&state, &project, number).await?;
+    usable(&release)?;
+    let running = state.studio.running_releases(&project.id).await;
+    if !running.contains(&number) {
+        return Err(conflict(
+            "not_running",
+            "programs run beside a release's server: run that first",
+        ));
+    }
+    // What the server was given: the same image, the same database.
+    let database = mysql::find(&state.db, release.database_id).await?;
+    let started = async {
+        let none = |why: String| (String::new(), why);
+        let env = with_database(&state, input.env, database.as_ref()).map_err(none)?;
+        let programs: Vec<(&str, Request)> = commands
+            .into_iter()
+            .map(|(name, command)| {
+                let request = Request::Run {
+                    app: project.id.clone(),
+                    release: number,
+                    command,
+                    env: env.clone(),
+                    limits,
+                    image: release.image.clone(),
+                    database: database.as_ref().map(|one| one.place),
+                    port: None,
+                    part: name.to_string(),
+                };
+                (name, request)
+            })
+            .collect();
+        deploy::start_programs(&state, &project.id, number, &programs).await
+    }
+    .await;
+    drop(busy);
+    let (program, result) = match started {
+        Ok(()) => (Value::Null, Ok(())),
+        Err((name, why)) if name.is_empty() => (Value::Null, Err(why)),
+        Err((name, why)) => (name.into(), Err(why)),
+    };
+    step_with(&state, &project, number, result, [("program", program)]).await
+}
+
+/// GET …/programs: the release's background programs, and how they do.
+async fn list_programs(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, number)): Path<(String, u32)>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    release_of(&state, &project, number).await?;
+    let items = deploy::programs(&state, &project.id, number)
+        .await
+        .map_err(|why| conflict("unavailable", &why))?;
+    Ok(Json(json!({ "items": items })).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2619,7 +2834,14 @@ async fn check(
     };
     let path = studio::clean_health_path(input.path.as_deref().unwrap_or_default())
         .map_err(|error| bad("bad_health", &error.public_message()))?;
-    release_of(&state, &project, number).await?;
+    let release = release_of(&state, &project, number).await?;
+    if release.serving.background {
+        let running = state.studio.running_releases(&project.id).await;
+        let runs = running.contains(&number);
+        return Ok(
+            Json(json!({ "running": runs, "healthy": runs, "status": null })).into_response(),
+        );
+    }
     let Some(port) = state.studio.port(&project.id, number).await else {
         return Ok(
             Json(json!({ "running": false, "healthy": false, "status": null })).into_response(),
@@ -2640,6 +2862,11 @@ struct ExecInput {
     #[serde(default)]
     snapshot: bool,
     log: Option<bool>,
+    /// Beside everything else: the app may be deployed meanwhile.
+    #[serde(default)]
+    apart: bool,
+    /// How long it may take ([`containers::MAX_EXEC_MINUTES`] at most).
+    minutes: Option<u32>,
 }
 
 /// POST …/exec: a command in the release's running container.
@@ -2652,7 +2879,10 @@ async fn exec(
     let project = engine_app(&state, &app, &id).await?;
     let command = clean_command(&input.command, true)?;
     let log = input.log.unwrap_or(true);
-    let busy = hold(&state, &project).await?;
+    let busy = match input.apart {
+        true => None,
+        false => Some(hold(&state, &project).await?),
+    };
     owner_of(&state, &project).await?;
     let release = release_of(&state, &project, number).await?;
     if state.studio.port_again(&project.id, number).await.is_none() {
@@ -2683,6 +2913,7 @@ async fn exec(
         release: number,
         command,
         image: release.image.clone(),
+        minutes: input.minutes,
     };
     let ran = state.studio.client.call(&request).await;
     drop(busy);
@@ -2867,6 +3098,9 @@ async fn add_to_log(
 #[derive(Debug, Deserialize)]
 struct LinesQuery {
     lines: Option<u32>,
+    /// A background program; without it the release's own output.
+    #[serde(default)]
+    program: String,
 }
 
 async fn output(
@@ -2878,7 +3112,8 @@ async fn output(
     let project = engine_app(&state, &app, &id).await?;
     release_of(&state, &project, number).await?;
     let lines = query.lines.unwrap_or(200).clamp(1, MAX_LINES);
-    let lines = state.studio.logs(&project.id, number, lines).await;
+    let of = &query.program;
+    let lines = state.studio.logs_of(&project.id, number, of, lines).await;
     Ok(Json(json!({ "lines": lines })).into_response())
 }
 

@@ -48,6 +48,15 @@ pub const DATA_MOUNT: &str = "/data";
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a command before going live may run.
 pub const EXEC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The longest a command may ask for.
+pub const MAX_EXEC_MINUTES: u32 = 6 * 60;
+
+/// How long a command may run in a release.
+pub fn exec_timeout(minutes: Option<u32>) -> Duration {
+    minutes.map_or(EXEC_TIMEOUT, |minutes| {
+        Duration::from_secs(u64::from(minutes.clamp(1, MAX_EXEC_MINUTES)) * 60)
+    })
+}
 pub const MAX_ENV: usize = 200;
 pub const MAX_ENV_BYTES: usize = 48 * 1024;
 pub const MAX_COMMAND: usize = 4096;
@@ -70,6 +79,15 @@ pub fn release_dir(data_dir: &Path, app: &str, release: u32) -> PathBuf {
     app_dir(data_dir, app)
         .join("releases")
         .join(release.to_string())
+}
+
+/// The name of a background program as it may end a container's name.
+pub fn valid_part(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// A project's id as it may name a folder and a container: a UUID.
@@ -152,7 +170,14 @@ pub enum Request {
         /// The port the app listens on, when that is not `$PORT`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         port: Option<u16>,
+        /// A background program beside the release's own container, by this
+        /// name ([`valid_part`]): nobody reaches it from outside, and Docker
+        /// starts it again when it ends.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        part: String,
     },
+    /// The background programs of a release: `{programs: [Program…]}`.
+    Programs { app: String, release: u32 },
     /// The ports the program in the release's container listens on, and the
     /// one RAST reaches it on: `{published, ports: [Listening…]}`
     /// ([`super::images::Listening`]).
@@ -173,6 +198,9 @@ pub enum Request {
         release: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         except: Option<u32>,
+        /// Only their background programs; the releases go on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parts: bool,
     },
     /// Run `command` once in the release's running container, in `/app`:
     /// `{success, output}`.
@@ -183,6 +211,9 @@ pub enum Request {
         /// What it runs in ([`crate::studio::plan::Plan::image`]).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         image: String,
+        /// How long it may take; without a word of it [`EXEC_TIMEOUT`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minutes: Option<u32>,
     },
     /// Make the release's image, from the Dockerfile in its folder or from
     /// the text in `from`: [`log_line`]s with what the builder says,
@@ -225,11 +256,14 @@ pub enum Request {
         url: String,
         branch: String,
     },
-    /// What the release printed last: `{lines}`.
+    /// What the release printed last, or a background program of it:
+    /// `{lines}`.
     Logs {
         app: String,
         release: u32,
         lines: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        part: String,
     },
     /// A shell in the release's running container, as the app runs there:
     /// after the answer, `{container}`, the same connection carries the
@@ -291,6 +325,21 @@ pub struct Listed {
     pub running: bool,
     #[serde(default)]
     pub port: Option<u16>,
+    /// Which background program of the release it is; empty: none, it is the
+    /// release's own container.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part: String,
+}
+
+/// A background program of a release, as Docker sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    pub name: String,
+    pub running: bool,
+    /// How often it ended and was started again.
+    pub restarts: u32,
+    /// What it ended with the last time.
+    pub code: i64,
 }
 
 /// How long RAST waits for the worker's answer: a little longer than the
@@ -303,7 +352,8 @@ fn answer_within(request: &Request) -> Duration {
             BUILD_TIMEOUT * 2 + Duration::from_secs(60)
         }
         Request::Build { .. } | Request::Image { .. } => BUILD_TIMEOUT + Duration::from_secs(60),
-        Request::Exec { .. } | Request::Git { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
+        Request::Exec { minutes, .. } => exec_timeout(*minutes) + Duration::from_secs(60),
+        Request::Git { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
         _ => Duration::from_secs(90),
     }
 }

@@ -689,11 +689,42 @@ health = "/health"
 before_live = "npx prisma migrate deploy"
 persist = ["uploads", "data/app.db"]
 dockerfile = false           # build it the usual way, though it has a Dockerfile
+root = "apps/web"            # the folder of the project the app is in
+image = "perl:5.42"          # for a language RAST has no plan for
+background = true            # a bot or a worker: it has no pages
+
+[pages]                      # pages of another folder, before the server
+root = "client"
+build = "npm run build"      # without these two: as RAST finds them
+dir = "dist"
+paths = ["/api", "/ws"]      # what the server answers
+
+[programs]                   # what runs all the time beside the server
+queue = "php artisan queue:work"
+
+[schedules.clean-up]         # a command at set times
+command = "php artisan app:clean-up"
+at = "0 3 * * *"             # minute, hour, day, month, weekday
+zone = "Asia/Jakarta"        # without it: the server's time
 ```
 
 Every field is optional. What **Settings** says comes first, then
 `rast.toml`, then what RAST finds by itself. A `rast.toml` with a field RAST
 does not know, or a value it cannot use, stops the deploy and says why.
+
+**Pages and a server in one project** become one app at one address: visitors
+open the pages, and the server answers what they ask of it. A request goes to
+the server when it is under one of `paths`, sends something (`POST`) or opens
+a WebSocket, and when the pages have no such file. Write `"/api -> /"` for a
+server that knows `/users` where the pages ask for `/api/users`, as many a
+development server's proxy has it. `pages = false` leaves the pages out.
+
+**Programs** start with each deployment, in the place of the ones before, and
+go back with it. They have the app's files, variables and database. One that
+ends is started again; one that ends right away keeps its deployment from
+going live. **Commands at set times** run in the live deployment, one run of
+each at a time; **Overview** has their last runs and what they printed, and
+**Run it now**. Neither runs for the preview of a pull request.
 
 Each app runs in a container of its own as RAST's service account, without
 access to other apps or the server's files, within the memory and cores of

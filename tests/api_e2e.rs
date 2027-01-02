@@ -10558,7 +10558,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -12467,7 +12467,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13827,7 +13827,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -14456,22 +14456,29 @@ async fn host_api_16_makes_apps_of_its_own_and_passes_them_on() {
 /// that answers there.
 type Running = std::collections::BTreeMap<(String, u32), (u16, tokio::task::AbortHandle)>;
 
+/// The background programs that "run" beside them: app, release and name, and
+/// whether it stays up.
+type Programs = std::collections::BTreeMap<(String, u32, String), bool>;
+
 /// RAST's Docker worker as far as web apps go, without Docker: it notes what
 /// it is asked, and a release that runs is a small web server in this
 /// process. `serve TEXT` answers every path with TEXT, `own PORT TEXT` does so
 /// once it is reached on that port, `exit` ends at once, `sleep MS` takes that
 /// long, and any other command works when it is a build or runs in a release,
-/// except `false`.
+/// except `false`. A background program runs, but for `exit`: that one is
+/// started again and again.
 fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let socket = rast::studio::containers::control_socket(&server.state.config.worker_socket);
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind the worker");
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let running = std::sync::Arc::new(std::sync::Mutex::new(Running::new()));
+    let programs = std::sync::Arc::new(std::sync::Mutex::new(Programs::new()));
     let notes = asked.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (asked, running) = (notes.clone(), running.clone());
+            let programs = programs.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
@@ -14489,12 +14496,34 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                         }
                         stays
                     });
+                    let mut programs = programs.lock().unwrap();
+                    programs.retain(|(of, number, _), _| *of != app || keep(*number));
                 };
                 if let Some(ms) = command.strip_prefix("sleep ") {
                     let ms = ms.parse().unwrap();
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 }
                 let mut answer = match request["do"].as_str().unwrap() {
+                    "run" if request["part"].is_string() => {
+                        let part = request["part"].as_str().unwrap().to_string();
+                        let stays = command != "exit";
+                        let mut programs = programs.lock().unwrap();
+                        programs.insert((app, release.unwrap(), part), stays);
+                        json!({})
+                    }
+                    "programs" => {
+                        let programs = programs.lock().unwrap();
+                        let of = programs
+                            .iter()
+                            .filter(|((of, number, _), _)| *of == app && Some(*number) == release);
+                        let all: Vec<Value> = of
+                            .map(|((_, _, name), stays)| {
+                                let (restarts, code) = if *stays { (0, 0) } else { (3, 1) };
+                                json!({"name": name, "running": stays, "restarts": restarts, "code": code})
+                            })
+                            .collect();
+                        json!({ "programs": all })
+                    }
                     "run" => {
                         let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         let port = web.local_addr().unwrap().port();
@@ -14522,9 +14551,19 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                             let task = tokio::spawn(async move {
                                 while let Ok((mut visitor, _)) = web.accept().await {
                                     let mut asks = [0u8; 4096];
-                                    let _ = visitor.read(&mut asks).await;
+                                    let size = visitor.read(&mut asks).await.unwrap_or(0);
+                                    // `echo`: the path it was asked; `/old` has moved.
+                                    let asks = String::from_utf8_lossy(&asks[..size]);
+                                    let path = asks.split(' ').nth(1).unwrap_or_default();
+                                    let (status, text) = match (text.as_str(), path) {
+                                        ("echo", "/old") => {
+                                            ("302 Found\r\nlocation: /login", "moved".to_string())
+                                        }
+                                        ("echo", path) => ("200 OK", format!("asked for {path}")),
+                                        _ => ("200 OK", text.clone()),
+                                    };
                                     let page = format!(
-                                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                                        "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
                                         text.len()
                                     );
                                     let _ = visitor.write_all(page.as_bytes()).await;
@@ -14544,12 +14583,24 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                             .map(|((app, release), (port, _))| {
                                 json!({"app": app, "release": release, "running": true, "port": port})
                             })
+                            .chain(programs.lock().unwrap().iter().map(
+                                |((app, release, part), stays)| {
+                                    json!({"app": app, "release": release, "running": stays, "part": part})
+                                },
+                            ))
                             .collect();
                         json!({ "containers": containers })
                     }
                     "keep" => {
                         let also = request["also"].as_u64().map(|n| n as u32);
                         stop(&|number| Some(number) == release || Some(number) == also);
+                        json!({})
+                    }
+                    "stop" if request["parts"] == true => {
+                        let mut programs = programs.lock().unwrap();
+                        programs.retain(|(of, number, _), _| {
+                            *of != app || release.is_some_and(|one| one != *number)
+                        });
                         json!({})
                     }
                     "stop" => {
@@ -14568,6 +14619,7 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                         let text = request["from"]["dockerfile"].as_str().unwrap_or_default();
                         if text.contains("RUN slowly") {
                             // Until RAST stops waiting for it.
+                            asked.lock().unwrap().push(json!({"do": "building"}));
                             let gone = rest.read(&mut [0u8; 1]).await;
                             asked
                                 .lock()
@@ -14614,7 +14666,10 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                     "exec" => {
                         json!({"success": command != "false", "output": format!("ran {command}\n")})
                     }
-                    "logs" => json!({"lines": ["its last line"]}),
+                    "logs" => match request["part"].as_str() {
+                        Some(part) => json!({"lines": [format!("the last line of {part}")]}),
+                        None => json!({"lines": ["its last line"]}),
+                    },
                     "image-sizes" => json!({"bytes": 700}),
                     _ => json!({}),
                 };
@@ -14756,7 +14811,7 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
     let admin = server.login("admin", ADMIN_PASSWORD).await;
     let pro = engine_provider(&server, &admin).await;
     let (_, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
-    assert_eq!(info["hostApi"], 24);
+    assert_eq!(info["hostApi"], 25);
 
     // What App Center brings to apps without an image of their own.
     for (id, kind, version) in [
@@ -14950,32 +15005,25 @@ async fn host_api_24_stops_a_build() {
             host_call(&server, &pro, "POST", &uri, Some(text)).await
         })
     };
-    let mut stopping = json!(false);
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        stopping = stop().await.1["stopping"].clone();
-        if stopping == true {
-            break;
+    let heard = async |what: &str| {
+        for _ in 0..200 {
+            let asked: Vec<Value> = asked.lock().unwrap().clone();
+            if asked.iter().any(|one| one["do"] == what) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    }
-    assert_eq!(stopping, true);
+        false
+    };
+    // Once the worker builds: before that it has nothing to stop.
+    assert!(heard("building").await, "the worker never built");
+    assert_eq!(stop().await.1["stopping"], true);
     let (status, body) = build.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], false, "{body}");
     assert_eq!(body["error"], "the build was stopped");
     // The worker hears it too, and stops the build itself.
-    for _ in 0..100 {
-        if asked
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|one| one["do"] == "stopped")
-        {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("the worker still builds");
+    assert!(heard("stopped").await, "the worker still builds");
 }
 
 #[tokio::test]
@@ -15013,6 +15061,327 @@ async fn host_api_24_finds_the_port_an_app_listens_on() {
     assert_eq!(body["app"]["liveRelease"], number, "{body}");
     let page = visit(&server, "/app/shop/").await.1;
     assert!(page.contains("from its own port"), "{page}");
+}
+
+#[tokio::test]
+async fn host_api_25_runs_programs_beside_a_release() {
+    let server = TestServer::start().await;
+    let asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let (id, one) = planned_app(&server, &pro, &[("server.js", "1")]).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let ask = async |number: u64, step: &str, input: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/{step}");
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    let get = async |path: &str| -> Value {
+        let uri = format!("{app}{path}");
+        host_call(&server, &pro, "GET", &uri, None).await.1
+    };
+    let program = |name: &str, command: &str| json!({"name": name, "command": command});
+
+    // They belong to a server that runs.
+    let queue = json!({"items": [program("queue", "php artisan queue:work")]});
+    let (status, body) = ask(one, "programs", queue.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_running");
+    let run = json!({"command": "serve one", "image": "dockerfile"});
+    let (_, body) = ask(one, "run", run).await;
+    assert_eq!(body["ok"], true, "{body}");
+    for (items, code) in [
+        (json!([program("../x", "a")]), "bad_program"),
+        (json!([program("a", "a"), program("a", "b")]), "bad_program"),
+        (json!([program("a", " ")]), "bad_command"),
+        (
+            Value::from_iter((0..9).map(|n| program(&format!("p{n}"), "a"))),
+            "too_many_programs",
+        ),
+    ] {
+        let (status, body) = ask(one, "programs", json!({ "items": items })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], code, "{body}");
+    }
+
+    // One that ends at once says why, and takes the others with it.
+    let both = json!({"items": [program("queue", "work"), program("mail", "exit")]});
+    let (status, body) = ask(one, "programs", both).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["ok"], &body["program"]),
+        (&json!(false), &json!("mail"))
+    );
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("`mail` stopped right after it started"),
+        "{error}"
+    );
+    assert!(error.contains("the last line of mail"), "{error}");
+    assert_eq!(
+        get(&format!("/releases/{one}/programs")).await["items"],
+        json!([])
+    );
+
+    // Those that stay up, with what the app itself is given.
+    let input = json!({
+        "items": [program("queue", "php artisan queue:work"), program("clock", "tick")],
+        "env": {"API_KEY": "hunter2"},
+    });
+    let (status, body) = ask(one, "programs", input).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let started: Vec<Value> = asked.lock().unwrap().clone();
+    let queue = started.iter().rfind(|one| one["part"] == "queue").unwrap();
+    assert_eq!(queue["do"], "run", "{queue}");
+    assert_eq!(queue["command"], "php artisan queue:work");
+    assert_eq!(queue["env"]["API_KEY"], "hunter2");
+    assert_eq!(queue["image"], "dockerfile");
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{app}/live"),
+        Some(json!({"release": one})),
+    )
+    .await;
+    assert_eq!(body["app"]["liveRelease"], one, "{body}");
+    let now = get("").await["now"].clone();
+    assert_eq!(now["running"], true, "{now}");
+    assert_eq!(
+        now["programs"],
+        json!([{"name": "clock", "running": true}, {"name": "queue", "running": true}])
+    );
+    let items = get(&format!("/releases/{one}/programs")).await["items"].clone();
+    assert_eq!(
+        items[0],
+        json!({"name": "clock", "running": true, "restarts": 0, "code": 0})
+    );
+    let said = get(&format!("/releases/{one}/output?program=queue")).await;
+    assert_eq!(said["lines"], json!(["the last line of queue"]));
+    assert!(visit(&server, "/app/shop/").await.1.contains("one"));
+
+    // Another release's take their place, and its server goes on.
+    let two = engine_release(&server, &pro, &id, &[("server.js", "2")]).await;
+    ask(two, "run", json!({"command": "serve two"})).await;
+    let (_, body) = ask(
+        two,
+        "programs",
+        json!({"items": [program("queue", "work")]}),
+    )
+    .await;
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(
+        get(&format!("/releases/{one}/programs")).await["items"],
+        json!([])
+    );
+    assert!(visit(&server, "/app/shop/").await.1.contains("one"));
+
+    // A command at set times keeps nobody from deploying; another one does.
+    for (apart, meanwhile) in [(true, StatusCode::OK), (false, StatusCode::CONFLICT)] {
+        let input = json!({"command": "sleep 900", "apart": apart, "minutes": 60, "log": false});
+        let (ran, live) = tokio::join!(ask(two, "exec", input), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let path = format!("{app}/live");
+            let input = json!({"release": two});
+            host_call(&server, &pro, "POST", &path, Some(input)).await
+        });
+        assert_eq!(ran.1["ok"], true, "{}", ran.1);
+        assert_eq!(live.0, meanwhile, "{}", live.1);
+    }
+    let told = asked.lock().unwrap().clone();
+    let told = told.iter().rfind(|one| one["do"] == "exec").unwrap();
+    assert_eq!(told["minutes"], 60, "{told}");
+
+    // A stop ends all of it.
+    host_call(&server, &pro, "POST", &format!("{app}/stop"), None).await;
+    assert_eq!(
+        get(&format!("/releases/{two}/programs")).await["items"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn host_api_25_serves_pages_before_a_server() {
+    let server = TestServer::start().await;
+    let _asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let files: &[(&str, &str)] = &[
+        ("server.js", "1"),
+        ("web/index.html", "the first page"),
+        ("web/logo.txt", "a logo"),
+        ("web/api/notes.txt", "never seen"),
+    ];
+    let (id, number) = planned_app(&server, &pro, files).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let run = async |input: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/run");
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    let input = |pages: Value| json!({"command": "serve from the server", "pages": pages});
+    for paths in [
+        json!(["api"]),
+        json!(["/"]),
+        json!(["/a/../b"]),
+        json!(["/a?b"]),
+    ] {
+        let (status, body) = run(input(json!({"dir": "web", "paths": paths}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_paths", "{body}");
+    }
+    let (_, body) = run(input(json!({"dir": "nowhere"}))).await;
+    assert_eq!(body["ok"], false, "{body}");
+    let said = body["error"].as_str().unwrap();
+    assert!(said.contains("no index.html in nowhere"), "{said}");
+
+    let (status, body) = run(input(json!({"dir": "web", "paths": ["/api/"]}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(
+        body["release"]["serving"],
+        json!({"pages": "web", "paths": ["/api"]})
+    );
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{app}/live"),
+        Some(json!({"release": number})),
+    )
+    .await;
+    assert_eq!(body["app"]["liveRelease"], number, "{body}");
+
+    let ask = async |method: &str, path: &str, accept: &'static str| -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", accept.parse().unwrap());
+        let uri = format!("/app/shop{path}");
+        let (_, _, page) = server.request(method, &uri, None, headers).await;
+        page.to_string()
+    };
+    let (page, data) = ("text/html,*/*;q=0.8", "application/json");
+    // Its files, and its page for the addresses it draws itself.
+    for (path, accept, want) in [
+        ("/", page, "the first page"),
+        ("/logo.txt", data, "a logo"),
+        ("/orders/5", page, "the first page"),
+        // What it has not is the server's: uploads, a script's questions.
+        ("/orders/5", data, "from the server"),
+        ("/uploads/a.png", "image/png", "from the server"),
+        // So is its path, whatever the pages have there.
+        ("/api", page, "from the server"),
+        ("/api/notes.txt", data, "from the server"),
+        ("/apis", page, "the first page"),
+    ] {
+        let got = ask("GET", path, accept).await;
+        assert!(got.contains(want), "{path} {accept}: {got}");
+    }
+    let got = ask("POST", "/", data).await;
+    assert!(got.contains("from the server"), "{got}");
+}
+
+/// Many a development server takes `/api` off before the app's server sees
+/// it: that server knows its `/users` only.
+#[tokio::test]
+async fn host_api_25_takes_a_path_off_for_the_server() {
+    let server = TestServer::start().await;
+    let _asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let files = &[("server.js", "1"), ("web/index.html", "the first page")];
+    let (id, number) = planned_app(&server, &pro, files).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let run = async |pages: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/run");
+        let input = json!({"command": "serve echo", "pages": pages});
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    // What is taken off is one of the server's paths.
+    let (status, body) = run(json!({"dir": "web", "paths": ["/api"], "without": ["/other"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_paths", "{body}");
+
+    let pages = json!({"dir": "web", "paths": ["/api", "/ws"], "without": ["/api/"]});
+    let (status, body) = run(pages).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["release"]["serving"],
+        json!({"pages": "web", "paths": ["/api", "/ws"], "without": ["/api"]})
+    );
+    let live = json!({"release": number});
+    host_call(&server, &pro, "POST", &format!("{app}/live"), Some(live)).await;
+    for (path, want) in [
+        ("/api/users?page=2", "asked for /users?page=2"),
+        ("/api", "asked for /"),
+        ("/ws/now", "asked for /ws/now"),
+        ("/uploads/a.png", "asked for /uploads/a.png"),
+    ] {
+        let (_, page) = visit(&server, &format!("/app/shop{path}")).await;
+        assert!(page.contains(want), "{path}: {page}");
+    }
+    // A redirect of its own comes back with what was taken off.
+    let uri = "/app/shop/api/old";
+    let (status, headers, _) = server.request("GET", uri, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "/app/shop/api/login");
+}
+
+#[tokio::test]
+async fn host_api_25_runs_an_app_in_the_background() {
+    let server = TestServer::start().await;
+    let _asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let (id, number) = planned_app(&server, &pro, &[("bot.py", "1")]).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let ask = async |step: &str, input: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/{step}");
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    for more in [json!({"health": "/up"}), json!({"pages": {"dir": "web"}})] {
+        let mut input = json!({"command": "python bot.py", "background": true});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let (status, body) = ask("run", input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_background", "{body}");
+    }
+    let ends = json!({"command": "exit", "background": true});
+    let (_, body) = ask("run", ends).await;
+    assert_eq!(body["ok"], false, "{body}");
+    let said = body["error"].as_str().unwrap();
+    assert!(said.contains("stopped right after it started"), "{said}");
+    assert!(said.contains("its last line"), "{said}");
+
+    // It answers nowhere, and that is right.
+    let stays = json!({"command": "own 1 quiet", "background": true});
+    let (status, body) = ask("run", stays).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["release"]["serving"], json!({"background": true}));
+    let (_, body) = ask("check", json!({})).await;
+    assert_eq!(
+        body,
+        json!({"running": true, "healthy": true, "status": null})
+    );
+    let live = json!({"release": number});
+    host_call(&server, &pro, "POST", &format!("{app}/live"), Some(live)).await;
+    let (status, page) = visit(&server, "/app/shop/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("works in the background"), "{page}");
 }
 
 #[tokio::test]
