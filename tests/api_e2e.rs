@@ -14334,6 +14334,20 @@ async fn host_api_16_makes_apps_of_its_own_and_passes_them_on() {
     assert_eq!(body["error"]["code"], "no_repository");
     let (status, body) = host_call(&server, &pro, "GET", &format!("{app}/folder"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // One that is gone since then is named: its owner moved it, maybe.
+    std::fs::create_dir(home.join("shop")).unwrap();
+    let folder = Some(json!({"folder": "/shop"}));
+    let (status, body) = host_call(&server, &pro, "PATCH", &app, folder).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::remove_dir(home.join("shop")).unwrap();
+    let from = Some(json!({"from": "folder"}));
+    let (_, body) = host_call(&server, &pro, "POST", &files, from).await;
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(
+        body["error"],
+        "the project's folder /shop is not in File Station"
+    );
     let (status, page) = admin_call(
         &server,
         &admin,

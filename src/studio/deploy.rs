@@ -2225,7 +2225,7 @@ pub(crate) async fn copy_project(
         // Root's folders: the root helper hands RAST a copy of its own.
         server_folders::copy_for_rast(&owner, &from, to)
             .await
-            .map_err(|e| e.public_message())?;
+            .map_err(|e| no_folder(&e, project))?;
         let to = to.to_path_buf();
         return tokio::task::spawn_blocking(move || drop_rebuilt(&to))
             .await
@@ -2234,12 +2234,24 @@ pub(crate) async fn copy_project(
     }
     let from = resolve_project(state, project)
         .await
-        .map_err(|e| e.public_message())?;
+        .map_err(|e| no_folder(&e, project))?;
     let to = to.to_path_buf();
     tokio::task::spawn_blocking(move || copy_folder(&from.open_folder()?, &to))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot copy the project: {e}"))
+}
+
+/// Why a project's folder cannot be copied. One that is not there is named:
+/// its owner moved it, maybe.
+fn no_folder(error: &AppError, project: &SandboxProject) -> String {
+    match error {
+        AppError::NotFound(_) => format!(
+            "the project's folder {} is not in File Station",
+            project.folder
+        ),
+        error => error.public_message(),
+    }
 }
 
 fn git_error(answer: &Value, branch: &str) -> String {
