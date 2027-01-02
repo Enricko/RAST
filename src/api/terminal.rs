@@ -31,7 +31,7 @@ use std::time::Duration;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path as AxumPath, State,
+        Path as AxumPath, Query, State,
     },
     http::{header, HeaderMap},
     response::Response,
@@ -55,7 +55,7 @@ use crate::{
     },
     error::{AppError, AppResult},
     state::AppState,
-    studio,
+    studio::{self, containers},
 };
 
 /// The browser must send its start message within this time.
@@ -140,11 +140,19 @@ pub(crate) fn same_origin(headers: &HeaderMap, cfg: &Config) -> bool {
         .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host.trim()))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AppTerminalQuery {
+    /// In what runs beside the app under this name, such as its database.
+    #[serde(default)]
+    service: String,
+}
+
 /// GET /api/studio/projects/{id}/terminal — WebSocket upgrade.
 pub async fn app_terminal(
     State(state): State<AppState>,
     admin: AdminUser,
     AxumPath(id): AxumPath<String>,
+    Query(AppTerminalQuery { service }): Query<AppTerminalQuery>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> AppResult<Response> {
@@ -155,25 +163,43 @@ pub async fn app_terminal(
     }
     let user = admin.0;
     let project = studio::owned_project(&state.db, &user, &id).await?;
+    if !service.is_empty() && !containers::valid_part(&service) {
+        return Err(AppError::bad_request("nothing beside an app has this name"));
+    }
     Ok(upgrade
         .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| run_app_terminal(socket, state, user, project.id)))
+        .on_upgrade(move |socket| run_app_terminal(socket, state, user, project.id, service)))
 }
 
-async fn run_app_terminal(mut socket: WebSocket, state: AppState, user: AuthUser, id: String) {
+async fn run_app_terminal(
+    mut socket: WebSocket,
+    state: AppState,
+    user: AuthUser,
+    id: String,
+    service: String,
+) {
     let Some(size) = started(&mut socket, &state, &user).await else {
         return;
+    };
+    let place = |number: Option<u32>| match number {
+        _ if !service.is_empty() => service.clone(),
+        Some(number) => format!("deployment #{number}"),
+        None => String::new(),
     };
     let entry = |name: &str, number: Option<u32>| {
         let entry = AuditLog::new("webapp.terminal")
             .actor(&user)
             .object("webapp", name);
-        match number {
-            Some(number) => entry.detail(format!("deployment #{number}")),
-            None => entry,
+        match place(number) {
+            place if place.is_empty() => entry,
+            place => entry.detail(place),
         }
     };
-    let (name, number, opened) = match open_app(&state, &id, size).await {
+    let opened = match service.as_str() {
+        "" => open_app(&state, &id, size).await,
+        service => open_beside(&state, &id, service, size).await,
+    };
+    let (name, number, opened) = match opened {
         Ok(parts) => parts,
         Err((name, number, error)) => {
             let message = error.public_message();
@@ -183,9 +209,9 @@ async fn run_app_terminal(mut socket: WebSocket, state: AppState, user: AuthUser
             return;
         }
     };
-    let opened_entry = entry(&name, Some(number)).success();
+    let opened_entry = entry(&name, number).success();
     audit::record_with_events(&state.db, &state.events, opened_entry).await;
-    let ready = json!({"type": "ready", "container": format!("deployment #{number}")}).to_string();
+    let ready = json!({"type": "ready", "container": place(number)}).to_string();
     if socket.send(Message::Text(ready.into())).await.is_err() {
         return;
     }
@@ -194,12 +220,30 @@ async fn run_app_terminal(mut socket: WebSocket, state: AppState, user: AuthUser
 
 type AppOpenError = (String, Option<u32>, AppError);
 
+/// A shell in what runs beside the app under this name.
+async fn open_beside(
+    state: &AppState,
+    id: &str,
+    service: &str,
+    size: (u16, u16),
+) -> Result<(String, Option<u32>, TerminalSession), AppOpenError> {
+    let project = studio::get_project(&state.db, id)
+        .await
+        .map_err(|error| (String::new(), None, error))?
+        .ok_or((String::new(), None, AppError::NotFound("project not found")))?;
+    let opened = state.studio.terminal_beside(&project.id, service, size);
+    match opened.await {
+        Ok(session) => Ok((project.name, None, session)),
+        Err(refused) => Err((project.name, None, AppError::conflict(refused.message))),
+    }
+}
+
 /// The app's live deployment, and a shell in it.
 async fn open_app(
     state: &AppState,
     id: &str,
     size: (u16, u16),
-) -> Result<(String, u32, TerminalSession), AppOpenError> {
+) -> Result<(String, Option<u32>, TerminalSession), AppOpenError> {
     let project = studio::get_project(&state.db, id)
         .await
         .map_err(|error| (String::new(), None, error))?
@@ -240,7 +284,7 @@ async fn open_app(
         .terminal(&project.id, number, &live.image, size)
         .await
         .map_err(|refused| fail(Some(number), AppError::conflict(refused.message)))?;
-    Ok((name, number, session))
+    Ok((name, Some(number), session))
 }
 
 /// The browser's first message, with the session's CSRF token: the size of

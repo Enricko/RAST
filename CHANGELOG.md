@@ -34,9 +34,18 @@ this file by `scripts/changelog-section.sh`.
   stop and go back with it (`…/releases/{n}/programs`); pages from a folder of
   their own that go before the server (`run` with `pages`); and apps that only
   work in the background, such as a bot (`run` with `background`).
+- **What an app needs runs beside it** (host API 26; `worker/webapps/services.rs`):
+  an app package can give a web app a database or a cache of its own from a
+  public image (`PUT …/apps/{id}/services/{name}`). It runs as RAST's account
+  without capabilities in a network that only this app is in, its data stays
+  through deployments, and it stops, starts and goes with the app. Copies of
+  its data go into an account's files and come from there, and a window can
+  open a console in it.
 
 ### Fixed
 
+- **An app whose image keeps a folder apart leaves nothing behind**: each
+  deployment of one with a `VOLUME` left a nameless Docker volume on the disk.
 - **Overload protection no longer makes others wait for a slowed program**
   (`overload/engine/disk.rs`): a program that kept the disk busy was held by a
   limit on the disk. What it had written waits in the memory until the disk has

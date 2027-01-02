@@ -46,6 +46,9 @@ pub const APP_MOUNT: &str = "/app";
 pub const DATA_MOUNT: &str = "/data";
 /// How long a build may take.
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long what runs beside an app may take until it is ready: a database
+/// makes its files the first time.
+pub const SERVICE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// How long a command before going live may run.
 pub const EXEC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The longest a command may ask for.
@@ -89,6 +92,84 @@ pub fn valid_part(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
+
+/// What runs beside an app as long as the app does, whichever release of it
+/// is live: its database, say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Service {
+    /// A public image, such as `postgres:18`.
+    pub image: String,
+    /// What it runs, word by word; empty: what its image says.
+    pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Where it keeps its data in the container; empty: it keeps none.
+    pub data: String,
+    /// A command that works once it is ready, run beside it.
+    pub ready: String,
+    pub limits: Limits,
+}
+
+impl Service {
+    /// Why RAST does not run this.
+    pub fn check(&self) -> Result<(), String> {
+        if !image_name(&self.image) {
+            return Err("give the name of an image, such as postgres:18".into());
+        }
+        let long = |text: &str| text.len() > MAX_COMMAND || text.contains('\0');
+        let words = &self.command;
+        if words.len() > 64 || words.iter().any(|word| long(word)) || long(&self.ready) {
+            return Err("a command is too long".into());
+        }
+        let data = self.data.strip_prefix('/');
+        let inside = data.is_some_and(|path| {
+            path.len() <= 200
+                && path.split('/').all(|one| {
+                    !matches!(one, "" | "." | "..")
+                        && one
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+        });
+        if !self.data.is_empty() && !inside {
+            return Err("its data is in a folder of its own, such as /var/lib/data".into());
+        }
+        check_env(&self.env)
+    }
+
+    /// What makes one of these another one: all but its limits, which
+    /// change while it runs.
+    pub fn digest(&self) -> String {
+        let same = Self {
+            limits: Limits::NONE,
+            ..self.clone()
+        };
+        let text = serde_json::to_vec(&same).unwrap_or_default();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &text);
+        digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Whether this names an image as Docker writes it: a registry and folders, a
+/// name, a tag, a digest.
+pub fn image_name(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-/:@".contains(&b);
+    (1..=300).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(plain)
+        && !name.ends_with([':', '/', '@'])
+        && !name.contains("//")
+        && !name.contains("..")
+}
+
+/// The folder of what runs beside an app: its data in `data`, and in
+/// `share` what RAST hands it or takes from it ([`SHARE_MOUNT`]).
+pub fn service_dir(data_dir: &Path, app: &str, name: &str) -> PathBuf {
+    app_dir(data_dir, app).join("services").join(name)
+}
+
+/// Where a copy of a database is written, or read, in its container.
+pub const SHARE_MOUNT: &str = "/rast";
 
 /// A project's id as it may name a folder and a container: a UUID.
 pub fn valid_app(id: &str) -> bool {
@@ -178,6 +259,27 @@ pub enum Request {
     },
     /// The background programs of a release: `{programs: [Program…]}`.
     Programs { app: String, release: u32 },
+    /// Run this beside the app from now on, where the app's containers find
+    /// it by its name ([`valid_part`]), and wait until it is ready: `{made}`,
+    /// false when it was there as it should be.
+    Service {
+        app: String,
+        name: String,
+        service: Box<Service>,
+    },
+    /// What runs beside the app, or beside every app:
+    /// `{services: [Beside…]}`.
+    Services {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+    },
+    /// Stop and remove what runs beside the app, or one of it; the data
+    /// stays.
+    EndServices {
+        app: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+    },
     /// The ports the program in the release's container listens on, and the
     /// one RAST reaches it on: `{published, ports: [Listening…]}`
     /// ([`super::images::Listening`]).
@@ -214,6 +316,10 @@ pub enum Request {
         /// How long it may take; without a word of it [`EXEC_TIMEOUT`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         minutes: Option<u32>,
+        /// In what runs beside the app under this name, whatever the
+        /// release.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        service: String,
     },
     /// Make the release's image, from the Dockerfile in its folder or from
     /// the text in `from`: [`log_line`]s with what the builder says,
@@ -264,6 +370,10 @@ pub enum Request {
         lines: u32,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         part: String,
+        /// Of what runs beside the app under this name, whatever the
+        /// release.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        service: String,
     },
     /// A shell in the release's running container, as the app runs there:
     /// after the answer, `{container}`, the same connection carries the
@@ -274,6 +384,10 @@ pub enum Request {
         /// What it runs in ([`crate::studio::plan::Plan::image`]).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         image: String,
+        /// In what runs beside the app under this name, whatever the
+        /// release.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        service: String,
         cols: u16,
         rows: u16,
     },
@@ -342,6 +456,19 @@ pub struct Program {
     pub code: i64,
 }
 
+/// What runs beside an app ([`Service`]), as Docker sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beside {
+    pub app: String,
+    pub name: String,
+    pub image: String,
+    pub running: bool,
+    /// How often it ended and was started again.
+    pub restarts: u32,
+    /// What it ended with the last time.
+    pub code: i64,
+}
+
 /// How long RAST waits for the worker's answer: a little longer than the
 /// worker lets the request run. An image is built from a Dockerfile, which
 /// downloads its base image first, as long as a build may take; one from a
@@ -352,8 +479,12 @@ fn answer_within(request: &Request) -> Duration {
             BUILD_TIMEOUT * 2 + Duration::from_secs(60)
         }
         Request::Build { .. } | Request::Image { .. } => BUILD_TIMEOUT + Duration::from_secs(60),
+        // Its image may have to be fetched first.
+        Request::Service { .. } => BUILD_TIMEOUT + SERVICE_TIMEOUT + Duration::from_secs(120),
         Request::Exec { minutes, .. } => exec_timeout(*minutes) + Duration::from_secs(60),
         Request::Git { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
+        // A database writes down what it has, after the app's own programs.
+        Request::Stop { .. } | Request::EndServices { .. } => Duration::from_secs(240),
         _ => Duration::from_secs(90),
     }
 }
@@ -455,22 +586,9 @@ impl Client {
         }
     }
 
-    /// Open a shell in the release's running container
-    /// ([`Request::Terminal`]); dropping the session hangs it up.
-    pub async fn terminal(
-        &self,
-        app: &str,
-        release: u32,
-        image: &str,
-        (cols, rows): (u16, u16),
-    ) -> Result<TerminalSession, Refused> {
-        let request = Request::Terminal {
-            app: app.to_string(),
-            release,
-            image: image.to_string(),
-            cols,
-            rows,
-        };
+    /// Open a shell in a running container ([`Request::Terminal`]);
+    /// dropping the session hangs it up.
+    pub async fn terminal(&self, request: Request) -> Result<TerminalSession, Refused> {
         let lost = |e: std::io::Error| Refused {
             code: "unavailable".into(),
             message: format!("lost the Docker helper: {e}"),
@@ -605,6 +723,56 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_runs_beside_an_app_is_checked() {
+        let postgres = Service {
+            image: "postgres:18".into(),
+            data: "/var/lib/postgresql".into(),
+            ready: "pg_isready -h 127.0.0.1".into(),
+            ..Service::default()
+        };
+        assert_eq!(postgres.check(), Ok(()));
+        for image in [
+            "redis:8-alpine",
+            "pgvector/pgvector:pg18",
+            "ghcr.io/a/b:1.2",
+            "localhost:5000/x",
+            "postgres@sha256:0123",
+        ] {
+            assert!(image_name(image), "{image}");
+        }
+        for image in ["", "-v", "a b", "a:", "a//b", "../x", "--privileged", "a$b"] {
+            assert!(!image_name(image), "{image}");
+        }
+        for data in ["data", "/", "/a/../b", "/a,readonly", "/a b", "/a/"] {
+            let one = Service {
+                data: data.into(),
+                ..postgres.clone()
+            };
+            assert!(one.check().is_err(), "{data}");
+        }
+        let path = Service {
+            env: [("PATH".to_string(), "/x".to_string())].into(),
+            ..postgres.clone()
+        };
+        assert!(path.check().is_err());
+
+        // Other limits leave it the one it is; another password does not.
+        let limited = Service {
+            limits: Limits {
+                memory_mb: Some(512),
+                cpus: None,
+            },
+            ..postgres.clone()
+        };
+        assert_eq!(limited.digest(), postgres.digest());
+        let other = Service {
+            env: [("POSTGRES_PASSWORD".to_string(), "b".to_string())].into(),
+            ..postgres.clone()
+        };
+        assert_ne!(other.digest(), postgres.digest());
+    }
 
     #[test]
     fn requests_from_before_still_read_and_still_look_the_same() {

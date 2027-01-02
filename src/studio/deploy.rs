@@ -432,6 +432,7 @@ impl StudioManager {
             release,
             lines,
             part: part.to_string(),
+            service: String::new(),
         };
         match self.client.call(&request).await {
             Ok(value) => serde_json::from_value(value["lines"].clone()).unwrap_or_default(),
@@ -439,20 +440,56 @@ impl StudioManager {
         }
     }
 
-    /// Stop the app's containers; its files stay.
     /// A shell in the release's running container, as the app runs there.
     pub async fn terminal(
         &self,
         id: &str,
         release: u32,
         image: &str,
-        size: (u16, u16),
+        (cols, rows): (u16, u16),
     ) -> Result<crate::docker::TerminalSession, Refused> {
-        self.client.terminal(id, release, image, size).await
+        let request = Request::Terminal {
+            app: id.to_string(),
+            release,
+            image: image.to_string(),
+            service: String::new(),
+            cols,
+            rows,
+        };
+        self.client.terminal(request).await
     }
 
+    /// A shell in what runs beside the app under this name.
+    pub async fn terminal_beside(
+        &self,
+        id: &str,
+        service: &str,
+        (cols, rows): (u16, u16),
+    ) -> Result<crate::docker::TerminalSession, Refused> {
+        let request = Request::Terminal {
+            app: id.to_string(),
+            release: 0,
+            image: String::new(),
+            service: service.to_string(),
+            cols,
+            rows,
+        };
+        self.client.terminal(request).await
+    }
+
+    /// Stop the app's containers; its files stay.
     pub async fn stop(&self, id: &str) -> Result<(), Refused> {
-        let known = self.listed(true).await.iter().any(|one| one.app == id);
+        let mut known = self.listed(true).await.iter().any(|one| one.app == id);
+        if !known {
+            let ask = Request::Services {
+                app: Some(id.to_string()),
+            };
+            if let Ok(answer) = self.client.call(&ask).await {
+                known = answer["services"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty());
+            }
+        }
         let result = if known {
             let request = Request::Stop {
                 app: id.to_string(),
@@ -1362,6 +1399,7 @@ async fn run_before_live(
         command: command.to_string(),
         image: image.to_string(),
         minutes: None,
+        service: String::new(),
     };
     let ran = state
         .studio
@@ -1773,7 +1811,7 @@ fn said_once(lines: &[String]) -> &[String] {
 }
 
 /// Why a program is not up, with what it printed last.
-fn with_last_words(why: String, last: &str) -> String {
+pub(super) fn with_last_words(why: String, last: &str) -> String {
     match last.trim().is_empty() {
         true => why,
         false => format!("{why}. It printed:\n{last}"),
@@ -1806,7 +1844,7 @@ const TOLD_LINES: usize = 15;
 /// Node.js says of its own code, which would push the error out of them.
 /// When they still begin in the middle of a stack, the error's own lines go
 /// first.
-fn last_words(lines: &[String]) -> String {
+pub(super) fn last_words(lines: &[String]) -> String {
     // Node.js's and Java's `at …`, Ruby's `from …`, PHP's `#4 …`, Elixir's
     // `(app 1.0.0) lib/…`.
     let frame = |line: &str| {
@@ -2435,6 +2473,20 @@ pub async fn recover(state: &AppState) {
         let _ = state.studio.client.call(&request).await;
     }
     state.studio.forget();
+    // Also for an app that only has a release waiting for Promote.
+    let staged: HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT r.project_id FROM web_app_releases r
+         JOIN sandbox_projects p ON p.id = r.project_id
+         WHERE r.state = 'staged' AND r.files = 1 AND p.stopped = 0
+           AND r.number > COALESCE(p.live_release, 0)",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    let runs = |app: &str| live.get(app).is_some_and(Option::is_some) || staged.contains(app);
+    super::services::recover(state, runs).await;
 }
 
 // ---------------------------------------------------------------- copying

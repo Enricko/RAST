@@ -61,6 +61,9 @@
 //! | GET | `/v1/engine/catalog` | (19) `{templates:[template]}`: curated Web App Catalog templates compiled into RAST (9Router, WordPress, Ghost, n8n, …), each with its fields, database requirement, memory recommendation and Dockerfile |
 //! | GET | `/v1/engine/catalog/{id}` | (19) `{template}`: one Web App Catalog template by id (404 `unknown_template`) |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/template` | (19) `{template, values?, baseUrl?}` → `{ok, release, template, image, env, secretKeys, database, healthPath, memoryMb, openPath, notes}`: validates `values`, generates server-side secrets, unpacks the template's `Dockerfile` and helper files into the release, and returns the rendered run config for the regular `image` → `run` → `live` steps |
+//! | GET | `/v1/engine/apps/{id}/services` | (26) `{items: [{name, image, running, restarts, code, bytes}]}`: what runs beside the app as long as the app does, such as its database |
+//! | PUT, DELETE | `/v1/engine/apps/{id}/services/{name}` | (26) PUT `{image, command?, env?, data?, ready?, limits?}` → `{ok, made?, error?}`: this runs beside the app from now on, where its containers find it by `name`; the same again changes nothing, something else takes its place and keeps its data. DELETE ends it, its data too with `?data=true` |
+//! | GET, POST | `/v1/engine/apps/{id}/services/{name}/output`, `…/exec` | (26) what it printed last; `{command, minutes?}` → `{ok, output}`: a command in it |
 //! | GET | `/v1/engine/apps/{id}/releases/{n}/output?lines=` | `{lines}`: what its container printed last; (25) `program=`: a background program of it |
 //!
 //! `env` is what the app gets, at most what Web Apps allows. With
@@ -79,6 +82,8 @@
 //! nothing. A step goes on to its end when the package stops waiting for its
 //! answer; `GET …/releases/{n}` then tells how it went. Any other app gets 403 `not_granted`; an app this package does
 //! not run, 403 `not_yours`; an unknown one, 404 `unknown_app`.
+
+mod services;
 
 use std::{
     collections::BTreeMap,
@@ -223,6 +228,7 @@ pub fn routes() -> Router<AppState> {
             get(read_log).post(add_to_log),
         )
         .route("/v1/engine/apps/{id}/releases/{number}/output", get(output))
+        .merge(services::routes())
         .route_layer(middleware::from_fn(to_the_end))
 }
 
@@ -2914,6 +2920,7 @@ async fn exec(
         command,
         image: release.image.clone(),
         minutes: input.minutes,
+        service: String::new(),
     };
     let ran = state.studio.client.call(&request).await;
     drop(busy);

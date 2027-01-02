@@ -373,11 +373,26 @@ impl Storage {
                 message: "this app has too many open uploads, finish or cancel one first",
             });
         }
+        self.init_numbered(pool, user, dir, name, size, Some(app_id))
+            .await
+    }
+
+    /// An upload session under the first name that is free: `name`, then
+    /// `name (1)`, `name (2)`, …
+    async fn init_numbered(
+        &self,
+        pool: &SqlitePool,
+        user: &AuthUser,
+        dir: &str,
+        name: &str,
+        size: u64,
+        app: Option<&str>,
+    ) -> AppResult<(InitUploadResponse, String)> {
         let mut last = AppError::conflict("a file with that name already exists");
         for number in 0..=MAX_NAME_TRIES {
             let candidate = numbered_name(name, number);
             match self
-                .init_chunked_upload_as(pool, user, dir, &candidate, size, false, Some(app_id))
+                .init_chunked_upload_as(pool, user, dir, &candidate, size, false, app)
                 .await
             {
                 Ok(init) => return Ok((init, candidate)),
@@ -386,6 +401,66 @@ impl Storage {
             }
         }
         Err(last)
+    }
+
+    /// Moves a file RAST has made into an account's files, as an upload of
+    /// it would go there (name, quota, size); the name gets a number when it
+    /// is taken. `from` is gone afterwards, whatever came of it.
+    pub async fn keep_file(
+        &self,
+        pool: &SqlitePool,
+        user: &AuthUser,
+        dir: &str,
+        name: &str,
+        from: &Path,
+    ) -> AppResult<ops::EntryDto> {
+        // Out of reach of who wrote it first: what it is cannot change then.
+        let taken = self.uploads_root.join(format!("{}.part", Uuid::new_v4()));
+        let moved = match tokio::fs::rename(from, &taken).await {
+            Err(error) if error.raw_os_error() == Some(EXDEV) => copy_over(from, &taken).await,
+            moved => moved.map_err(AppError::from),
+        };
+        let kept = match moved {
+            Ok(()) => self.keep_taken(pool, user, dir, name, &taken).await,
+            Err(error) => Err(error),
+        };
+        let _ = tokio::fs::remove_file(&taken).await;
+        let _ = tokio::fs::remove_file(from).await;
+        kept
+    }
+
+    async fn keep_taken(
+        &self,
+        pool: &SqlitePool,
+        user: &AuthUser,
+        dir: &str,
+        name: &str,
+        taken: &Path,
+    ) -> AppResult<ops::EntryDto> {
+        let meta = tokio::fs::symlink_metadata(taken).await?;
+        if !meta.is_file() {
+            return Err(AppError::bad_request("only regular files can be kept"));
+        }
+        let (init, _) = self
+            .init_numbered(pool, user, dir, name, meta.len(), None)
+            .await?;
+        let session = self.upload_snapshot(&init.upload_id, user.id)?;
+        let placed = async {
+            // Who may read it is as for every other upload.
+            let mode = tokio::fs::metadata(&session.temp_path).await?.permissions();
+            tokio::fs::set_permissions(taken, mode).await?;
+            tokio::fs::rename(taken, &session.temp_path).await?;
+            self.record_written(&init.upload_id, user.id, meta.len())?;
+            self.complete_chunked_upload(pool, user, &init.upload_id)
+                .await
+        }
+        .await;
+        if placed.is_err() {
+            let _ = self
+                .cancel_chunked_upload(pool, user, &init.upload_id)
+                .await;
+        }
+        placed
     }
 
     /// A chunked upload into Server folders (`crate::storage::server`): the
@@ -706,6 +781,19 @@ impl Storage {
     }
 }
 
+/// The bytes of a regular file into a new one, on another filesystem.
+async fn copy_over(from: &Path, to: &Path) -> AppResult<()> {
+    let mut from = safe_path::open_read_no_follow_async(from).await?;
+    let mut to = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .await?;
+    tokio::io::copy(&mut from, &mut to).await?;
+    to.flush().await?;
+    Ok(())
+}
+
 /// Flush and fsync the temporary file, then move it into place. Falls back to
 /// copy + rename when the data and storage directories are on different
 /// filesystems (the configured layout allows that).
@@ -823,6 +911,48 @@ mod tests {
             alice: auth_user(1, "alice"),
             bob: auth_user(2, "bob"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_rast_made_goes_into_an_accounts_files() {
+        let ctx = setup().await;
+        let made = ctx._dir.path().join("made");
+        let keep = async |text: &[u8]| {
+            std::fs::write(&made, text).unwrap();
+            let kept = ctx
+                .storage
+                .keep_file(&ctx.pool, &ctx.alice, "/", "shop.dump", &made)
+                .await;
+            assert!(std::fs::symlink_metadata(&made).is_err(), "it is gone");
+            kept
+        };
+        assert_eq!(keep(b"one").await.unwrap().path, "/shop.dump");
+        assert_eq!(keep(b"two").await.unwrap().path, "/shop (1).dump");
+        let home = ctx.storage.home_dir("alice");
+        assert_eq!(std::fs::read(home.join("shop.dump")).unwrap(), b"one");
+        // As big as the account may still keep, and no bigger.
+        let refused = keep(&vec![0; 1_000_000]).await;
+        assert!(
+            matches!(refused, Err(AppError::PayloadTooLarge(_))),
+            "{refused:?}"
+        );
+        std::os::unix::fs::symlink("/etc/passwd", &made).unwrap();
+        let link = ctx
+            .storage
+            .keep_file(&ctx.pool, &ctx.alice, "/", "x", &made)
+            .await;
+        assert!(link.is_err());
+        assert!(!home.join("x").exists());
+        // Nothing of what was refused stays.
+        let parts = std::fs::read_dir(ctx.storage.uploads_dir()).unwrap();
+        assert_eq!(parts.count(), 0);
+        let (used, reserved): (i64, i64) = sqlx::query_as(
+            "SELECT used_bytes, reserved_bytes FROM storage_usage WHERE user_id = 1",
+        )
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!((used, reserved), (6, 0));
     }
 
     async fn init(ctx: &Ctx, name: &str, size: u64, overwrite: bool) -> InitUploadResponse {
