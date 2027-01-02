@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use axum::{
@@ -167,6 +167,32 @@ async fn serve_release(
         let root = dir.join(&live.public_dir);
         return serve_static_from_dir(&dir, &root, subpath, site.base()).await;
     }
+    let serving = &live.serving;
+    if serving.background {
+        return notice(
+            StatusCode::OK,
+            &project.name,
+            "This app works in the background. It has no pages to show here.",
+        );
+    }
+    if let Some(pages) = &serving.pages {
+        let dir =
+            containers::release_dir(&state.config.data_dir, &project.id, live.number).join("app");
+        let of_server = !matches!(*request.method(), Method::GET | Method::HEAD)
+            || crate::codeserver::proxy::is_websocket(request.headers())
+            || serving.is_the_servers(&format!("/{}", subpath.trim_start_matches('/')));
+        if !of_server {
+            let (found, root) = find_page(&dir, &dir.join(pages), subpath).await;
+            let file = match found {
+                Found::File(file) => Some(file),
+                Found::Page(page) if opens_a_page(request.headers()) => Some(page),
+                _ => None,
+            };
+            if let Some(file) = file {
+                return send_page(&file, &root, site.base()).await;
+            }
+        }
+    }
     let stream = match state.studio.port(&project.id, live.number).await {
         Some(port) => TcpStream::connect(("127.0.0.1", port)).await.ok(),
         None => None,
@@ -200,15 +226,45 @@ async fn serve_release(
     proxy(stream, subpath, request, site, proto, visitor).await
 }
 
+/// What a path is among a folder of pages.
+enum Found {
+    /// A file, or a folder's own page.
+    File(PathBuf),
+    /// No file, but what may be the address of a page that the app's first
+    /// one draws itself.
+    Page(PathBuf),
+    Nothing(StatusCode, &'static str),
+}
+
+/// Whether a browser opens this as a page, and no script or picture asks.
+fn opens_a_page(headers: &HeaderMap) -> bool {
+    let value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    match value("sec-fetch-mode") {
+        Some(mode) => mode == "navigate",
+        None => value("accept").is_some_and(|types| types.contains("text/html")),
+    }
+}
+
 /// Serve `subpath` from `root`, a folder of the project at `project_dir`.
-/// The project folder is the anchor: a public folder (or any part of its
-/// path) that is a link out of the project serves nothing.
 async fn serve_static_from_dir(
     project_dir: &Path,
     root: &Path,
     subpath: &str,
     base_prefix: &str,
 ) -> Response {
+    let (found, root) = find_page(project_dir, root, subpath).await;
+    match found {
+        Found::File(file) | Found::Page(file) => send_page(&file, &root, base_prefix).await,
+        Found::Nothing(status, why) => (status, why).into_response(),
+    }
+}
+
+/// What `subpath` is in `root`, a folder of the project at `project_dir`, and
+/// where that folder really is. The project folder is the anchor: a public
+/// folder (or any part of its path) that is a link out of the project serves
+/// nothing.
+async fn find_page(project_dir: &Path, root: &Path, subpath: &str) -> (Found, PathBuf) {
+    let nothing = |status, why| (Found::Nothing(status, why), PathBuf::new());
     let rel = subpath.trim_start_matches('/');
     let mut target = root.to_path_buf();
     for comp in Path::new(rel).components() {
@@ -218,11 +274,11 @@ async fn serve_static_from_dir(
             Component::Normal(part)
                 if part.as_encoded_bytes().starts_with(b".") && part != ".well-known" =>
             {
-                return (StatusCode::NOT_FOUND, "file not found").into_response();
+                return nothing(StatusCode::NOT_FOUND, "file not found");
             }
             Component::Normal(part) => target.push(part),
             Component::CurDir => {}
-            _ => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
+            _ => return nothing(StatusCode::BAD_REQUEST, "invalid path"),
         }
     }
 
@@ -230,22 +286,21 @@ async fn serve_static_from_dir(
         tokio::fs::canonicalize(project_dir).await,
         tokio::fs::canonicalize(root).await,
     ) else {
-        return (StatusCode::NOT_FOUND, "project directory not found").into_response();
+        return nothing(StatusCode::NOT_FOUND, "project directory not found");
     };
     if !canon_root.starts_with(&canon_project) {
-        return (
+        return nothing(
             StatusCode::NOT_FOUND,
             "the public folder is outside the project",
-        )
-            .into_response();
+        );
     }
 
     if target.is_dir() {
         target = target.join("index.html");
     }
 
-    let chosen = match tokio::fs::canonicalize(&target).await {
-        Ok(p) if p.starts_with(&canon_root) && p.is_file() => p,
+    let found = match tokio::fs::canonicalize(&target).await {
+        Ok(p) if p.starts_with(&canon_root) && p.is_file() => Found::File(p),
         _ => {
             let looks_like_asset = rel
                 .rsplit('/')
@@ -254,17 +309,23 @@ async fn serve_static_from_dir(
             // The page apps fall back to, held to the same rule: a link
             // named index.html serves nothing from outside.
             match tokio::fs::canonicalize(canon_root.join("index.html")).await {
-                Ok(p) if !looks_like_asset && p.starts_with(&canon_root) && p.is_file() => p,
-                _ => return (StatusCode::NOT_FOUND, "file not found").into_response(),
+                Ok(p) if !looks_like_asset && p.starts_with(&canon_root) && p.is_file() => {
+                    Found::Page(p)
+                }
+                _ => Found::Nothing(StatusCode::NOT_FOUND, "file not found"),
             }
         }
     };
+    (found, canon_root)
+}
 
-    let bytes = match tokio::fs::read(&chosen).await {
+/// A file of an app's pages, whose folder really is `canon_root`.
+async fn send_page(chosen: &Path, canon_root: &Path, base_prefix: &str) -> Response {
+    let bytes = match tokio::fs::read(chosen).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::NOT_FOUND, "cannot read file").into_response(),
     };
-    let mime = mime_guess::from_path(&chosen).first_or_octet_stream();
+    let mime = mime_guess::from_path(chosen).first_or_octet_stream();
     let is_html =
         mime.type_() == mime_guess::mime::TEXT && mime.subtype() == mime_guess::mime::HTML;
     let is_css = mime.type_() == mime_guess::mime::TEXT && mime.subtype() == mime_guess::mime::CSS;
@@ -277,7 +338,7 @@ async fn serve_static_from_dir(
     } else if !base_prefix.is_empty() && is_css {
         rewrite_css(&String::from_utf8_lossy(&bytes), base_prefix).into_bytes()
     } else if !base_prefix.is_empty() && is_js {
-        rewrite_js_static_assets(&String::from_utf8_lossy(&bytes), &canon_root, base_prefix)
+        rewrite_js_static_assets(&String::from_utf8_lossy(&bytes), canon_root, base_prefix)
             .into_bytes()
     } else {
         bytes

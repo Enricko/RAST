@@ -1096,6 +1096,28 @@ container where it listens, asks it there and names that `port` in the answer.
 An app that listens on 127.0.0.1 alone is told so in `error`. From then on the
 package sends `port` with each `run` of that release.
 
+`hostApi` 25 lets an app have more than one server:
+
+| Route | Does |
+| --- | --- |
+| `POST /v1/engine/apps/{id}/releases/{n}/programs` | `{items: [{name, command}], env?, limits?}` → `{ok, release, error?, program?}`: these are the app's background programs from now on, such as a queue worker or a scheduler: at most 8, each with a name of lower-case letters, digits and hyphens. They run beside the release's server, which has to run already, in containers like its own: with its image, its files, `/data` and its database, and with the variables and limits that are sent. Nobody reaches them from outside. Those of any other release stop first, as two of different code would take the same work. They have to stay up for five seconds; when one does not, all of them stop, `program` names it and `error` has what it printed last |
+| `GET /v1/engine/apps/{id}/releases/{n}/programs` | `{items: [{name, running, restarts, code}]}`: how they do. Docker starts one that ends again; `restarts` counts that, `code` is what it ended with the last time |
+| `GET /v1/engine/apps/{id}/releases/{n}/output?program=` | what one of them printed last |
+
+`now.programs` of an app names those of its live release. They stop and go
+with their release: `live`, `stop`, `fail` and removing the release take them
+along.
+
+`run` takes two more words. `background: true` is for an app without pages,
+such as a bot: it is well when it keeps running for ten seconds, `check` says
+whether it runs, and its address says that it works in the background.
+`pages: {dir, paths?}` puts pages before the server: `dir` is their folder in
+the release's files (the `publicDir` that `image` with `output: "files"`
+answers, or one of the project). A request goes to the server when it is not a
+plain `GET`, when it opens a WebSocket, or when it is under one of `paths`
+(`/api`); then to a file of the pages; then, when a browser opens a page, to
+the pages' `index.html`; and else to the server.
+
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").
 

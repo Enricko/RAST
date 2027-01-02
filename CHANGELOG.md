@@ -29,6 +29,11 @@ this file by `scripts/changelog-section.sh`.
   nothing is built; Docker needs no `buildx` for it. An app that listens on
   another port than `$PORT` is found there, and one that listens on 127.0.0.1
   alone is told so. See [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md).
+- **An app can have more than one server** (host API 25; schema v56): background
+  programs beside the server of a release, such as a queue worker, which start,
+  stop and go back with it (`…/releases/{n}/programs`); pages from a folder of
+  their own that go before the server (`run` with `pages`); and apps that only
+  work in the background, such as a bot (`run` with `background`).
 
 ### Fixed
 

@@ -15184,6 +15184,138 @@ async fn host_api_25_runs_programs_beside_a_release() {
 }
 
 #[tokio::test]
+async fn host_api_25_serves_pages_before_a_server() {
+    let server = TestServer::start().await;
+    let _asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let files: &[(&str, &str)] = &[
+        ("server.js", "1"),
+        ("web/index.html", "the first page"),
+        ("web/logo.txt", "a logo"),
+        ("web/api/notes.txt", "never seen"),
+    ];
+    let (id, number) = planned_app(&server, &pro, files).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let run = async |input: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/run");
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    let input = |pages: Value| json!({"command": "serve from the server", "pages": pages});
+    for paths in [
+        json!(["api"]),
+        json!(["/"]),
+        json!(["/a/../b"]),
+        json!(["/a?b"]),
+    ] {
+        let (status, body) = run(input(json!({"dir": "web", "paths": paths}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_paths", "{body}");
+    }
+    let (_, body) = run(input(json!({"dir": "nowhere"}))).await;
+    assert_eq!(body["ok"], false, "{body}");
+    let said = body["error"].as_str().unwrap();
+    assert!(said.contains("no index.html in nowhere"), "{said}");
+
+    let (status, body) = run(input(json!({"dir": "web", "paths": ["/api/"]}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(
+        body["release"]["serving"],
+        json!({"pages": "web", "paths": ["/api"]})
+    );
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{app}/live"),
+        Some(json!({"release": number})),
+    )
+    .await;
+    assert_eq!(body["app"]["liveRelease"], number, "{body}");
+
+    let ask = async |method: &str, path: &str, accept: &'static str| -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", accept.parse().unwrap());
+        let uri = format!("/app/shop{path}");
+        let (_, _, page) = server.request(method, &uri, None, headers).await;
+        page.to_string()
+    };
+    let (page, data) = ("text/html,*/*;q=0.8", "application/json");
+    // Its files, and its page for the addresses it draws itself.
+    for (path, accept, want) in [
+        ("/", page, "the first page"),
+        ("/logo.txt", data, "a logo"),
+        ("/orders/5", page, "the first page"),
+        // What it has not is the server's: uploads, a script's questions.
+        ("/orders/5", data, "from the server"),
+        ("/uploads/a.png", "image/png", "from the server"),
+        // So is its path, whatever the pages have there.
+        ("/api", page, "from the server"),
+        ("/api/notes.txt", data, "from the server"),
+        ("/apis", page, "the first page"),
+    ] {
+        let got = ask("GET", path, accept).await;
+        assert!(got.contains(want), "{path} {accept}: {got}");
+    }
+    let got = ask("POST", "/", data).await;
+    assert!(got.contains("from the server"), "{got}");
+}
+
+#[tokio::test]
+async fn host_api_25_runs_an_app_in_the_background() {
+    let server = TestServer::start().await;
+    let _asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let (id, number) = planned_app(&server, &pro, &[("bot.py", "1")]).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let ask = async |step: &str, input: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/{step}");
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    for more in [json!({"health": "/up"}), json!({"pages": {"dir": "web"}})] {
+        let mut input = json!({"command": "python bot.py", "background": true});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let (status, body) = ask("run", input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_background", "{body}");
+    }
+    let ends = json!({"command": "exit", "background": true});
+    let (_, body) = ask("run", ends).await;
+    assert_eq!(body["ok"], false, "{body}");
+    let said = body["error"].as_str().unwrap();
+    assert!(said.contains("stopped right after it started"), "{said}");
+    assert!(said.contains("its last line"), "{said}");
+
+    // It answers nowhere, and that is right.
+    let stays = json!({"command": "own 1 quiet", "background": true});
+    let (status, body) = ask("run", stays).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["release"]["serving"], json!({"background": true}));
+    let (_, body) = ask("check", json!({})).await;
+    assert_eq!(
+        body,
+        json!({"running": true, "healthy": true, "status": null})
+    );
+    let live = json!({"release": number});
+    host_call(&server, &pro, "POST", &format!("{app}/live"), Some(live)).await;
+    let (status, page) = visit(&server, "/app/shop/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("works in the background"), "{page}");
+}
+
+#[tokio::test]
 async fn host_api_16_starts_servers_next_to_the_live_one() {
     let server = TestServer::start().await;
     let asked = fake_worker(&server);

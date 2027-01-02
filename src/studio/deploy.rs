@@ -90,9 +90,48 @@ pub struct Release {
     pub commit: String,
     /// What it runs in ([`plan::Plan::image`]).
     pub image: String,
+    #[serde(skip_serializing_if = "Serving::is_usual")]
+    pub serving: Serving,
     /// The database it was deployed with ([`super::mysql::find`]).
     #[serde(skip)]
     pub database_id: Option<i64>,
+}
+
+/// What a release with a server is besides the pages it answers with itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Serving {
+    /// It works in the background: it has no pages, and only has to run.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// The folder of its files with pages that go before the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<String>,
+    /// What the server answers whatever those pages have: `/api`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+impl Serving {
+    fn is_usual(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// As the database keeps it.
+    pub fn kept(&self) -> String {
+        match self.is_usual() {
+            true => String::new(),
+            false => serde_json::to_string(self).unwrap_or_default(),
+        }
+    }
+
+    /// Whether `path` is the server's, whatever the pages have.
+    pub fn is_the_servers(&self, path: &str) -> bool {
+        self.paths.iter().any(|own| {
+            path.strip_prefix(own.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -437,6 +476,7 @@ fn row_to_release(row: &sqlx::sqlite::SqliteRow) -> Release {
         finished_at: row.get("finished_at"),
         commit: row.get("git_commit"),
         image: row.get("image"),
+        serving: serde_json::from_str(&row.get::<String, _>("serving")).unwrap_or_default(),
         database_id: row.get("database_id"),
     }
 }
@@ -1591,6 +1631,34 @@ pub(crate) async fn start_and_check(
     };
     let last = last_words(&studio.logs(id, number, LAST_LINES).await);
     Err(with_last_words(why, &last))
+}
+
+/// How long a release without pages has to keep running until it counts as
+/// started.
+const BACKGROUND_SETTLES: Duration = Duration::from_secs(10);
+
+/// Start a release's container that works in the background: it is well when
+/// it keeps running.
+pub(crate) async fn start_and_stay(
+    state: &AppState,
+    id: &str,
+    number: u32,
+    request: &Request,
+) -> Result<(), String> {
+    start_container(state, request).await?;
+    set_stage(state, id, number, "check").await;
+    let since = Instant::now();
+    loop {
+        if !state.studio.running_releases(id).await.contains(&number) {
+            let last = last_words(&state.studio.logs(id, number, LAST_LINES).await);
+            let why = "the app stopped right after it started".to_string();
+            return Err(with_last_words(why, &last));
+        }
+        if since.elapsed() >= BACKGROUND_SETTLES {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// How long a background program has to keep running until it counts as
