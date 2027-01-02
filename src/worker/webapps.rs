@@ -30,7 +30,9 @@ use tokio::{
 };
 
 use super::{
-    apply_socket_permissions, docker_command, prepare_socket_path,
+    apply_socket_permissions,
+    builder::{send_built, Builder, Job, Look, Out},
+    docker_command, prepare_socket_path,
     sandbox::{args, SandboxLauncher},
     stderr_summary,
     terminal::{self, Shell},
@@ -43,10 +45,11 @@ use crate::{
     server_mysql::Place,
     studio::{
         containers::{
-            app_dir, check_env, control_socket, log_line, release_dir, valid_app, Listed, Request,
-            APP_MOUNT, APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
+            app_dir, check_env, control_socket, log_line, release_dir, valid_app, ImageFrom,
+            ImageOutput, Listed, Request, APP_MOUNT, APP_PORT, BUILD_TIMEOUT, DATA_MOUNT,
+            EXEC_TIMEOUT, MAX_COMMAND,
         },
-        mysql,
+        images, mysql,
         plan::{DOCKERFILE, LANGUAGE_IMAGES},
     },
     terminal::helper::Refusal,
@@ -56,16 +59,18 @@ const QUICK: Duration = Duration::from_secs(30);
 const START: Duration = Duration::from_secs(60);
 /// What an app gets to finish its requests before it is ended.
 const STOP_GRACE: u32 = 10;
-const NETWORK: &str = "rast-web";
+pub(super) const NETWORK: &str = "rast-web";
 const LABEL: &str = "rast.web";
 const LABEL_APP: &str = "rast.web.app";
 const LABEL_RELEASE: &str = "rast.web.release";
 /// Whose app it is: two RASTs on one server leave each other's alone.
 const LABEL_DATA: &str = "rast.web.data";
 /// The longest request line.
-const MAX_REQUEST: usize = 128 * 1024;
-/// The most of a build's log sent without the end of its line.
-const MAX_LOG_PART: usize = 64 * 1024;
+const MAX_REQUEST: usize = 1024 * 1024;
+/// What Railpack may be told besides a project's own files.
+const MAX_PLAN_CONFIG: usize = 64 * 1024;
+/// The most of what Railpack said about a project.
+const MAX_SAID: usize = 16 * 1024;
 /// The shell of an app's terminal: bash when its image has one, else sh.
 /// RAST's account has no name in the image, so the prompt is where it is.
 const APP_SHELL: &str = r"if command -v bash >/dev/null 2>&1; then PS1='\w\$ ' exec bash --norc; else PS1='$ ' exec sh; fi";
@@ -93,6 +98,7 @@ pub(super) struct WebApps {
     allowed_uid: u32,
     /// The apps' terminals that are open.
     terminals: Arc<Semaphore>,
+    builder: Arc<Builder>,
 }
 
 /// Bind the Web Apps socket next to the worker's.
@@ -114,6 +120,7 @@ pub(super) fn start(cfg: &Config, options: &Arc<WorkerOptions>) -> std::io::Resu
         socket,
         allowed_uid,
         terminals: Arc::new(Semaphore::new(MAX_EXEC_SESSIONS)),
+        builder: Arc::new(Builder::new(options.clone(), &cfg.data_dir)),
     })
 }
 
@@ -164,6 +171,19 @@ fn folders(data_dir: &Path, app: &str, release: u32) -> Result<Folders, Refusal>
     }
     let (uid, gid) = owner.unwrap_or_default();
     Ok(Folders { uid, gid, ..found })
+}
+
+/// A folder of a release's files: a real one inside them, whatever links lead
+/// to it.
+fn inside(app: &Path, root: &str) -> Result<PathBuf, Refusal> {
+    let gone = || Refusal::new("invalid", "the project has no such folder");
+    let base = std::fs::canonicalize(app).map_err(|_| gone())?;
+    let real = std::fs::canonicalize(app.join(root)).map_err(|_| gone())?;
+    let below = real.strip_prefix(&base).map_err(|_| gone())?;
+    if !real.is_dir() || below.to_str().is_none_or(|path| path.contains(',')) {
+        return Err(gone());
+    }
+    Ok(app.join(below))
 }
 
 /// The release's build log, as a build or its tests write it.
@@ -340,6 +360,15 @@ fn exposed_port(text: &str) -> u16 {
     }
 }
 
+/// The port inside a container that RAST reaches it on, from its
+/// `HostConfig.PortBindings`.
+fn bound_port(text: &str) -> Option<u16> {
+    let bindings: BTreeMap<String, Value> = serde_json::from_str(text.trim()).ok()?;
+    bindings
+        .keys()
+        .find_map(|key| key.strip_suffix("/tcp")?.parse().ok())
+}
+
 struct Spec<'a> {
     name: &'a str,
     data_dir: &'a Path,
@@ -359,6 +388,17 @@ struct Spec<'a> {
     tests: bool,
     /// The app's database socket folder, for [`mysql::SOCKET_DIR`].
     database: Option<&'a Path>,
+    /// The port the app listens on, when that is not `$PORT`.
+    port: Option<u16>,
+}
+
+/// How a release's container is started.
+#[derive(Default)]
+struct How {
+    build: bool,
+    tests: bool,
+    database: Option<Place>,
+    port: Option<u16>,
 }
 
 /// Fetch the branch's newest commit into the release: its files in
@@ -453,7 +493,7 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
             "--log-opt",
             "max-file=2",
             "--publish",
-            &format!("127.0.0.1::{port}"),
+            &format!("127.0.0.1::{}", spec.port.unwrap_or(port)),
             "-e",
             &format!("HOME={DATA_MOUNT}"),
         ]));
@@ -733,6 +773,107 @@ impl WebApps {
         }
     }
 
+    /// Build a release's image, or its files, from a text
+    /// ([`Request::Image`] with `from`). It stops when this is dropped.
+    async fn build_from(
+        &self,
+        app: &str,
+        release: u32,
+        from: &ImageFrom,
+        rast: &mut OwnedWriteHalf,
+    ) -> Result<Value, Refusal> {
+        let invalid = |why: String| Refusal::new("invalid", why);
+        images::clean_dockerfile(&from.dockerfile).map_err(invalid)?;
+        let target = images::clean_target(&from.target).map_err(invalid)?;
+        check_env(&from.variables).map_err(invalid)?;
+        let folders = folders(&self.data_dir, app, release)?;
+        let folder = inside(&folders.app, &from.root)?;
+        let context = self
+            .builder
+            .seen(&folder)
+            .ok_or_else(|| unavailable("the release's folder cannot be used"))?;
+        self.network().await?;
+        let (header, tag) = match from.output {
+            ImageOutput::Nothing => (TESTS_HEADER, String::new()),
+            _ => (BUILD_HEADER, image_tag(app, release)),
+        };
+        let mut say = format!("\n{header}\n");
+        let turn = self.builder.turn();
+        if turn.is_none() {
+            say.push_str("Another build runs on this server. This one starts right after it.\n");
+        }
+        let _ = rast.write_all(log_line(&say).as_bytes()).await;
+        let turn = match turn {
+            Some(turn) => turn,
+            None => self.builder.wait_turn().await?,
+        };
+        let job = Job {
+            id: format!("{app}-{release}"),
+            app,
+            context: Some(context),
+            dockerfile: &from.dockerfile,
+            ignore: &from.ignore,
+            target: &target,
+            variables: &from.variables,
+            user: &format!("{}:{}", folders.uid, folders.gid),
+            labels: self.labels(app, release),
+            out: match from.output {
+                ImageOutput::Image => Out::Image(&tag),
+                ImageOutput::Files => Out::Files,
+                ImageOutput::Nothing => Out::Nothing,
+            },
+        };
+        let built = self.builder.build(&job, rast).await;
+        drop(turn);
+        let built = built?;
+        Ok(json!({
+            "success": built,
+            "error": if built { "" } else { "the build did not work" },
+        }))
+    }
+
+    /// Say how to build and start a release's files ([`Request::Plan`]).
+    async fn plan(
+        &self,
+        app: &str,
+        release: u32,
+        root: &str,
+        config: &str,
+    ) -> Result<Value, Refusal> {
+        if config.len() > MAX_PLAN_CONFIG || config.contains('\0') {
+            return Err(Refusal::new("invalid", "not a plan's settings"));
+        }
+        let folders = folders(&self.data_dir, app, release)?;
+        let folder = inside(&folders.app, root)?;
+        self.network().await?;
+        let mut labels = self.labels(app, release);
+        labels.push((LABEL.into(), "build".into()));
+        let look = Look {
+            name: &format!("{}-plan", container(app, release)),
+            labels,
+            folder: &folder,
+            user: &format!("{}:{}", folders.uid, folders.gid),
+        };
+        let looked = self.builder.look(&look, config).await?;
+        let said: String = looked.said.chars().take(MAX_SAID).collect();
+        Ok(json!({
+            "success": looked.error.is_empty(),
+            "error": looked.error,
+            "plan": looked.plan,
+            "info": looked.info,
+            "said": said,
+        }))
+    }
+
+    /// Whose a container or an image is.
+    fn labels(&self, app: &str, release: u32) -> Vec<(String, String)> {
+        vec![
+            (LABEL_APP.into(), app.into()),
+            (LABEL_RELEASE.into(), release.to_string()),
+            (LABEL_DATA.into(), self.data_dir.display().to_string()),
+        ]
+    }
+
     /// Remove the images a release's Dockerfile made, or all of the app's.
     async fn drop_images(&self, app: &str, release: Option<u32>) -> Result<Value, Refusal> {
         if !valid_app(app) {
@@ -813,8 +954,14 @@ impl WebApps {
         command: &str,
         env: &BTreeMap<String, String>,
         limits: Limits,
-        (build, tests, database): (bool, bool, Option<Place>),
+        how: How,
     ) -> Result<(bool, String), Refusal> {
+        let How {
+            build,
+            tests,
+            database,
+            port,
+        } = how;
         // Only an image of its own may run without a command: its own.
         let own_command = image == DOCKERFILE && !build;
         if (command.trim().is_empty() && !own_command)
@@ -857,6 +1004,7 @@ impl WebApps {
             build,
             tests,
             database: socket_dir.as_deref(),
+            port,
         });
         let mut docker = docker_command(&self.options);
         docker
@@ -1254,7 +1402,11 @@ impl WebApps {
                         &command,
                         &env,
                         limits,
-                        (true, tests, None),
+                        How {
+                            build: true,
+                            tests,
+                            ..How::default()
+                        },
                     )
                     .await?;
                 Ok(json!({"success": ok, "error": error}))
@@ -1267,6 +1419,7 @@ impl WebApps {
                 limits,
                 image,
                 database,
+                port,
             } => {
                 let (ok, error) = self
                     .start_container(
@@ -1274,7 +1427,11 @@ impl WebApps {
                         &command,
                         &env,
                         limits,
-                        (false, false, database),
+                        How {
+                            database,
+                            port,
+                            ..How::default()
+                        },
                     )
                     .await?;
                 if !ok {
@@ -1376,10 +1533,27 @@ impl WebApps {
                 }
                 Ok(json!({"success": output.success, "output": text}))
             }
-            Request::Image { .. } => Err(Refusal::new(
+            Request::Image { .. } | Request::Plan { .. } => Err(Refusal::new(
                 "invalid",
-                "an image's log needs its connection",
+                "a build needs a connection of its own",
             )),
+            Request::Ports { app, release } => {
+                if !valid_app(&app) {
+                    return Err(Refusal::new("invalid", "not a web app"));
+                }
+                let name = container(&app, release);
+                let format = "{{json .HostConfig.PortBindings}}";
+                let bound = self
+                    .sandbox
+                    .docker(
+                        args(&["container", "inspect", "--format", format, &name]),
+                        QUICK,
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                let ports = self.builder.ports(&name).await?;
+                Ok(json!({"published": bound_port(&bound.stdout), "ports": ports}))
+            }
             Request::DropImages { app, release } => self.drop_images(&app, release).await,
             Request::Git {
                 app,
@@ -1478,38 +1652,58 @@ async fn handle(apps: Arc<WebApps>, stream: UnixStream) {
         return;
     }
     let answer = match request {
-        Ok(Request::Image { app, release }) => apps.build_image(&app, release, &mut write).await,
+        Ok(Request::Image {
+            app,
+            release,
+            from: None,
+        }) => apps.build_image(&app, release, &mut write).await,
+        // Nobody waits for these once RAST is gone: they stop.
+        Ok(Request::Image {
+            app,
+            release,
+            from: Some(from),
+        }) => {
+            let built = tokio::select! {
+                built = apps.build_from(&app, release, &from, &mut write) => Some(built),
+                () = gone(&mut reader) => None,
+            };
+            apps.builder.rest_later();
+            let Some(built) = built else {
+                tracing::info!(%app, release, "a web app's build was stopped");
+                return;
+            };
+            built
+        }
+        Ok(Request::Plan {
+            app,
+            release,
+            root,
+            config,
+        }) => {
+            let planned = tokio::select! {
+                planned = apps.plan(&app, release, &root, &config) => Some(planned),
+                () = gone(&mut reader) => None,
+            };
+            apps.builder.rest_later();
+            let Some(planned) = planned else { return };
+            planned
+        }
         Ok(request) => apps.answer(request).await,
         Err(refusal) => Err(refusal),
     };
     let _ = write.write_all(answer_line(answer).as_bytes()).await;
 }
 
+/// Until RAST's end of a connection closes: it sends one line and then waits.
+async fn gone(rast: &mut (impl AsyncRead + Unpin)) {
+    let mut more = [0u8; 64];
+    while matches!(rast.read(&mut more).await, Ok(read) if read > 0) {}
+}
+
 /// Send what a build says to RAST, whole lines at a time, until it ends. A
 /// build goes on when RAST is gone: what it says is then read and dropped.
-async fn send_log(mut said: impl AsyncRead + Unpin, rast: &mut (impl AsyncWrite + Unpin)) {
-    let mut chunk = vec![0; 8 * 1024];
-    let mut kept = Vec::new();
-    let mut heard = true;
-    loop {
-        let read = said.read(&mut chunk).await.unwrap_or(0);
-        kept.extend_from_slice(&chunk[..read]);
-        let line_end = kept.iter().rposition(|byte| *byte == b'\n');
-        let whole = match line_end {
-            _ if read == 0 => kept.len(),
-            Some(at) => at + 1,
-            None if kept.len() >= MAX_LOG_PART => kept.len(),
-            None => 0,
-        };
-        if heard && whole > 0 {
-            let line = log_line(&String::from_utf8_lossy(&kept[..whole]));
-            heard = rast.write_all(line.as_bytes()).await.is_ok();
-        }
-        kept.drain(..whole);
-        if read == 0 {
-            return;
-        }
-    }
+async fn send_log(said: impl AsyncRead + Unpin, rast: &mut (impl AsyncWrite + Unpin)) {
+    send_built(said, None::<tokio::io::Empty>, rast).await;
 }
 
 /// The answer's line: `{ok: true, …}` or `{ok: false, code, message}`.
@@ -1530,6 +1724,7 @@ fn answer_line(answer: Result<Value, Refusal>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::builder::MAX_LOG_PART;
 
     const APP: &str = "3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f";
 
@@ -1582,6 +1777,7 @@ mod tests {
                 build,
                 tests,
                 database: None,
+                port: None,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1619,6 +1815,7 @@ mod tests {
             build: false,
             tests: false,
             database: Some(&socket_dir),
+            port: None,
         })
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -1646,6 +1843,77 @@ mod tests {
         assert!(!tests.contains("--publish") && !tests.contains("target=/data"));
         assert!(tests.contains("exec >>/release/build.log") && tests.contains(TESTS_HEADER));
         assert!(!tests.contains(BUILD_HEADER));
+    }
+
+    #[test]
+    fn an_app_is_reached_on_the_port_it_listens_on() {
+        let base = Path::new("/d/webapps/x");
+        let found = Folders {
+            app: base.join("releases/2/app"),
+            release: base.join("releases/2"),
+            data: base.join("data"),
+            cache: base.join("cache"),
+            uid: 993,
+            gid: 980,
+        };
+        let run = |port| {
+            let words = run_args(Spec {
+                name: "rast-web-x-2",
+                data_dir: Path::new("/d"),
+                app: APP,
+                release: 2,
+                folders: &found,
+                runtimes: None,
+                env: vec![],
+                limits: Limits::NONE,
+                image: "rast-web-x:2",
+                flavor: Flavor::Built { port: APP_PORT },
+                command: "",
+                build: false,
+                tests: false,
+                database: None,
+                port,
+            });
+            let words: Vec<_> = words.iter().map(|word| word.to_string_lossy()).collect();
+            words.join(" ")
+        };
+        assert!(run(None).contains("--publish 127.0.0.1::8080 "));
+        let own = run(Some(8000));
+        assert!(own.contains("--publish 127.0.0.1::8000 "), "{own}");
+        // What the app is told stays as it was.
+        assert!(own.contains("-e PORT=8080 "), "{own}");
+        let bound = r#"{"8000/tcp":[{"HostIp":"127.0.0.1","HostPort":""}]}"#;
+        assert_eq!(bound_port(bound), Some(8000));
+        assert_eq!(bound_port("null"), None);
+    }
+
+    #[test]
+    fn a_projects_folder_is_a_real_one_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("releases/1/app");
+        std::fs::create_dir_all(app.join("apps/web")).unwrap();
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
+        std::fs::write(app.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other"), app.join("away")).unwrap();
+        std::os::unix::fs::symlink("apps/web", app.join("site")).unwrap();
+        assert_eq!(inside(&app, "").unwrap(), app.join(""));
+        assert_eq!(inside(&app, "apps/web").unwrap(), app.join("apps/web"));
+        // A link inside is followed to where it leads, so the builder, which
+        // sees these folders elsewhere, follows none.
+        assert_eq!(inside(&app, "site").unwrap(), app.join("apps/web"));
+        for bad in ["away", "..", "../../../other", "/etc", "file", "none"] {
+            assert!(inside(&app, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rast_is_gone_when_its_end_closes() {
+        let (rast, mut heard) = tokio::io::duplex(64);
+        let waited = tokio::time::timeout(Duration::from_millis(50), gone(&mut heard)).await;
+        assert!(waited.is_err(), "RAST is still there");
+        drop(rast);
+        let waited = tokio::time::timeout(Duration::from_secs(5), gone(&mut heard)).await;
+        assert!(waited.is_ok());
     }
 
     #[tokio::test]
@@ -1752,6 +2020,7 @@ mod tests {
                 build,
                 tests,
                 database: None,
+                port: None,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())

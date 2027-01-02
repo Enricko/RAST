@@ -2,8 +2,9 @@
 //! ([`crate::worker`], `webapps.rs`) over `<run dir>/webapps.sock`, one JSON
 //! line each way, and the web server's client. Before its answer to
 //! [`Request::Image`] the worker sends what Docker says, in lines of its own
-//! ([`log_line`]): RAST adds them to the release's build log, as the worker
-//! may only read the releases.
+//! ([`log_line`]), and the files a build makes ([`data_line`]): RAST adds
+//! them to the release's build log and folder, as the worker may only read
+//! the releases.
 //!
 //! The worker trusts nothing it is sent as a path: an app is its project's
 //! id, a release its number, and their folders are
@@ -15,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
@@ -30,7 +32,9 @@ use crate::{
 };
 
 /// The longest line the worker sends.
-const MAX_ANSWER: usize = 1024 * 1024;
+const MAX_ANSWER: usize = 2 * 1024 * 1024;
+/// The most the files a build makes weigh together.
+const MAX_MADE: u64 = 4 << 30;
 /// How long the worker may take to open a terminal.
 const TERMINAL_WAIT: Duration = Duration::from_secs(30);
 
@@ -145,7 +149,14 @@ pub enum Request {
         /// [`crate::studio::mysql::SOCKET_DIR`], read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         database: Option<Place>,
+        /// The port the app listens on, when that is not `$PORT`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
     },
+    /// The ports the program in the release's container listens on, and the
+    /// one RAST reaches it on: `{published, ports: [Listening…]}`
+    /// ([`super::images::Listening`]).
+    Ports { app: String, release: u32 },
     /// It works: keep it running, also after the server restarts, and stop
     /// the app's other releases.
     Keep {
@@ -173,9 +184,27 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         image: String,
     },
-    /// Make the release's image from the Dockerfile in its folder:
-    /// [`log_line`]s with what Docker says, then `{success, error}`.
-    Image { app: String, release: u32 },
+    /// Make the release's image, from the Dockerfile in its folder or from
+    /// the text in `from`: [`log_line`]s with what the builder says,
+    /// [`data_line`]s with the files it makes, then `{success, error}`. The
+    /// build of a text stops when this connection does.
+    Image {
+        app: String,
+        release: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<Box<ImageFrom>>,
+    },
+    /// Look at the release's files, in its folder `root`, and say how to
+    /// build and start them: `{success, error, plan, info, said}`. `config`
+    /// is what Railpack is told besides, as its `railpack.json`.
+    Plan {
+        app: String,
+        release: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        root: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        config: String,
+    },
     /// Remove the images made for one release, or for every one of the app.
     DropImages {
         app: String,
@@ -220,6 +249,36 @@ pub enum Request {
     List,
 }
 
+/// An image built from a text ([`Request::Image`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImageFrom {
+    pub dockerfile: String,
+    /// What stays out of it ([`super::images::ignore_file`]); empty: what the
+    /// project's own `.dockerignore` says.
+    pub ignore: String,
+    /// The folder of the release's files it is built in; empty: all of them.
+    pub root: String,
+    /// The stage it stops at; empty: the last one.
+    pub target: String,
+    /// What the build may read from one secret file.
+    pub variables: BTreeMap<String, String>,
+    pub output: ImageOutput,
+}
+
+/// What a build makes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageOutput {
+    /// The release's image.
+    #[default]
+    Image,
+    /// The files of its last stage, sent to RAST.
+    Files,
+    /// Nothing: whether it works is what is asked (the tests).
+    Nothing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
     pub app: String,
@@ -231,20 +290,26 @@ pub struct Listed {
 
 /// How long RAST waits for the worker's answer: a little longer than the
 /// worker lets the request run. An image is built from a Dockerfile, which
-/// downloads its base image first, as long as a build may take.
+/// downloads its base image first, as long as a build may take; one from a
+/// text may wait as long for the builds before it.
 fn answer_within(request: &Request) -> Duration {
     match request {
+        Request::Image { from: Some(_), .. } | Request::Plan { .. } => {
+            BUILD_TIMEOUT * 2 + Duration::from_secs(60)
+        }
         Request::Build { .. } | Request::Image { .. } => BUILD_TIMEOUT + Duration::from_secs(60),
         Request::Exec { .. } | Request::Git { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
         _ => Duration::from_secs(90),
     }
 }
 
-/// A part of a build's log, on its way from the worker to RAST.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LogPart {
-    log: String,
+/// A part of a build's log, or of the files it makes, on its way from the
+/// worker to RAST.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+enum Part {
+    Log(String),
+    Data(String),
 }
 
 /// The line that carries `text` to the release's build log.
@@ -252,6 +317,21 @@ pub fn log_line(text: &str) -> String {
     let mut line = json!({ "log": text }).to_string();
     line.push('\n');
     line
+}
+
+/// The line that carries a part of the files a build makes.
+pub fn data_line(bytes: &[u8]) -> String {
+    let mut line = json!({ "data": BASE64.encode(bytes) }).to_string();
+    line.push('\n');
+    line
+}
+
+/// Where the parts of a build go as they come.
+#[derive(Default)]
+struct Taken<'a> {
+    log: Option<&'a Path>,
+    /// A new file for the files it makes, as a tar archive.
+    files: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,7 +347,7 @@ impl Client {
     }
 
     pub async fn call(&self, request: &Request) -> Result<Value, Refused> {
-        self.ask(request, None).await
+        self.ask(request, Taken::default()).await
     }
 
     /// Make the release's image ([`Request::Image`]); what Docker says is
@@ -276,12 +356,42 @@ impl Client {
         let request = Request::Image {
             app: app.to_string(),
             release,
+            from: None,
         };
-        self.ask(&request, Some(&folder.join("build.log"))).await
+        let log = folder.join("build.log");
+        let taken = Taken {
+            log: Some(&log),
+            files: None,
+        };
+        self.ask(&request, taken).await
     }
 
-    async fn ask(&self, request: &Request, log: Option<&Path>) -> Result<Value, Refused> {
-        match tokio::time::timeout(answer_within(request), self.exchange(request, log)).await {
+    /// Build the release's image, or its files, from a text; its log is added
+    /// to the one in `folder`, the release's, and the files it makes come as
+    /// a tar archive at `files`. Dropping the call stops the build.
+    pub async fn image_from(
+        &self,
+        app: &str,
+        release: u32,
+        folder: &Path,
+        from: ImageFrom,
+        files: Option<&Path>,
+    ) -> Result<Value, Refused> {
+        let request = Request::Image {
+            app: app.to_string(),
+            release,
+            from: Some(Box::new(from)),
+        };
+        let log = folder.join("build.log");
+        let taken = Taken {
+            log: Some(&log),
+            files,
+        };
+        self.ask(&request, taken).await
+    }
+
+    async fn ask(&self, request: &Request, taken: Taken<'_>) -> Result<Value, Refused> {
+        match tokio::time::timeout(answer_within(request), self.exchange(request, taken)).await {
             Ok(result) => result,
             Err(_) => Err(Refused {
                 code: "unavailable".into(),
@@ -347,8 +457,8 @@ impl Client {
         })
     }
 
-    async fn exchange(&self, request: &Request, log: Option<&Path>) -> Result<Value, Refused> {
-        let mut log = match log {
+    async fn exchange(&self, request: &Request, taken: Taken<'_>) -> Result<Value, Refused> {
+        let mut log = match taken.log {
             // The file RAST readied, never a link in its place.
             Some(path) => Some(
                 tokio::fs::OpenOptions::new()
@@ -361,6 +471,14 @@ impl Client {
                         message: format!("cannot write the build log: {e}"),
                     })?,
             ),
+            None => None,
+        };
+        let unkept = |e: std::io::Error| Refused {
+            code: "unavailable".into(),
+            message: format!("cannot keep the files the build made: {e}"),
+        };
+        let mut files = match taken.files {
+            Some(path) => Some(tokio::fs::File::create_new(path).await.map_err(unkept)?),
             None => None,
         };
         let stream = self.connect().await?;
@@ -376,18 +494,39 @@ impl Client {
         line.push(b'\n');
         write.write_all(&line).await.map_err(lost)?;
         let mut reader = BufReader::new(read);
+        let mut made = 0u64;
         loop {
             let line = read_line_capped(&mut reader, MAX_ANSWER)
                 .await
                 .map_err(lost)?
                 .unwrap_or_default();
-            let Ok(part) = serde_json::from_slice::<LogPart>(&line) else {
-                return parse_answer(&String::from_utf8_lossy(&line));
+            let text = match serde_json::from_slice::<Part>(&line) {
+                Ok(Part::Log(text)) => text,
+                Ok(Part::Data(data)) => {
+                    let bytes = BASE64.decode(data).map_err(|_| Refused {
+                        code: "unavailable".into(),
+                        message: "the Docker helper's answer cannot be read".into(),
+                    })?;
+                    made += bytes.len() as u64;
+                    if made > MAX_MADE {
+                        return Err(unkept(std::io::Error::other("they weigh more than 4 GiB")));
+                    }
+                    if let Some(file) = &mut files {
+                        file.write_all(&bytes).await.map_err(unkept)?;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    if let Some(file) = &mut files {
+                        file.flush().await.map_err(unkept)?;
+                    }
+                    return parse_answer(&String::from_utf8_lossy(&line));
+                }
             };
             // A full disk ends the log, not the build.
             if let Some(file) = &mut log {
                 let written = async {
-                    file.write_all(part.log.as_bytes()).await?;
+                    file.write_all(text.as_bytes()).await?;
                     file.flush().await
                 };
                 if let Err(error) = written.await {
@@ -413,15 +552,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_image_is_waited_for_as_long_as_a_build() {
-        let image = Request::Image {
+    fn requests_from_before_still_read_and_still_look_the_same() {
+        let image: Request =
+            serde_json::from_str(r#"{"do":"image","app":"a","release":1}"#).unwrap();
+        let plain = Request::Image {
             app: "a".into(),
             release: 1,
+            from: None,
+        };
+        assert_eq!(image, plain);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"do": "image", "app": "a", "release": 1})
+        );
+        let run: Request = serde_json::from_str(
+            r#"{"do":"run","app":"a","release":1,"command":"x","env":{},"limits":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(run, Request::Run { port: None, .. }), "{run:?}");
+        assert!(serde_json::to_value(&run).unwrap().get("port").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_images_log_and_files_come_on_their_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("worker.sock");
+        let listener =
+            tokio::net::UnixListener::bind(socket.with_file_name("webapps.sock")).unwrap();
+        let sent: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+        let bytes = sent.clone();
+        let worker = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut asked = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut BufReader::new(read), &mut asked)
+                .await
+                .unwrap();
+            write
+                .write_all(log_line("#1 one\n").as_bytes())
+                .await
+                .unwrap();
+            write
+                .write_all(data_line(&bytes[..40_000]).as_bytes())
+                .await
+                .unwrap();
+            write
+                .write_all(log_line("#2 two\n").as_bytes())
+                .await
+                .unwrap();
+            write
+                .write_all(data_line(&bytes[40_000..]).as_bytes())
+                .await
+                .unwrap();
+            write
+                .write_all(b"{\"ok\":true,\"success\":true}\n")
+                .await
+                .unwrap();
+            serde_json::from_str::<Value>(&asked).unwrap()
+        });
+        std::fs::write(dir.path().join("build.log"), "before\n").unwrap();
+        let from = ImageFrom {
+            dockerfile: "FROM scratch\n".into(),
+            output: ImageOutput::Files,
+            variables: BTreeMap::from([("A".to_string(), "1".to_string())]),
+            ..ImageFrom::default()
+        };
+        let files = dir.path().join("pages.tar");
+        let answer = Client::new(&socket)
+            .image_from("a", 1, dir.path(), from, Some(&files))
+            .await
+            .unwrap();
+        assert_eq!(answer["success"], true);
+        let log = std::fs::read_to_string(dir.path().join("build.log")).unwrap();
+        assert_eq!(log, "before\n#1 one\n#2 two\n");
+        assert_eq!(std::fs::read(&files).unwrap(), sent);
+        let asked = worker.await.unwrap();
+        assert_eq!(asked["from"]["output"], "files");
+        assert_eq!(asked["from"]["variables"]["A"], "1");
+    }
+
+    #[test]
+    fn an_image_is_waited_for_as_long_as_a_build() {
+        let image = |from| Request::Image {
+            app: "a".into(),
+            release: 1,
+            from,
         };
         assert_eq!(
-            answer_within(&image),
+            answer_within(&image(None)),
             BUILD_TIMEOUT + Duration::from_secs(60)
         );
+        // Another build may run before it.
+        let text = image(Some(Box::default()));
+        assert!(answer_within(&text) > BUILD_TIMEOUT * 2);
         assert_eq!(answer_within(&Request::List), Duration::from_secs(90));
     }
 

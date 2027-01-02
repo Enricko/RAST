@@ -116,8 +116,8 @@ use crate::{
     storage::server as server_folders,
     studio::{
         self, catalog,
-        containers::{self, Request},
-        deploy, dotenv, git, mysql, plan, project_file, SandboxProject,
+        containers::{self, ImageFrom, ImageOutput, Request},
+        deploy, dotenv, git, images, mysql, plan, project_file, SandboxProject,
     },
 };
 
@@ -184,6 +184,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/engine/apps/{id}/releases/{number}/image",
             post(build_image),
+        )
+        .route(
+            "/v1/engine/apps/{id}/releases/{number}/cancel",
+            post(cancel_build),
+        )
+        .route(
+            "/v1/engine/apps/{id}/releases/{number}/plan",
+            post(plan_release),
         )
         .route("/v1/engine/apps/{id}/releases/{number}/build", post(build))
         .route("/v1/engine/apps/{id}/releases/{number}/run", post(run))
@@ -319,13 +327,29 @@ async fn step(
     number: u32,
     result: Result<(), String>,
 ) -> Answer {
+    step_with(state, project, number, result, []).await
+}
+
+/// The same, with what else the step found; nothing where that is null.
+async fn step_with<const N: usize>(
+    state: &AppState,
+    project: &SandboxProject,
+    number: u32,
+    result: Result<(), String>,
+    more: [(&str, Value); N],
+) -> Answer {
     let release = release_of(state, project, number).await?;
     studio::changed(state, project, "engine");
-    Ok(match result {
-        Ok(()) => Json(json!({ "ok": true, "release": release })),
-        Err(error) => Json(json!({ "ok": false, "error": error, "release": release })),
+    let mut answer = json!({ "ok": result.is_ok(), "release": release });
+    if let Err(error) = result {
+        answer["error"] = Value::String(error);
     }
-    .into_response())
+    for (key, value) in more {
+        if !value.is_null() {
+            answer[key] = value;
+        }
+    }
+    Ok(Json(answer).into_response())
 }
 
 // ---------------------------------------------------------------- checks
@@ -2010,13 +2034,116 @@ impl<W: Write> Write for Capped<W> {
     }
 }
 
-/// POST …/image: the release's image, from the Dockerfile in its files.
-async fn build_image(
+/// Where pages that a build makes go, among the release's files.
+const MADE_PAGES: &str = ".rast-pages";
+
+/// A folder of the release's files, as a request names it.
+fn clean_root(root: &str) -> Result<String, Refusal> {
+    studio::clean_rel_dir(root)
+        .map_err(|_| bad("bad_root", "give a folder inside the release, such as web"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanInput {
+    #[serde(default)]
+    root: String,
+    /// What Railpack is told besides, as its `railpack.json`.
+    #[serde(default)]
+    config: Value,
+}
+
+/// POST …/plan: what the release's files are, and how to build and start
+/// them.
+async fn plan_release(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, number)): Path<(String, u32)>,
+    Json(input): Json<PlanInput>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    let root = clean_root(&input.root)?;
+    let config = match &input.config {
+        Value::Null => String::new(),
+        Value::Object(_) => input.config.to_string(),
+        _ => return Err(bad("bad_config", "the config is an object")),
+    };
+    let busy = hold(&state, &project).await?;
+    owner_of(&state, &project).await?;
+    let release = release_of(&state, &project, number).await?;
+    usable(&release)?;
+    with_files(&state, &project, number)?;
+    deploy::set_stage(&state, &project.id, number, "look").await;
+    let request = Request::Plan {
+        app: project.id.clone(),
+        release: number,
+        root,
+        config,
+    };
+    let stop = state.studio.stoppable(&project.id, number);
+    let planned = tokio::select! {
+        planned = state.studio.client.call(&request) => planned.map_err(|refused| refused.message),
+        () = stop.asked() => Err(STOPPED.to_string()),
+    };
+    drop((busy, stop));
+    let mut planned = planned.unwrap_or_else(|error| json!({ "error": error }));
+    let error = match planned["success"] == Value::Bool(true) {
+        true => Ok(()),
+        false => Err(planned["error"]
+            .as_str()
+            .unwrap_or("the project could not be looked at")
+            .to_string()),
+    };
+    let more = ["plan", "info", "said"].map(|key| (key, planned[key].take()));
+    step_with(&state, &project, number, error, more).await
+}
+
+/// What a step says whose build somebody stopped.
+const STOPPED: &str = "the build was stopped";
+
+/// POST …/cancel: stop the release's build, whose step then answers.
+async fn cancel_build(
     State(state): State<AppState>,
     Extension(app): Extension<Arc<App>>,
     Path((id, number)): Path<(String, u32)>,
 ) -> Answer {
     let project = engine_app(&state, &app, &id).await?;
+    let stopping = state.studio.stop_build(&project.id, number);
+    Ok(Json(json!({ "stopping": stopping })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageInput {
+    dockerfile: String,
+    /// What stays out of the build, a path in each.
+    #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    database: Option<DatabaseInput>,
+    #[serde(default)]
+    output: ImageOutput,
+}
+
+/// POST …/image: the release's image, from the Dockerfile in its files, or
+/// from the text that is sent.
+async fn build_image(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, number)): Path<(String, u32)>,
+    body: axum::body::Bytes,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let input = serde_json::from_slice(&body)
+            .map_err(|error| bad("bad_request", &format!("send {{dockerfile, …}}: {error}")))?;
+        return build_from_text(&state, &project, number, input).await;
+    }
     let busy = hold(&state, &project).await?;
     owner_of(&state, &project).await?;
     let release = release_of(&state, &project, number).await?;
@@ -2028,12 +2155,7 @@ async fn build_image(
     }
     deploy::set_stage(&state, &project.id, number, "build").await;
     let result = async {
-        let opened = files.clone();
-        tokio::task::spawn_blocking(move || deploy::open_to_image(&opened))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("cannot prepare the release's files: {e}"))?;
-        deploy::ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
+        ready_image(&folder, &files).await?;
         let built = state
             .studio
             .client
@@ -2043,18 +2165,119 @@ async fn build_image(
         if built["success"] != Value::Bool(true) {
             return Err("the Dockerfile did not build; its log says why".to_string());
         }
-        sqlx::query("UPDATE web_app_releases SET image = ? WHERE project_id = ? AND number = ?")
-            .bind(plan::DOCKERFILE)
-            .bind(&project.id)
-            .bind(number)
-            .execute(&state.db)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        keep_image(&state, &project, number).await
     }
     .await;
     drop(busy);
     step(&state, &project, number, result).await
+}
+
+/// A release's files and log, ready for a build of its image.
+async fn ready_image(folder: &FsPath, files: &FsPath) -> Result<(), String> {
+    let opened = files.to_path_buf();
+    tokio::task::spawn_blocking(move || deploy::open_to_image(&opened))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("cannot prepare the release's files: {e}"))?;
+    deploy::ready_log(folder).map_err(|e| format!("cannot ready the build log: {e}"))
+}
+
+/// The release runs in its own image from now on.
+async fn keep_image(state: &AppState, project: &SandboxProject, number: u32) -> Result<(), String> {
+    sqlx::query("UPDATE web_app_releases SET image = ? WHERE project_id = ? AND number = ?")
+        .bind(plan::DOCKERFILE)
+        .bind(&project.id)
+        .bind(number)
+        .execute(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn build_from_text(
+    state: &AppState,
+    project: &SandboxProject,
+    number: u32,
+    input: ImageInput,
+) -> Answer {
+    let output = input.output;
+    let dockerfile =
+        images::clean_dockerfile(&input.dockerfile).map_err(|why| bad("bad_dockerfile", &why))?;
+    let target = images::clean_target(&input.target).map_err(|why| bad("bad_target", &why))?;
+    let ignore = images::ignore_file(&input.ignore).map_err(|why| bad("bad_ignore", &why))?;
+    let root = clean_root(&input.root)?;
+    check_env(&input.env)?;
+    let wanted = match &input.database {
+        Some(database) => Some((database.server, database_name(project, database)?)),
+        None => None,
+    };
+    let busy = hold(state, project).await?;
+    owner_of(state, project).await?;
+    let release = release_of(state, project, number).await?;
+    usable(&release)?;
+    with_files(state, project, number)?;
+    let (folder, files) = folders(state, project, number);
+    let made = folder.join("pages.tar");
+    let result = async {
+        let database = database_for(state, project, number, wanted).await?;
+        let variables = with_database(state, input.env, database.as_ref())?;
+        let stage = match output {
+            ImageOutput::Nothing => "test",
+            _ => "build",
+        };
+        deploy::set_stage(state, &project.id, number, stage).await;
+        ready_image(&folder, &files).await?;
+        let _ = tokio::fs::remove_file(&made).await;
+        let from = ImageFrom {
+            dockerfile,
+            ignore,
+            root,
+            target,
+            variables,
+            output,
+        };
+        let pages = (output == ImageOutput::Files).then_some(made.as_path());
+        let stop = state.studio.stoppable(&project.id, number);
+        let client = &state.studio.client;
+        let built = tokio::select! {
+            built = client.image_from(&project.id, number, &folder, from, pages) => {
+                built.map_err(|refused| refused.message)?
+            }
+            () = stop.asked() => return Err(STOPPED.to_string()),
+        };
+        if built["success"] != Value::Bool(true) {
+            return Err(match output {
+                ImageOutput::Nothing => "the tests failed; the log says why",
+                _ => "the build did not work; its log says why",
+            }
+            .to_string());
+        }
+        match output {
+            ImageOutput::Image => keep_image(state, project, number).await,
+            ImageOutput::Files => {
+                let (tar, into) = (made.clone(), files.join(MADE_PAGES));
+                tokio::task::spawn_blocking(move || {
+                    match std::fs::remove_dir_all(&into) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                    deploy::unpack_handover(&tar, &into)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("cannot keep the pages the build made: {e}"))
+            }
+            ImageOutput::Nothing => Ok(()),
+        }
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&made).await;
+    drop(busy);
+    let pages = match output {
+        ImageOutput::Files if result.is_ok() => Value::from(MADE_PAGES),
+        _ => Value::Null,
+    };
+    step_with(state, project, number, result, [("publicDir", pages)]).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -2154,6 +2377,8 @@ struct RunInput {
     health: String,
     #[serde(default)]
     limits: Option<Limits>,
+    /// Where it listens, when that is known not to be `$PORT`.
+    port: Option<u16>,
 }
 
 /// POST …/run: start the release next to the live one, and wait for its
@@ -2176,6 +2401,9 @@ async fn run(
         .map_err(|message| bad("bad_persist", &message))?;
     let health = studio::clean_health_path(&input.health)
         .map_err(|error| bad("bad_health", &error.public_message()))?;
+    if input.port == Some(0) {
+        return Err(bad("bad_port", "a port is a number from 1 to 65535"));
+    }
     let wanted = match &input.database {
         Some(database) => Some((database.server, database_name(&project, database)?)),
         None => None,
@@ -2248,6 +2476,7 @@ async fn run(
             limits,
             image,
             database: database.as_ref().map(|one| one.place),
+            port: input.port,
         };
         deploy::set_stage(&state, &project.id, number, "start").await;
         let started = deploy::start_and_check(&state, &project.id, number, &request, &health).await;
@@ -2258,7 +2487,16 @@ async fn run(
     }
     .await;
     drop(busy);
-    step(&state, &project, number, result).await
+    let port = result.as_ref().ok().copied().flatten();
+    let port = port.map_or(Value::Null, Value::from);
+    step_with(
+        &state,
+        &project,
+        number,
+        result.map(|_| ()),
+        [("port", port)],
+    )
+    .await
 }
 
 #[derive(Debug, Default, Deserialize)]

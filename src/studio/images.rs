@@ -5,6 +5,8 @@
 
 use std::{collections::BTreeMap, net::Ipv6Addr};
 
+use serde::{Deserialize, Serialize};
+
 /// The program that builds images, in a container of RAST's own.
 pub const BUILDKIT: &str =
     "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c";
@@ -61,10 +63,7 @@ pub fn ignore_file(lines: &[String]) -> Result<String, String> {
     if lines.len() > MAX_IGNORED || bytes > MAX_IGNORE_BYTES {
         return Err("too many paths stay out of the build".into());
     }
-    if lines
-        .iter()
-        .any(|line| line.contains(['\n', '\r', '\0']))
-    {
+    if lines.iter().any(|line| line.contains(['\n', '\r', '\0'])) {
         return Err("a path that stays out of the build is one line".into());
     }
     Ok(lines.iter().map(|line| format!("{line}\n")).collect())
@@ -79,7 +78,7 @@ pub fn variables_file(env: &BTreeMap<String, String>) -> String {
 }
 
 /// A port a program in a container listens on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listening {
     pub port: u16,
     /// From outside the container too, not only from inside it (127.0.0.1).
