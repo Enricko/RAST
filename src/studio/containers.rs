@@ -384,6 +384,10 @@ pub enum Request {
         /// What it runs in ([`crate::studio::plan::Plan::image`]).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         image: String,
+        /// In what runs beside the app under this name, whatever the
+        /// release.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        service: String,
         cols: u16,
         rows: u16,
     },
@@ -582,22 +586,9 @@ impl Client {
         }
     }
 
-    /// Open a shell in the release's running container
-    /// ([`Request::Terminal`]); dropping the session hangs it up.
-    pub async fn terminal(
-        &self,
-        app: &str,
-        release: u32,
-        image: &str,
-        (cols, rows): (u16, u16),
-    ) -> Result<TerminalSession, Refused> {
-        let request = Request::Terminal {
-            app: app.to_string(),
-            release,
-            image: image.to_string(),
-            cols,
-            rows,
-        };
+    /// Open a shell in a running container ([`Request::Terminal`]);
+    /// dropping the session hangs it up.
+    pub async fn terminal(&self, request: Request) -> Result<TerminalSession, Refused> {
         let lost = |e: std::io::Error| Refused {
             code: "unavailable".into(),
             message: format!("lost the Docker helper: {e}"),

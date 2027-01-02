@@ -1130,11 +1130,13 @@ the package says which image, with what, and how to ask whether it is ready.
 
 | Route | Does |
 | --- | --- |
-| `PUT /v1/engine/apps/{id}/services/{name}` | `{image, command?, env?, data?, ready?, limits?}` → `{ok, made?, error?}`: `image` is a public one (`postgres:18`), `command` its words when they are not the image's own, `data` the folder in the container that is kept, `ready` a command that works in it once it is ready. Answers then, after at most three minutes, or says in `error` why it is not up, with what it printed last. The same again changes nothing (`made: false`); something else takes its place with the data that is there, and the one before comes back when the new one does not get ready |
+| `PUT /v1/engine/apps/{id}/services/{name}` | `{image, command?, env?, data?, ready?, limits?, release?}` → `{ok, made?, error?}`: `image` is a public one (`postgres:18`), `command` its words when they are not the image's own, `data` the folder in the container that is kept, `ready` a command that works in it once it is ready. Answers then, after at most three minutes, or says in `error` why it is not up, with what it printed last. The same again changes nothing (`made: false`); something else takes its place with the data that is there, and the one before comes back when the new one does not get ready. `release` is the one that waits for it: its step is `database` then |
 | `GET /v1/engine/apps/{id}/services` | `{items: [{name, image, running, restarts, code, bytes}]}`: `bytes` is what its data takes |
 | `DELETE /v1/engine/apps/{id}/services/{name}?data=` | `{ok}`: it ends; with `data=true` what it kept goes too |
 | `GET /v1/engine/apps/{id}/services/{name}/output?lines=` | `{lines}`: what it printed last |
 | `POST /v1/engine/apps/{id}/services/{name}/exec` | `{command, minutes?}` → `{ok, output}`: a command in it |
+| `POST /v1/engine/apps/{id}/services/{name}/save` | `{userId, dir, name, command, minutes?}` → `{ok, entry, output}`: a copy of what it has. `command` writes it to the file `$RAST_FILE`, which goes into the account's files as `name` in `dir`, with a number when that name is taken; the account's quota and the size of uploads apply. `ok: false` when the command did not work or wrote no file |
+| `POST /v1/engine/apps/{id}/services/{name}/load` | `{userId, path, command, minutes?}` → `{ok, output}`: `command` finds the account's file in `$RAST_FILE` |
 
 The app's server and its background programs find it by its `name`
 (`postgres:5432`) in a network of the app's own; no other app does, and it has
@@ -1142,7 +1144,9 @@ no way out to the internet. It runs as RAST's account without capabilities. A
 program of the app that started before its first service finds it once it is
 started again, so a package starts what the app needs before `run`. `stop`
 ends it with the app, deleting the app deletes it with its data, and a server
-that starts again brings it back. Builds do not reach it.
+that starts again brings it back. Builds do not reach it. A window opens a
+shell in it as it does in the app, at
+`/api/studio/projects/{id}/terminal?service={name}` ([API.md](API.md)).
 
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").

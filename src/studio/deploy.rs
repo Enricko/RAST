@@ -440,18 +440,44 @@ impl StudioManager {
         }
     }
 
-    /// Stop the app's containers; its files stay.
     /// A shell in the release's running container, as the app runs there.
     pub async fn terminal(
         &self,
         id: &str,
         release: u32,
         image: &str,
-        size: (u16, u16),
+        (cols, rows): (u16, u16),
     ) -> Result<crate::docker::TerminalSession, Refused> {
-        self.client.terminal(id, release, image, size).await
+        let request = Request::Terminal {
+            app: id.to_string(),
+            release,
+            image: image.to_string(),
+            service: String::new(),
+            cols,
+            rows,
+        };
+        self.client.terminal(request).await
     }
 
+    /// A shell in what runs beside the app under this name.
+    pub async fn terminal_beside(
+        &self,
+        id: &str,
+        service: &str,
+        (cols, rows): (u16, u16),
+    ) -> Result<crate::docker::TerminalSession, Refused> {
+        let request = Request::Terminal {
+            app: id.to_string(),
+            release: 0,
+            image: String::new(),
+            service: service.to_string(),
+            cols,
+            rows,
+        };
+        self.client.terminal(request).await
+    }
+
+    /// Stop the app's containers; its files stay.
     pub async fn stop(&self, id: &str) -> Result<(), Refused> {
         let known = self.listed(true).await.iter().any(|one| one.app == id);
         let result = if known {

@@ -144,6 +144,26 @@ fn service_args(
     run
 }
 
+/// A service's container, as RAST makes it: what a shell may open in.
+pub(super) fn expected(data_dir: &Path, app: &str, name: &str) -> Result<Expected, Refusal> {
+    Ok(as_made(data_dir, app, name, kept(data_dir, app, name)?))
+}
+
+fn as_made(data_dir: &Path, app: &str, name: &str, kept: Kept) -> Expected {
+    Expected {
+        name: service_container(app, name),
+        labels: vec![
+            (LABEL, "service".into()),
+            (LABEL_APP, app.into()),
+            (LABEL_SERVICE, name.into()),
+            (LABEL_DATA, data_dir.to_string_lossy().into_owned()),
+        ],
+        network: app_network(app),
+        user: format!("{}:{}", kept.uid, kept.gid),
+        mounts: vec![(kept.data, true), (kept.share, true)],
+    }
+}
+
 /// How a service's container is, from [`STATE_FORMAT`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
@@ -519,6 +539,45 @@ mod tests {
         let run = line(&redis);
         assert!(run.ends_with("redis:8-alpine redis-server --appendonly yes"));
         assert!(!run.contains("/data,"), "it keeps nothing: {run}");
+    }
+
+    #[test]
+    fn a_console_opens_only_in_a_service_rast_made() {
+        let base = service_dir(Path::new("/d"), APP, "postgres");
+        let kept = Kept {
+            data: base.join("data"),
+            share: base.join("share"),
+            uid: 993,
+            gid: 980,
+        };
+        let want = as_made(Path::new("/d"), APP, "postgres", kept);
+        let mount = |name: &str| json!({"Type": "bind", "Source": base.join(name), "RW": true});
+        let made = json!({
+            "Config": {
+                "User": "993:980",
+                "Labels": {
+                    "rast.web": "service", "rast.web.app": APP,
+                    "rast.web.service": "postgres", "rast.web.data": "/d",
+                },
+            },
+            "HostConfig": {
+                "Privileged": false, "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"],
+                "NetworkMode": format!("rast-web-{APP}"),
+            },
+            "Mounts": [mount("data"), mount("share")],
+        });
+        assert!(confined(&made, &want));
+        for (pointer, value) in [
+            ("/Config/Labels/rast.web.service", json!("redis")),
+            ("/Config/Labels/rast.web", json!("1")),
+            ("/HostConfig/NetworkMode", json!("rast-web")),
+            ("/Mounts/0/Source", json!("/var/lib/rast")),
+        ] {
+            let mut found = made.clone();
+            *found.pointer_mut(pointer).unwrap() = value.clone();
+            assert!(!confined(&found, &want), "{pointer} = {value}");
+        }
     }
 
     #[test]

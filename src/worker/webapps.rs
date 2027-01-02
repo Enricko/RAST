@@ -270,21 +270,22 @@ fn named(app: &str, release: u32, part: &str, service: &str) -> Result<String, R
     })
 }
 
-/// What a release's container has to be before a shell is opened in it:
-/// the one RAST made, as RAST makes it. One of that name made otherwise
-/// could reach more of the server than the app does.
-struct Expected<'a> {
-    app: &'a str,
-    release: u32,
-    data_dir: &'a Path,
+/// What a container has to be before a shell is opened in it: the one RAST
+/// made, as RAST makes it. One of that name made otherwise could reach more
+/// of the server than the app does.
+struct Expected {
+    name: String,
+    /// Each of its labels that says what it is.
+    labels: Vec<(&'static str, String)>,
+    network: String,
     /// `uid:gid`: its folders' owner.
-    user: &'a str,
+    user: String,
     /// The folders it may have, and whether it may write in them.
-    mounts: &'a [(PathBuf, bool)],
+    mounts: Vec<(PathBuf, bool)>,
 }
 
 /// Whether `found`, Docker's inspection of a container, is `want`.
-fn confined(found: &Value, want: &Expected<'_>) -> bool {
+fn confined(found: &Value, want: &Expected) -> bool {
     let (config, host) = (&found["Config"], &found["HostConfig"]);
     let label = |name: &str| config["Labels"][name].as_str().unwrap_or_default();
     let words = |value: &Value| -> Vec<String> {
@@ -298,11 +299,8 @@ fn confined(found: &Value, want: &Expected<'_>) -> bool {
     };
     let none = |value: &Value| value.as_array().is_none_or(Vec::is_empty);
     let options = words(&host["SecurityOpt"]);
-    let ours = label(LABEL) == "1"
-        && label(LABEL_APP) == want.app
-        && label(LABEL_RELEASE) == want.release.to_string()
-        && label(LABEL_DATA) == want.data_dir.to_string_lossy();
-    let alone = config["User"].as_str() == Some(want.user)
+    let ours = want.labels.iter().all(|(name, is)| label(name) == is);
+    let alone = config["User"].as_str() == Some(want.user.as_str())
         && host["Privileged"] == Value::Bool(false)
         && words(&host["CapDrop"]).iter().any(|cap| cap == "all")
         && none(&host["CapAdd"])
@@ -312,7 +310,7 @@ fn confined(found: &Value, want: &Expected<'_>) -> bool {
         && !options
             .iter()
             .any(|one| one.contains("unconfined") || one.contains("disable"))
-        && host["NetworkMode"].as_str() == Some(NETWORK)
+        && host["NetworkMode"].as_str() == Some(want.network.as_str())
         && [
             "PidMode",
             "IpcMode",
@@ -1298,66 +1296,49 @@ impl WebApps {
         Ok(json!({"success": output.status.success(), "error": error}))
     }
 
-    /// Open a shell in a release's running container ([`Request::Terminal`])
-    /// and carry its frames until it ends.
+    /// Open a shell in a release's running container, or in what runs beside
+    /// the app ([`Request::Terminal`]), and carry its frames until it ends.
     async fn terminal(
         &self,
-        (app, release, image): (&str, u32, &str),
+        (app, release, image, service): (&str, u32, &str, &str),
         size: (u16, u16),
         reader: BufReader<OwnedReadHalf>,
         mut writer: OwnedWriteHalf,
     ) {
-        let shell = match self.shell(app, release, image, size).await {
-            Ok(shell) => shell,
+        let want = match service {
+            "" => self.expected(app, release),
+            service => services::expected(&self.data_dir, app, service),
+        };
+        // An image of its own runs in its own folder.
+        let inside = service.is_empty() && image != DOCKERFILE;
+        let opened = match want {
+            Ok(want) => {
+                let shell = self.shell(&want, inside.then_some(APP_MOUNT), size).await;
+                shell.map(|shell| (want.name, shell))
+            }
+            Err(refusal) => Err(refusal),
+        };
+        let (container, shell) = match opened {
+            Ok(opened) => opened,
             Err(refusal) => {
-                tracing::info!(%app, release, code = refusal.code, "a web app's terminal was refused: {}", refusal.message);
+                tracing::info!(%app, release, service, code = refusal.code, "a web app's terminal was refused: {}", refusal.message);
                 let _ = writer.write_all(answer_line(Err(refusal)).as_bytes()).await;
                 return;
             }
         };
-        let opened = answer_line(Ok(json!({ "container": container(app, release) })));
+        let opened = answer_line(Ok(json!({ "container": container })));
         if writer.write_all(opened.as_bytes()).await.is_err() {
             shell.hang_up().await;
             return;
         }
-        tracing::info!(%app, release, "a web app's terminal opened");
+        tracing::info!(%app, release, service, "a web app's terminal opened");
         let end = terminal::attach(shell, reader, &mut writer).await;
-        tracing::info!(%app, release, ?end, "a web app's terminal closed");
+        tracing::info!(%app, release, service, ?end, "a web app's terminal closed");
     }
 
-    /// The shell, as the app runs: its user, its folder, its variables.
-    async fn shell(
-        &self,
-        app: &str,
-        release: u32,
-        image: &str,
-        (cols, rows): (u16, u16),
-    ) -> Result<Shell, Refusal> {
+    /// The release's container, as RAST makes it.
+    fn expected(&self, app: &str, release: u32) -> Result<Expected, Refusal> {
         let folders = folders(&self.data_dir, app, release)?;
-        let permit = self.terminals.clone().try_acquire_owned().map_err(|_| {
-            Refusal::new(
-                "busy",
-                format!("{MAX_EXEC_SESSIONS} terminals of web apps are open. Close one, then try again."),
-            )
-        })?;
-        let name = container(app, release);
-        let not_running = || {
-            Refusal::new(
-                "not_running",
-                "The app does not run. Start it to open a terminal in it.",
-            )
-        };
-        let inspect = self
-            .sandbox
-            .docker(args(&["container", "inspect", &name]), QUICK)
-            .await
-            .map_err(unavailable)?;
-        if !inspect.success {
-            return Err(not_running());
-        }
-        let found: Value = serde_json::from_str(&inspect.stdout)
-            .map_err(|_| unavailable("Docker's answer about the app cannot be read"))?;
-        let user = format!("{}:{}", folders.uid, folders.gid);
         let mut mounts = vec![(folders.app.clone(), true), (folders.data.clone(), true)];
         for place in [Place::Account, Place::Server] {
             mounts.push((mysql::socket_dir(&self.data_dir, app, place), false));
@@ -1365,14 +1346,51 @@ impl WebApps {
         if let Some((bin, runtimes)) = self.sandbox.runtimes() {
             mounts.extend([(bin, false), (runtimes, false)]);
         }
-        let want = Expected {
-            app,
-            release,
-            data_dir: &self.data_dir,
-            user: &user,
-            mounts: &mounts,
+        Ok(Expected {
+            name: container(app, release),
+            labels: vec![
+                (LABEL, "1".into()),
+                (LABEL_APP, app.into()),
+                (LABEL_RELEASE, release.to_string()),
+                (LABEL_DATA, self.data_dir.to_string_lossy().into_owned()),
+            ],
+            network: NETWORK.into(),
+            user: format!("{}:{}", folders.uid, folders.gid),
+            mounts,
+        })
+    }
+
+    /// The shell, as what is in the container runs: its user, its folder,
+    /// its variables.
+    async fn shell(
+        &self,
+        want: &Expected,
+        folder: Option<&str>,
+        (cols, rows): (u16, u16),
+    ) -> Result<Shell, Refusal> {
+        let permit = self.terminals.clone().try_acquire_owned().map_err(|_| {
+            Refusal::new(
+                "busy",
+                format!("{MAX_EXEC_SESSIONS} terminals of web apps are open. Close one, then try again."),
+            )
+        })?;
+        let not_running = || {
+            Refusal::new(
+                "not_running",
+                "It does not run. Start the app to open a terminal in it.",
+            )
         };
-        if !confined(&found[0], &want) {
+        let inspect = self
+            .sandbox
+            .docker(args(&["container", "inspect", &want.name]), QUICK)
+            .await
+            .map_err(unavailable)?;
+        if !inspect.success {
+            return Err(not_running());
+        }
+        let found: Value = serde_json::from_str(&inspect.stdout)
+            .map_err(|_| unavailable("Docker's answer about the app cannot be read"))?;
+        if !confined(&found[0], want) {
             return Err(Refusal::new(
                 "forbidden",
                 "This is not the container RAST made for the app, so no terminal opens in it. Deploy the app again.",
@@ -1381,13 +1399,12 @@ impl WebApps {
         if found[0]["State"]["Running"] != Value::Bool(true) {
             return Err(not_running());
         }
-        let mut extra = vec!["--user", user.as_str()];
-        // An image of its own runs in its own folder.
-        if image != DOCKERFILE {
-            extra.extend(["--workdir", APP_MOUNT]);
+        let mut extra = vec!["--user", want.user.as_str()];
+        if let Some(folder) = folder {
+            extra.extend(["--workdir", folder]);
         }
         let size = clamp_size(Some(cols), Some(rows));
-        terminal::open_shell(&self.options, &extra, &name, APP_SHELL, size, permit)
+        terminal::open_shell(&self.options, &extra, &want.name, APP_SHELL, size, permit)
             .map_err(|error| Refusal::new(error.code, error.message))
     }
 
@@ -1889,12 +1906,13 @@ async fn handle(apps: Arc<WebApps>, stream: UnixStream) {
         app,
         release,
         image,
+        service,
         cols,
         rows,
     }) = request
     {
-        apps.terminal((&app, release, &image), (cols, rows), reader, write)
-            .await;
+        let of = (app.as_str(), release, image.as_str(), service.as_str());
+        apps.terminal(of, (cols, rows), reader, write).await;
         return;
     }
     let answer = match request {
@@ -2493,12 +2511,18 @@ mod tests {
             (app.join("mysql"), false),
             (app.join("mysql-server"), false),
         ];
+        let labels = [
+            (LABEL, "1"),
+            (LABEL_APP, APP),
+            (LABEL_RELEASE, "4"),
+            (LABEL_DATA, "/var/lib/rast"),
+        ];
         let want = Expected {
-            app: APP,
-            release: 4,
-            data_dir: data,
-            user: "993:980",
-            mounts: &mounts,
+            name: container(APP, 4),
+            labels: labels.map(|(name, is)| (name, is.to_string())).into(),
+            network: NETWORK.into(),
+            user: "993:980".into(),
+            mounts: mounts.into(),
         };
         assert!(confined(&made(data), &want));
         // An image of its own: no /app folder, and a volume of the image's.
@@ -2555,10 +2579,16 @@ mod tests {
                 app: "a".into(),
                 release: 2,
                 image: String::new(),
+                service: String::new(),
                 cols: 80,
                 rows: 24,
             }
         );
+        assert_eq!(serde_json::to_string(&request).unwrap(), line);
+        let line =
+            r#"{"do":"terminal","app":"a","release":0,"service":"postgres","cols":80,"rows":24}"#;
+        let request: Request = serde_json::from_str(line).unwrap();
+        assert!(matches!(&request, Request::Terminal { service, .. } if service == "postgres"));
         assert_eq!(serde_json::to_string(&request).unwrap(), line);
         // Nothing else rides along.
         let more = r#"{"do":"terminal","app":"a","release":2,"cols":80,"rows":24,"command":"id"}"#;

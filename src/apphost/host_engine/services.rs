@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::{
+    apphost::host_api,
     storage::transfer,
     studio::{
         containers::{service_dir, Beside, Service},
@@ -21,6 +22,8 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/v1/engine/apps/{id}/services/{name}/output", get(said))
         .route("/v1/engine/apps/{id}/services/{name}/exec", post(ask))
+        .route("/v1/engine/apps/{id}/services/{name}/save", post(save))
+        .route("/v1/engine/apps/{id}/services/{name}/load", post(load))
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +39,8 @@ struct ServiceInput {
     #[serde(default)]
     ready: String,
     limits: Option<Limits>,
+    /// The release that waits for it: it is at the step `database`.
+    release: Option<u32>,
 }
 
 /// The app, when `name` can be the name of what runs beside it.
@@ -81,6 +86,9 @@ async fn make(
     service.check().map_err(|why| bad("bad_service", &why))?;
     let busy = hold(&state, &project).await?;
     owner_of(&state, &project).await?;
+    if let Some(number) = input.release {
+        deploy::set_stage(&state, &project.id, number, "database").await;
+    }
     let made = services::start(&state, &project.id, &name, service).await;
     drop(busy);
     studio::changed(&state, &project, "engine");
@@ -187,20 +195,72 @@ async fn ask(
     let project = beside(&state, &app, &id, &name).await?;
     let command = clean_command(&input.command, true)?;
     owner_of(&state, &project).await?;
-    let request = Request::Exec {
-        app: project.id.clone(),
-        release: 0,
-        command,
-        image: String::new(),
-        minutes: input.minutes,
-        service: name,
-    };
-    let (ok, output) = match state.studio.client.call(&request).await {
-        Ok(ran) => (
-            ran["success"] == Value::Bool(true),
-            ran["output"].as_str().unwrap_or_default().to_string(),
-        ),
-        Err(refused) => (false, refused.message),
-    };
+    let (ok, output) = services::run(&state, &project.id, &name, command, input.minutes).await;
+    Ok(Json(json!({ "ok": ok, "output": plain(&output, MAX_OUTPUT) })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveInput {
+    /// Whose files the copy goes into.
+    user_id: i64,
+    dir: String,
+    name: String,
+    command: String,
+    minutes: Option<u32>,
+}
+
+/// POST …/save: a copy of what it has, as an account's file. `command`
+/// writes it to `$RAST_FILE`.
+async fn save(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(input): Json<SaveInput>,
+) -> Answer {
+    let project = beside(&state, &app, &id, &name).await?;
+    let command = clean_command(&input.command, true)?;
+    let user = host_api::acting_user(&state, input.user_id).await?;
+    let (entry, output) = services::save(
+        &state,
+        (&project.id, &name),
+        &user,
+        (&input.dir, &input.name),
+        (&command, input.minutes),
+    )
+    .await?;
+    let output = plain(&output, MAX_OUTPUT);
+    Ok(Json(json!({ "ok": entry.is_some(), "entry": entry, "output": output })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadInput {
+    /// Whose file it is.
+    user_id: i64,
+    path: String,
+    command: String,
+    minutes: Option<u32>,
+}
+
+/// POST …/load: an account's file for it. `command` reads it from
+/// `$RAST_FILE`.
+async fn load(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(input): Json<LoadInput>,
+) -> Answer {
+    let project = beside(&state, &app, &id, &name).await?;
+    let command = clean_command(&input.command, true)?;
+    let user = host_api::acting_user(&state, input.user_id).await?;
+    let (ok, output) = services::load(
+        &state,
+        (&project.id, &name),
+        &user,
+        &input.path,
+        (&command, input.minutes),
+    )
+    .await?;
     Ok(Json(json!({ "ok": ok, "output": plain(&output, MAX_OUTPUT) })).into_response())
 }

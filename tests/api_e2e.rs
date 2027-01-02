@@ -6585,8 +6585,11 @@ async fn a_web_apps_terminal_is_for_administrators() {
     let id = body["app"]["id"].as_str().expect("app id");
     let path = format!("/api/studio/projects/{id}/terminal");
 
-    let (status, _, _) = server.request("GET", &path, None, alice.headers()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a user");
+    let beside = format!("{path}?service=postgres");
+    for path in [&path, &beside] {
+        let (status, _, _) = server.request("GET", path, None, alice.headers()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a user");
+    }
     let (status, _, _) = server.request("GET", &path, None, HeaderMap::new()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "signed out");
     // An administrator gets as far as the WebSocket handshake, which this
@@ -14480,10 +14483,12 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
     let programs = std::sync::Arc::new(std::sync::Mutex::new(Programs::new()));
     let beside = std::sync::Arc::new(std::sync::Mutex::new(Services::new()));
     let notes = asked.clone();
+    let data_dir = server.state.config.data_dir.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (asked, running) = (notes.clone(), running.clone());
             let (programs, beside) = (programs.clone(), beside.clone());
+            let data_dir = data_dir.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
@@ -14698,6 +14703,26 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                             .collect();
                         json!({"published": 8080, "ports": heard})
                     }
+                    // A command with a file that it shares with RAST: it
+                    // writes one, or says what is in it.
+                    "exec" if command.starts_with("export RAST_FILE=/rast/") => {
+                        let (first, command) = command.split_once('\n').unwrap();
+                        let file = first.rsplit_once('/').unwrap().1;
+                        let service = request["service"].as_str().unwrap();
+                        let share =
+                            data_dir.join(format!("webapps/{app}/services/{service}/share"));
+                        let file = share.join(file);
+                        match command {
+                            "dump" => std::fs::write(&file, "a whole database").unwrap(),
+                            "link" => std::os::unix::fs::symlink("/etc/passwd", &file).unwrap(),
+                            _ => (),
+                        }
+                        let output = match command {
+                            "restore" => std::fs::read_to_string(&file).unwrap(),
+                            _ => String::new(),
+                        };
+                        json!({"success": command != "false", "output": output})
+                    }
                     "exec" => {
                         json!({"success": command != "false", "output": format!("ran {command}\n")})
                     }
@@ -14846,7 +14871,7 @@ async fn host_api_24_plans_a_project_and_builds_it_from_a_text() {
     let admin = server.login("admin", ADMIN_PASSWORD).await;
     let pro = engine_provider(&server, &admin).await;
     let (_, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
-    assert_eq!(info["hostApi"], 25);
+    assert_eq!(info["hostApi"], 26);
 
     // What App Center brings to apps without an image of their own.
     for (id, kind, version) in [
@@ -17467,6 +17492,52 @@ async fn host_api_26_runs_a_database_beside_an_app() {
     let told = asked.lock().unwrap().clone();
     let told = told.iter().rfind(|one| one["do"] == "exec").unwrap();
     assert_eq!(told["service"], "postgres", "{told}");
+
+    // The deployment that waits for it says so.
+    let number = engine_release(&server, &pro, &id, &[("server.js", "1")]).await;
+    let mut waits = service("postgres:18");
+    waits["release"] = json!(number);
+    ask("PUT", "/services/postgres", Some(waits)).await;
+    let (_, body) = ask("GET", &format!("/releases/{number}"), None).await;
+    assert_eq!(body["release"]["stage"], "database", "{body}");
+
+    // A copy of it goes into the account's files, and one comes from there.
+    let admin_id = server.user_id("admin").await;
+    let home = server.state.storage.homes_root.join("admin");
+    std::fs::create_dir_all(home.join("Backups")).unwrap();
+    let save = async |command: &str, dir: &str| -> (StatusCode, Value) {
+        let input =
+            json!({"userId": admin_id, "dir": dir, "name": "shop.dump", "command": command});
+        ask("POST", "/services/postgres/save", Some(input)).await
+    };
+    let (status, body) = save("dump", "/Backups").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["entry"]["path"], "/Backups/shop.dump", "{body}");
+    let text = std::fs::read_to_string(home.join("Backups/shop.dump")).unwrap();
+    assert_eq!(text, "a whole database");
+    // A second one leaves the first as it is.
+    let (_, body) = save("dump", "/Backups").await;
+    assert_eq!(body["entry"]["name"], "shop (1).dump", "{body}");
+    for command in ["false", "nothing", "link"] {
+        let (status, body) = save(command, "/Backups").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], false, "{command}: {body}");
+    }
+    assert!(!save("dump", "/Nowhere").await.0.is_success());
+    let load = async |path: &str| -> (StatusCode, Value) {
+        let input = json!({"userId": admin_id, "path": path, "command": "restore"});
+        ask("POST", "/services/postgres/load", Some(input)).await
+    };
+    let (_, body) = load("/Backups/shop.dump").await;
+    assert_eq!(
+        (&body["ok"], &body["output"]),
+        (&json!(true), &json!("a whole database"))
+    );
+    assert!(!load("/Backups/other.dump").await.0.is_success());
+    // What both saw is gone from where they did.
+    let share = std::fs::read_dir(folder.join("share")).unwrap();
+    assert_eq!(share.count(), 0);
 
     // When RAST starts again it goes on for an app that runs, and ends for
     // one that does not.

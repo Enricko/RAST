@@ -38,7 +38,9 @@ this file by `scripts/changelog-section.sh`.
   an app package can give a web app a database or a cache of its own from a
   public image (`PUT …/apps/{id}/services/{name}`). It runs as RAST's account
   without capabilities in a network that only this app is in, its data stays
-  through deployments, and it stops, starts and goes with the app.
+  through deployments, and it stops, starts and goes with the app. Copies of
+  its data go into an account's files and come from there, and a window can
+  open a console in it.
 
 ### Fixed
 

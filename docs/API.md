@@ -386,7 +386,9 @@ shell in its live deployment, as the app runs there (its user, `/app`, its
 variables and database). It is refused with an `error` message when the app
 is not deployed, is stopped, serves pages, or when its container is not the
 one RAST made for it; `ready` names the deployment (`"deployment #3"`).
-Openings are audited as `webapp.terminal`.
+`?service=<name>` opens the shell in what runs beside the app under that name,
+such as its database, with the variables it was made with. Openings are
+audited as `webapp.terminal`.
 
 ## Terminal
 
