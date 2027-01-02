@@ -10561,7 +10561,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 25);
+    assert_eq!(info["hostApi"], 26);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -12470,7 +12470,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 25);
+    assert_eq!(info["hostApi"], 26);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13830,7 +13830,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 25);
+    assert_eq!(info["hostApi"], 26);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -17539,6 +17539,42 @@ async fn host_api_26_runs_a_database_beside_an_app() {
     let share = std::fs::read_dir(folder.join("share")).unwrap();
     assert_eq!(share.count(), 0);
 
+    // Save and load refuse when the app's owner is deactivated, even for another active admin.
+    server
+        .create_user("boss2", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let boss2_id = server.user_id("boss2").await;
+    sqlx::query("UPDATE users SET active = 0 WHERE id = ?")
+        .bind(admin_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, body) = ask(
+        "POST",
+        "/services/postgres/save",
+        Some(json!({"userId": boss2_id, "dir": "/", "name": "x.dump", "command": "dump"})),
+    )
+    .await;
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("owner_inactive"))
+    );
+    let (status, body) = ask(
+        "POST",
+        "/services/postgres/load",
+        Some(json!({"userId": boss2_id, "path": "/Backups/shop.dump", "command": "restore"})),
+    )
+    .await;
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("owner_inactive"))
+    );
+    sqlx::query("UPDATE users SET active = 1 WHERE id = ?")
+        .bind(admin_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+
     // When RAST starts again it goes on for an app that runs, and ends for
     // one that does not.
     let left = async || ask("GET", "/services", None).await.1["items"].clone();
@@ -17566,12 +17602,28 @@ async fn host_api_26_runs_a_database_beside_an_app() {
     ask("DELETE", "/services/postgres?data=true", None).await;
     assert!(!folder.exists());
 
-    // It goes with its app.
+    // A stop ends a running service even when no release container runs.
+    ask("PUT", "/services/postgres", postgres.clone()).await;
+    let before_stop = asked.lock().unwrap().len();
+    ask("POST", "/stop", None).await;
+    assert!(
+        asked.lock().unwrap()[before_stop..]
+            .iter()
+            .any(|one| one["do"] == "stop" && one["release"].is_null()),
+        "stop must end services even with no release container running"
+    );
+    assert_eq!(left().await, json!([]));
+
+    // It goes with its app, even when no release container runs.
     ask("PUT", "/services/postgres", postgres).await;
+    let before_delete = asked.lock().unwrap().len();
     let (status, body) = ask("DELETE", "", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!folder.exists());
-    let told = asked.lock().unwrap().clone();
-    let stop = told.iter().rfind(|one| one["do"] == "stop").unwrap();
+    let told = asked.lock().unwrap()[before_delete..].to_vec();
+    let stop = told
+        .iter()
+        .rfind(|one| one["do"] == "stop")
+        .expect("delete must stop running services even when no release container runs");
     assert!(stop["release"].is_null(), "{stop}");
 }

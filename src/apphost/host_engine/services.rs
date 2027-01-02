@@ -220,6 +220,7 @@ async fn save(
 ) -> Answer {
     let project = beside(&state, &app, &id, &name).await?;
     let command = clean_command(&input.command, true)?;
+    owner_of(&state, &project).await?;
     let user = host_api::acting_user(&state, input.user_id).await?;
     let (entry, output) = services::save(
         &state,
@@ -253,6 +254,7 @@ async fn load(
 ) -> Answer {
     let project = beside(&state, &app, &id, &name).await?;
     let command = clean_command(&input.command, true)?;
+    owner_of(&state, &project).await?;
     let user = host_api::acting_user(&state, input.user_id).await?;
     let (ok, output) = services::load(
         &state,
