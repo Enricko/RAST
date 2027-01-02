@@ -48,7 +48,7 @@
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/image` | `{ok, release, error?}`: its image from the Dockerfile in its files. (24) With `{dockerfile, ignore?, root?, target?, env?, database?, output?}` from that text: `env` and the database's variables reach the steps that ask for the secret `variables` and no layer; `output` is `image` (the default), `files` (what the last stage has is files for `pages`, in the folder `publicDir` of the answer) or `nothing` (its tests) |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/cancel` | (24) `{stopping}`: its build stops, and the step that waits for it answers so; `false` when none runs |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/build` | `{command, image?, env?, database?, tests?}` → `{ok, release, error?}`: runs `command` once in its folder; what it prints goes to its log |
-//! | POST | `/v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?, port?}` → `{ok, release, error?, port?}`: starts it next to the live one, and waits until it answers (at `health`, or anything at `/`); `persist`: paths kept in `/data` between releases. (24) An app that listens on another port than `$PORT` is found there, and the answer names it in `port`: sent along with the next `run` of that release, it is asked there at once. (25) `background`: it has no pages, and is well when it keeps running; `pages: {dir, paths?}`: pages that go before its server ([`deploy::Serving`]). At most [`MAX_RUNNING`] releases of an app run at once |
+//! | POST | `/v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?, port?}` → `{ok, release, error?, port?}`: starts it next to the live one, and waits until it answers (at `health`, or anything at `/`); `persist`: paths kept in `/data` between releases. (24) An app that listens on another port than `$PORT` is found there, and the answer names it in `port`: sent along with the next `run` of that release, it is asked there at once. (25) `background`: it has no pages, and is well when it keeps running; `pages: {dir, paths?, without?}`: pages that go before its server ([`deploy::Serving`]). At most [`MAX_RUNNING`] releases of an app run at once |
 //! | GET, POST | `/v1/engine/apps/{id}/releases/{n}/programs` | (25) POST `{items: [{name, command}], env?, limits?}` → `{ok, release, error?, program?}`: these are the app's background programs from now on, in the place of any other release's; each runs in a container like the release's own, with its image and database, and has to stay up for a few seconds (`program` names the one that did not). GET `{items: [{name, running, restarts, code}]}` |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/pages` | `{publicDir?}` → `{ok, release, error?}`: it is pages, served from that folder of it (found as Web Apps finds it when left out) |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/check` | `{path?}` → `{running, healthy, status}`: asks it once, as the check after a start does |
@@ -2449,6 +2449,9 @@ struct BesideInput {
     /// What the server answers whatever the pages have.
     #[serde(default)]
     paths: Vec<String>,
+    /// Those of `paths` that are taken off before the server is asked.
+    #[serde(default)]
+    without: Vec<String>,
 }
 
 /// At most this many paths are a server's beside pages.
@@ -2490,13 +2493,22 @@ fn serving_of(input: &RunInput) -> Result<deploy::Serving, Refusal> {
     };
     let paths: Option<Vec<String>> = beside.paths.iter().map(clean).collect();
     let paths = paths.filter(|paths| paths.len() <= MAX_PATHS);
+    let paths = paths.ok_or_else(|| {
+        bad(
+            "bad_paths",
+            "give the server's paths as they begin, such as /api",
+        )
+    })?;
+    let without: Option<Vec<String>> = beside.without.iter().map(clean).collect();
+    let without = without.filter(|some| some.iter().all(|path| paths.contains(path)));
     Ok(deploy::Serving {
         background: false,
         pages: Some(dir),
-        paths: paths.ok_or_else(|| {
+        paths,
+        without: without.ok_or_else(|| {
             bad(
                 "bad_paths",
-                "give the server's paths as they begin, such as /api",
+                "what is taken off is one of the server's paths",
             )
         })?,
     })

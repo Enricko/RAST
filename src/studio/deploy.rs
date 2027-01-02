@@ -110,6 +110,10 @@ pub struct Serving {
     /// What the server answers whatever those pages have: `/api`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Those of them that the server does not know of: `/api/users` is its
+    /// `/users`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
 }
 
 impl Serving {
@@ -127,11 +131,25 @@ impl Serving {
 
     /// Whether `path` is the server's, whatever the pages have.
     pub fn is_the_servers(&self, path: &str) -> bool {
-        self.paths.iter().any(|own| {
-            path.strip_prefix(own.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+        self.paths.iter().any(|own| below(path, own).is_some())
     }
+
+    /// `path` as the server knows it, and what was taken off its front.
+    pub fn for_the_server<'a>(&'a self, path: &'a str) -> (&'a str, &'a str) {
+        let fronts = self.without.iter().map(String::as_str);
+        let fits = fronts.filter_map(|front| Some((below(path, front)?, front)));
+        match fits.max_by_key(|(_, front)| front.len()) {
+            Some(("", front)) => ("/", front),
+            Some(found) => found,
+            None => (path, ""),
+        }
+    }
+}
+
+/// What is left of a path behind `front`, when it is that or below it.
+fn below<'a>(path: &'a str, front: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(front)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
 }
 
 #[derive(Default)]
@@ -1728,7 +1746,7 @@ pub(crate) async fn start_programs(
             if let Some((name, _)) = programs.iter().find(|(name, _)| !stays(name)) {
                 let why = format!("the background program `{name}` stopped right after it started");
                 let last = state.studio.logs_of(id, number, name, LAST_LINES).await;
-                let last = last_words(&last);
+                let last = last_words(said_once(&last));
                 return Err(((*name).to_string(), with_last_words(why, &last)));
             }
             if since.elapsed() >= PROGRAMS_SETTLE {
@@ -1742,6 +1760,16 @@ pub(crate) async fn start_programs(
         let _ = end_programs(state, id, Some(number)).await;
     }
     started
+}
+
+/// What a program printed, when Docker started it again meanwhile and it
+/// said the same each time.
+fn said_once(lines: &[String]) -> &[String] {
+    let again = |size: &usize| {
+        lines.len().is_multiple_of(*size) && lines.chunks(*size).all(|part| part == &lines[..*size])
+    };
+    let size = (1..=lines.len()).find(again);
+    &lines[..size.unwrap_or(0)]
 }
 
 /// Why a program is not up, with what it printed last.
@@ -2939,6 +2967,33 @@ mod tests {
             }
         }
         builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_path_is_taken_off_as_the_longest_front_says() {
+        let serving = Serving {
+            without: vec!["/api".into(), "/api/v2".into()],
+            ..Serving::default()
+        };
+        for (path, known, front) in [
+            ("/api/users", "/users", "/api"),
+            ("/api/v2/users", "/users", "/api/v2"),
+            ("/api", "/", "/api"),
+            ("/api/", "/", "/api"),
+            ("/apis", "/apis", ""),
+            ("/", "/", ""),
+        ] {
+            assert_eq!(serving.for_the_server(path), (known, front), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_was_started_again_is_heard_once() {
+        let lines = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+        assert_eq!(said_once(&lines("a b a b a b")), lines("a b"));
+        assert_eq!(said_once(&lines("a b a c")), lines("a b a c"));
+        assert_eq!(said_once(&lines("a a")), lines("a"));
+        assert!(said_once(&[]).is_empty());
     }
 
     #[test]

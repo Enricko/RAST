@@ -14551,9 +14551,19 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                             let task = tokio::spawn(async move {
                                 while let Ok((mut visitor, _)) = web.accept().await {
                                     let mut asks = [0u8; 4096];
-                                    let _ = visitor.read(&mut asks).await;
+                                    let size = visitor.read(&mut asks).await.unwrap_or(0);
+                                    // `echo`: the path it was asked; `/old` has moved.
+                                    let asks = String::from_utf8_lossy(&asks[..size]);
+                                    let path = asks.split(' ').nth(1).unwrap_or_default();
+                                    let (status, text) = match (text.as_str(), path) {
+                                        ("echo", "/old") => {
+                                            ("302 Found\r\nlocation: /login", "moved".to_string())
+                                        }
+                                        ("echo", path) => ("200 OK", format!("asked for {path}")),
+                                        _ => ("200 OK", text.clone()),
+                                    };
                                     let page = format!(
-                                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                                        "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
                                         text.len()
                                     );
                                     let _ = visitor.write_all(page.as_bytes()).await;
@@ -15279,6 +15289,55 @@ async fn host_api_25_serves_pages_before_a_server() {
     }
     let got = ask("POST", "/", data).await;
     assert!(got.contains("from the server"), "{got}");
+}
+
+/// Many a development server takes `/api` off before the app's server sees
+/// it: that server knows its `/users` only.
+#[tokio::test]
+async fn host_api_25_takes_a_path_off_for_the_server() {
+    let server = TestServer::start().await;
+    let _asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = engine_provider(&server, &admin).await;
+    let files = &[("server.js", "1"), ("web/index.html", "the first page")];
+    let (id, number) = planned_app(&server, &pro, files).await;
+    let app = format!("/v1/engine/apps/{id}");
+    let run = async |pages: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/run");
+        let input = json!({"command": "serve echo", "pages": pages});
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    // What is taken off is one of the server's paths.
+    let (status, body) = run(json!({"dir": "web", "paths": ["/api"], "without": ["/other"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_paths", "{body}");
+
+    let pages = json!({"dir": "web", "paths": ["/api", "/ws"], "without": ["/api/"]});
+    let (status, body) = run(pages).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["release"]["serving"],
+        json!({"pages": "web", "paths": ["/api", "/ws"], "without": ["/api"]})
+    );
+    let live = json!({"release": number});
+    host_call(&server, &pro, "POST", &format!("{app}/live"), Some(live)).await;
+    for (path, want) in [
+        ("/api/users?page=2", "asked for /users?page=2"),
+        ("/api", "asked for /"),
+        ("/ws/now", "asked for /ws/now"),
+        ("/uploads/a.png", "asked for /uploads/a.png"),
+    ] {
+        let (_, page) = visit(&server, &format!("/app/shop{path}")).await;
+        assert!(page.contains(want), "{path}: {page}");
+    }
+    // A redirect of its own comes back with what was taken off.
+    let uri = "/app/shop/api/old";
+    let (status, headers, _) = server.request("GET", uri, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "/app/shop/api/login");
 }
 
 #[tokio::test]

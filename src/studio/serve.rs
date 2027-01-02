@@ -168,6 +168,7 @@ async fn serve_release(
         return serve_static_from_dir(&dir, &root, subpath, site.base()).await;
     }
     let serving = &live.serving;
+    let path = format!("/{}", subpath.trim_start_matches('/'));
     if serving.background {
         return notice(
             StatusCode::OK,
@@ -180,7 +181,7 @@ async fn serve_release(
             containers::release_dir(&state.config.data_dir, &project.id, live.number).join("app");
         let of_server = !matches!(*request.method(), Method::GET | Method::HEAD)
             || crate::codeserver::proxy::is_websocket(request.headers())
-            || serving.is_the_servers(&format!("/{}", subpath.trim_start_matches('/')));
+            || serving.is_the_servers(&path);
         if !of_server {
             let (found, root) = find_page(&dir, &dir.join(pages), subpath).await;
             let file = match found {
@@ -223,7 +224,34 @@ async fn serve_release(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| crate::auth::client_ip(request.headers(), info.0.ip(), &state.config));
-    proxy(stream, subpath, request, site, proto, visitor).await
+    let (known, front) = serving.for_the_server(&path);
+    let asked = request.headers().get(header::HOST).cloned();
+    let mut response = proxy(stream, known, request, site, proto, visitor).await;
+    if let Some(to) = response.headers().get(header::LOCATION) {
+        let host = asked.as_ref().and_then(|host| host.to_str().ok());
+        let back = to
+            .to_str()
+            .ok()
+            .and_then(|to| with_front(to, front, site.base(), host.unwrap_or_default()))
+            .and_then(|to| HeaderValue::from_str(&to).ok());
+        if let Some(back) = back {
+            response.headers_mut().insert(header::LOCATION, back);
+        }
+    }
+    response
+}
+
+/// A redirect of a server that does not know what was taken off its paths
+/// (`front`), with that in it again.
+fn with_front(to: &str, front: &str, base: &str, host: &str) -> Option<String> {
+    let own = own_path(to, host).filter(|_| !front.is_empty())?;
+    let origin = to.strip_suffix(own).unwrap_or(to);
+    let base = base.trim_end_matches('/');
+    let rest = own.strip_prefix(base).unwrap_or(own);
+    let knows = rest
+        .strip_prefix(front)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    (!knows).then(|| format!("{origin}{base}{front}{rest}"))
 }
 
 /// What a path is among a folder of pages.
@@ -1365,6 +1393,32 @@ fn static_asset_exists<'a>(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_redirect_gets_back_what_was_taken_off() {
+        let host = "shop.example.com";
+        for (to, base, want) in [
+            ("/login", "", Some("/api/login")),
+            ("/app/shop/login", "/app/shop/", Some("/app/shop/api/login")),
+            (
+                "https://shop.example.com/login?next=/a",
+                "",
+                Some("https://shop.example.com/api/login?next=/a"),
+            ),
+            (
+                "https://shop.example.com",
+                "",
+                Some("https://shop.example.com/api/"),
+            ),
+            // It knows its front, or leads away.
+            ("/api/login", "", None),
+            ("https://accounts.example.com/login", "", None),
+            ("//cdn.example.com/x", "", None),
+        ] {
+            assert_eq!(with_front(to, "/api", base, host).as_deref(), want, "{to}");
+        }
+        assert_eq!(with_front("/login", "", "", host), None);
+    }
 
     /// Audit: src/studio/serve.rs:proxy_to_loopback:set-cookie-passthrough (#30)
     /// A running project's answer reaches the visitor on RAST's origin

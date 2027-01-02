@@ -1115,12 +1115,14 @@ while it runs, and it ends with the release it runs in. `minutes` (at most
 `run` takes two more words. `background: true` is for an app without pages,
 such as a bot: it is well when it keeps running for ten seconds, `check` says
 whether it runs, and its address says that it works in the background.
-`pages: {dir, paths?}` puts pages before the server: `dir` is their folder in
-the release's files (the `publicDir` that `image` with `output: "files"`
-answers, or one of the project). A request goes to the server when it is not a
-plain `GET`, when it opens a WebSocket, or when it is under one of `paths`
-(`/api`); then to a file of the pages; then, when a browser opens a page, to
-the pages' `index.html`; and else to the server.
+`pages: {dir, paths?, without?}` puts pages before the server: `dir` is their
+folder in the release's files (the `publicDir` that `image` with
+`output: "files"` answers, or one of the project). A request goes to the server
+when it is not a plain `GET`, when it opens a WebSocket, or when it is under
+one of `paths` (`/api`); then to a file of the pages; then, when a browser
+opens a page, to the pages' `index.html`; and else to the server. `without`
+names those of `paths` that the server does not know of: with `/api` there, it
+is asked for `/users` when a page asks for `/api/users`.
 
 `hostApi` 21 lets an app have a page for people without an account
 (`app.guests`, see "A page for people without an account").
